@@ -32,14 +32,16 @@ mod verity;
 #[cfg(feature = "zfs")]
 mod zfs;
 
-use crate::blkid::{DeviceProbe, matches_root_spec, probe_block_device};
+#[cfg(any(feature = "verity", feature = "zfs"))]
+use crate::blkid::probe_block_device;
+use crate::blkid::{DeviceProbe, matches_root_spec, probe_block_device_for_spec};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 #[cfg(feature = "ssh")]
 use crate::ssh::{
     HostKey, SshUnlockServer, UnlockOutcome, parse_authorized_keys, parse_openssh_private_key,
 };
-use crate::uevent::{UeventListener, trigger_coldplug};
+use crate::uevent::UeventListener;
 #[cfg(any(feature = "tpm2", feature = "fido2"))]
 use base64::Engine;
 #[cfg(any(feature = "tpm2", feature = "fido2"))]
@@ -70,8 +72,6 @@ use std::net::SocketAddr;
 #[cfg(feature = "luks2")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(feature = "luks2")]
@@ -156,9 +156,20 @@ fn read_init_config() -> InitConfig {
 
 fn scan_existing_block_devices(spec: &RootSpec, logger: &Logger) -> Option<DeviceProbe> {
     let entries = stdfs::read_dir("/sys/class/block").ok()?;
+    let block_dir = Path::new("/sys/class/block");
+    let mut parts = Vec::new();
+    let mut disks = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(probe) = probe_block_device(&name) {
+        if block_dir.join(&name).join("partition").exists() {
+            parts.push(name);
+        } else {
+            disks.push(name);
+        }
+    }
+
+    for name in parts.into_iter().chain(disks) {
+        if let Some(probe) = probe_block_device_for_spec(&name, spec) {
             logger.debug(&format!(
                 "probed {}: fs={:?} partuuid={:?}",
                 probe.dev_path.display(),
@@ -232,7 +243,7 @@ fn discover_block_device(
                     && let Some(ref devname) = ev.devname
                 {
                     let short = devname.rsplit('/').next().unwrap_or(devname);
-                    if let Some(probe) = probe_block_device(short)
+                    if let Some(probe) = probe_block_device_for_spec(short, spec)
                         && matches_root_spec(&probe, spec)
                     {
                         return Some(probe);
@@ -1764,16 +1775,12 @@ fn run() -> io::Result<()> {
         }
     }
 
-    let listener = UeventListener::open()?;
-    let stop_coldplug = Arc::new(AtomicBool::new(false));
-    let coldplug_stop = Arc::clone(&stop_coldplug);
-    thread::spawn(move || {
-        trigger_coldplug(Path::new("/sys"), &coldplug_stop);
-    });
+    let listener = UeventListener::new_lazy();
 
     if let Some(delay) = params.rootdelay
         && delay > 0
     {
+        listener.ensure_started()?;
         logger.info(&format!("sleeping rootdelay={delay}s"));
         thread::sleep(Duration::from_secs(delay));
     }
@@ -1995,7 +2002,7 @@ fn run() -> io::Result<()> {
 
     let init_args = vec![params.init.clone()];
     logger.info(&format!("switching root to {}", params.init));
-    stop_coldplug.store(true, Ordering::Relaxed);
+    listener.stop();
     switch_root::switch_root("/newroot", &params.init, &init_args)
 }
 

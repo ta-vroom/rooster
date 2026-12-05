@@ -130,9 +130,96 @@ pub fn parse_modules_builtin(content: &str) -> HashSet<String> {
 /// Pure-Rust fnmatch-style glob matcher supporting `*`, `?`, and `[...]` character classes
 /// (including negation `[!...]` / `[^...]` and ranges `[a-z]`).
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_bytes(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     glob_match_chars(&p, &t)
+}
+
+fn glob_match_bytes(p: &[u8], t: &[u8]) -> bool {
+    let mut pi = 0;
+    let mut ti = 0;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'[' {
+            if let Some((matched, next_pi)) = match_char_class_bytes(&p[pi + 1..], t[ti]) {
+                if matched {
+                    pi = pi + 1 + next_pi;
+                    ti += 1;
+                    continue;
+                }
+            } else if p[pi] == t[ti] {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            if let Some(sp) = star_pi {
+                star_ti += 1;
+                ti = star_ti;
+                pi = sp + 1;
+            } else {
+                return false;
+            }
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
+fn match_char_class_bytes(p: &[u8], ch: u8) -> Option<(bool, usize)> {
+    if p.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let negate = if p[0] == b'!' || p[0] == b'^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut matched = false;
+    let start = i;
+    while i < p.len() {
+        if p[i] == b']' && i > start {
+            return Some((if negate { !matched } else { matched }, i + 1));
+        }
+        if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+            if ch >= p[i] && ch <= p[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == p[i] {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 fn glob_match_chars(p: &[char], t: &[char]) -> bool {
@@ -279,5 +366,19 @@ alias usb:v*p*d*dc*dsc*dp*ic08isc06ip50* usb-storage
         assert!(glob_match("sd_[a-z]?", "sd_a1"));
         assert!(!glob_match("sd_[!a-z]?", "sd_a1"));
         assert!(glob_match("sd_[!0-9]?", "sd_a1"));
+        assert!(glob_match("sd_[^0-9]?", "sd_a1"));
+        assert!(glob_match(
+            "pci:v*d00001001*bc01",
+            "pci:v00001AF4d00001001sv00001AF4bc01"
+        ));
+        assert!(!glob_match(
+            "pci:v*d00001001*bc02",
+            "pci:v00001AF4d00001001sv00001AF4bc01"
+        ));
+        assert!(glob_match("sd_[a-z]?", "sd_a1"));
+        // Non-ASCII fallback path
+        assert!(glob_match("ü*ä?", "üfooä1"));
+        assert!(!glob_match("ü[!a]?", "üa1"));
+        assert!(glob_match("ü[α-ω]?", "üβ1"));
     }
 }

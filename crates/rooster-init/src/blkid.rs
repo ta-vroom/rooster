@@ -27,17 +27,21 @@ pub struct DeviceProbe {
 }
 
 fn read_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+    Ok(read_at_up_to(r, offset, buf)? == buf.len())
+}
+
+fn read_at_up_to<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     r.seek(SeekFrom::Start(offset))?;
     let mut read_total = 0;
     while read_total < buf.len() {
         match r.read(&mut buf[read_total..]) {
-            Ok(0) => return Ok(false),
+            Ok(0) => break,
             Ok(n) => read_total += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok(true)
+    Ok(read_total)
 }
 
 fn format_uuid_be(b: &[u8; 16]) -> String {
@@ -115,57 +119,80 @@ fn format_lvm_uuid(raw: &[u8]) -> Option<String> {
     ))
 }
 
-fn probe_lvm2_pv<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
-    let mut sector = [0u8; 512];
-    for s in 0..4u64 {
-        if !read_at(reader, s * 512, &mut sector)? {
+fn probe_lvm2_pv_from_head(head: &[u8]) -> Option<FsInfo> {
+    for s in 0..4usize {
+        let start = s * 512;
+        let Some(sector) = head.get(start..start + 512) else {
             break;
-        }
+        };
         if &sector[0..8] == b"LABELONE" && &sector[24..32] == b"LVM2 001" {
             let uuid = format_lvm_uuid(&sector[32..64]);
-            return Ok(Some(FsInfo {
+            return Some(FsInfo {
                 fs_type: "LVM2_member",
                 uuid,
                 label: None,
-            }));
+            });
         }
     }
-    Ok(None)
+    None
+}
+
+fn parse_md_v1_sb(sb: &[u8]) -> Option<FsInfo> {
+    const MD_SB_MAGIC: u32 = 0xa92b_4efc;
+    if sb.len() < 256 {
+        return None;
+    }
+    let magic = u32::from_le_bytes(sb[0..4].try_into().unwrap());
+    let major = u32::from_le_bytes(sb[4..8].try_into().unwrap());
+    if magic != MD_SB_MAGIC || major != 1 {
+        return None;
+    }
+    let pad0 = u32::from_le_bytes(sb[12..16].try_into().unwrap());
+    let raid_disks = u32::from_le_bytes(sb[92..96].try_into().unwrap());
+    if pad0 != 0 || raid_disks == 0 {
+        return None;
+    }
+    let uuid: [u8; 16] = sb[16..32].try_into().unwrap();
+    let label = parse_c_str(&sb[32..64]);
+    Some(FsInfo {
+        fs_type: "linux_raid_member",
+        uuid: Some(format_uuid_be(&uuid)),
+        label,
+    })
 }
 
 fn probe_mdraid_member<R: Read + Seek>(
     reader: &mut R,
+    head: &[u8],
     dev_size: u64,
 ) -> io::Result<Option<FsInfo>> {
     const MD_SB_MAGIC: u32 = 0xa92b_4efc;
 
-    let mut offsets: Vec<u64> = vec![4096, 0]; // v1.2, v1.1
-    if dev_size >= 16 * 512 {
-        let sectors = dev_size / 512;
-        let off_1_0 = ((sectors - 16) & !7) * 512;
-        offsets.push(off_1_0);
+    // v1.2 at 4096, v1.1 at 0 (already in head)
+    for off in [4096usize, 0usize] {
+        if let Some(sb) = head.get(off..off + 256)
+            && let Some(info) = parse_md_v1_sb(sb)
+        {
+            return Ok(Some(info));
+        }
     }
 
     let mut sb = [0u8; 256];
-    for off in offsets {
-        if !read_at(reader, off, &mut sb)? {
-            continue;
-        }
-        let magic = u32::from_le_bytes(sb[0..4].try_into().unwrap());
-        let major = u32::from_le_bytes(sb[4..8].try_into().unwrap());
-        if magic == MD_SB_MAGIC && major == 1 {
-            let pad0 = u32::from_le_bytes(sb[12..16].try_into().unwrap());
-            let raid_disks = u32::from_le_bytes(sb[92..96].try_into().unwrap());
-            if pad0 != 0 || raid_disks == 0 {
-                continue;
+    // v1.0 near end of device
+    if dev_size >= 16 * 512 {
+        let sectors = dev_size / 512;
+        let off_1_0 = ((sectors - 16) & !7) * 512;
+        if let Some(slice) = (off_1_0 as usize)
+            .checked_add(256)
+            .and_then(|end| head.get(off_1_0 as usize..end))
+        {
+            if let Some(info) = parse_md_v1_sb(slice) {
+                return Ok(Some(info));
             }
-            let uuid: [u8; 16] = sb[16..32].try_into().unwrap();
-            let label = parse_c_str(&sb[32..64]);
-            return Ok(Some(FsInfo {
-                fs_type: "linux_raid_member",
-                uuid: Some(format_uuid_be(&uuid)),
-                label,
-            }));
+        } else if read_at(reader, off_1_0, &mut sb)?
+            && let Some(info) = parse_md_v1_sb(&sb)
+        {
+            return Ok(Some(info));
         }
     }
 
@@ -207,12 +234,14 @@ fn probe_zfs_member<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>
         return Ok(None);
     }
 
-    let mut ub_buf = [0u8; 8];
-    for slot in 0..128u64 {
-        let off = 0x20000 + slot * 1024;
-        if !read_at(reader, off, &mut ub_buf)? {
+    let mut ub_area = vec![0u8; 128 * 1024];
+    let n = read_at_up_to(reader, 0x20000, &mut ub_area)?;
+    for slot in 0..128usize {
+        let off = slot * 1024;
+        if off + 8 > n {
             break;
         }
+        let ub_buf: [u8; 8] = ub_area[off..off + 8].try_into().unwrap();
         let magic_le = u64::from_le_bytes(ub_buf);
         let magic_be = u64::from_be_bytes(ub_buf);
         if magic_le == ZFS_UBERBLOCK_MAGIC || magic_be == ZFS_UBERBLOCK_MAGIC {
@@ -228,22 +257,26 @@ fn probe_zfs_member<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>
 
 pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
     let dev_size = reader.seek(SeekFrom::End(0))?;
+    let mut head_buf = [0u8; 8192];
+    let head_len = read_at_up_to(reader, 0, &mut head_buf)?;
+    let head = &head_buf[..head_len];
 
     // 0. Check container/volume signatures first (MD RAID, LVM2 PV, ZFS vdev) so
     // raw RAID/PV/ZFS member partitions are not misidentified as inner filesystems.
-    if let Some(info) = probe_mdraid_member(reader, dev_size)? {
+    if let Some(info) = probe_mdraid_member(reader, head, dev_size)? {
         return Ok(Some(info));
     }
-    if let Some(info) = probe_lvm2_pv(reader)? {
+    if let Some(info) = probe_lvm2_pv_from_head(head) {
         return Ok(Some(info));
     }
-    if let Some(info) = probe_zfs_member(reader)? {
+    if dev_size >= 0x20008
+        && let Some(info) = probe_zfs_member(reader)?
+    {
         return Ok(Some(info));
     }
 
-    // 1. Check offset 0x00 (LUKS2, XFS, Squashfs, VFAT boot sector)
-    let mut sec0 = [0u8; 512];
-    if read_at(reader, 0, &mut sec0)? {
+    // 1. Check offset 0x00 (LUKS2, XFS, Squashfs, dm-verity) from head
+    if let Some(sec0) = head.get(0..512) {
         // LUKS2: magic "LUKS\xba\xbe" at 0x00, version 2 (BE) at 0x06,
         // label at 0x18 (48 bytes), uuid at 0xA8 (40 bytes)
         if &sec0[0..6] == b"LUKS\xba\xbe" && u16::from_be_bytes([sec0[6], sec0[7]]) == 2 {
@@ -293,9 +326,8 @@ pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsI
         }
     }
 
-    // 2. Check offset 0x400 (ext2/3/4, F2FS, EROFS)
-    let mut sb1024 = [0u8; 1024];
-    if read_at(reader, 0x400, &mut sb1024)? {
+    // 2. Check offset 0x400 (ext2/3/4, F2FS, EROFS) from head
+    if let Some(sb1024) = head.get(0x400..0x800) {
         // ext2/ext3/ext4: magic 0xEF53 LE at +0x38 (0x438 total)
         if u16::from_le_bytes([sb1024[0x38], sb1024[0x39]]) == 0xEF53 {
             let compat = u32::from_le_bytes(sb1024[0x5C..0x60].try_into().unwrap());
@@ -374,7 +406,10 @@ pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsI
     }
 
     // 4. Check VFAT (FAT12/16/32) on sector 0 (checked after ext/f2fs/btrfs to avoid false positives).
-    if sec0[0x1FE] == 0x55 && sec0[0x1FF] == 0xAA {
+    if let Some(sec0) = head.get(0..512)
+        && sec0[0x1FE] == 0x55
+        && sec0[0x1FF] == 0xAA
+    {
         if &sec0[0x52..0x5A] == b"FAT32   " {
             let vol_id = u32::from_le_bytes(sec0[0x43..0x47].try_into().unwrap());
             let uuid = format!(
@@ -425,7 +460,21 @@ pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsI
     Ok(None)
 }
 
-pub fn probe_gpt_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
+fn parse_gpt_entry(entry: &[u8], part_num: u32) -> Option<PartInfo> {
+    if entry.len() < 128 || is_all_zero(&entry[0..16]) {
+        return None;
+    }
+    let uniq_guid: [u8; 16] = entry[16..32].try_into().unwrap();
+    let part_uuid = format_gpt_guid(&uniq_guid);
+    let part_label = parse_utf16le_str(&entry[56..128]);
+    Some(PartInfo {
+        part_num,
+        part_uuid,
+        part_label,
+    })
+}
+
+fn find_gpt_header<R: Read + Seek>(reader: &mut R) -> io::Result<Option<(u64, u64, u32, u32)>> {
     for sector_size in [512u64, 4096u64] {
         let mut hdr = [0u8; 92];
         if !read_at(reader, sector_size, &mut hdr)? {
@@ -440,30 +489,54 @@ pub fn probe_gpt_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<Pa
         if !(128..=4096).contains(&entry_size) {
             continue;
         }
-
-        let mut parts = Vec::new();
-        let table_offset = part_lba.saturating_mul(sector_size);
-        let mut entry = vec![0u8; entry_size as usize];
-        for idx in 0..num_entries {
-            let off = table_offset + (idx as u64) * (entry_size as u64);
-            if !read_at(reader, off, &mut entry)? {
-                break;
-            }
-            if is_all_zero(&entry[0..16]) {
-                continue;
-            }
-            let uniq_guid: [u8; 16] = entry[16..32].try_into().unwrap();
-            let part_uuid = format_gpt_guid(&uniq_guid);
-            let part_label = parse_utf16le_str(&entry[56..128]);
-            parts.push(PartInfo {
-                part_num: idx + 1,
-                part_uuid,
-                part_label,
-            });
-        }
-        return Ok(parts);
+        return Ok(Some((sector_size, part_lba, num_entries, entry_size)));
     }
-    Ok(Vec::new())
+    Ok(None)
+}
+
+#[cfg(test)]
+pub fn probe_gpt_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
+    let Some((sector_size, part_lba, num_entries, entry_size)) = find_gpt_header(reader)? else {
+        return Ok(Vec::new());
+    };
+
+    let esize = entry_size as usize;
+    let table_offset = part_lba.saturating_mul(sector_size);
+    let mut table = vec![0u8; (num_entries as usize).saturating_mul(esize)];
+    let actual_read = read_at_up_to(reader, table_offset, &mut table)?;
+    let count = actual_read / esize;
+
+    let mut parts = Vec::new();
+    for idx in 0..count {
+        let entry = &table[idx * esize..(idx + 1) * esize];
+        if let Some(info) = parse_gpt_entry(entry, (idx as u32) + 1) {
+            parts.push(info);
+        }
+    }
+    Ok(parts)
+}
+
+pub fn probe_gpt_partition_by_num<R: Read + Seek>(
+    reader: &mut R,
+    part_num: u32,
+) -> io::Result<Option<PartInfo>> {
+    if part_num == 0 {
+        return Ok(None);
+    }
+    let Some((sector_size, part_lba, num_entries, entry_size)) = find_gpt_header(reader)? else {
+        return Ok(None);
+    };
+    if part_num > num_entries {
+        return Ok(None);
+    }
+
+    let table_offset = part_lba.saturating_mul(sector_size);
+    let off = table_offset + ((part_num - 1) as u64) * (entry_size as u64);
+    let mut entry = vec![0u8; entry_size as usize];
+    if !read_at(reader, off, &mut entry)? {
+        return Ok(None);
+    }
+    Ok(parse_gpt_entry(&entry, part_num))
 }
 
 pub fn probe_mbr_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
@@ -532,36 +605,56 @@ fn find_parent_disk_name(dev_name: &str) -> Option<String> {
     }
 }
 
-pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
-    let dev_path = PathBuf::from("/dev").join(dev_name);
-    let mut file = File::open(&dev_path).ok()?;
-    let fs = probe_filesystem(&mut file).ok().flatten();
+fn is_zero_size_block_dev(dev_name: &str) -> bool {
+    let size_path = Path::new("/sys/class/block").join(dev_name).join("size");
+    matches!(fs::read_to_string(size_path), Ok(s) if s.trim() == "0")
+}
 
+fn read_uevent_info(dev_name: &str) -> (Option<(u32, u32)>, Option<u32>, Option<String>) {
     let uevent_path = Path::new("/sys/class/block").join(dev_name).join("uevent");
     let uevent_txt = fs::read_to_string(uevent_path).unwrap_or_default();
-    let (major_minor, partn, mut part_label) = parse_sysfs_uevent(&uevent_txt);
+    parse_sysfs_uevent(&uevent_txt)
+}
+
+fn probe_parent_partition(dev_name: &str, pnum: u32) -> Option<PartInfo> {
+    let parent_disk = find_parent_disk_name(dev_name)?;
+    let parent_dev = PathBuf::from("/dev").join(parent_disk);
+    let mut disk_file = File::open(parent_dev).ok()?;
+    if let Ok(Some(info)) = probe_gpt_partition_by_num(&mut disk_file, pnum) {
+        return Some(info);
+    }
+    probe_mbr_partitions(&mut disk_file)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.part_num == pnum)
+}
+
+fn probe_dev_fs(dev_path: &Path) -> Option<FsInfo> {
+    let mut file = File::open(dev_path).ok()?;
+    probe_filesystem(&mut file).ok().flatten()
+}
+
+#[cfg(any(
+    feature = "verity",
+    feature = "lvm",
+    feature = "mdraid",
+    feature = "zfs"
+))]
+pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
+    if is_zero_size_block_dev(dev_name) {
+        return None;
+    }
+    let dev_path = PathBuf::from("/dev").join(dev_name);
+    let fs = probe_dev_fs(&dev_path);
+    let (major_minor, partn, mut part_label) = read_uevent_info(dev_name);
 
     let mut part_uuid = None;
     if let Some(pnum) = partn
-        && let Some(parent_disk) = find_parent_disk_name(dev_name)
+        && let Some(info) = probe_parent_partition(dev_name, pnum)
     {
-        let parent_dev = PathBuf::from("/dev").join(parent_disk);
-        if let Ok(mut disk_file) = File::open(parent_dev) {
-            let gpt = probe_gpt_partitions(&mut disk_file).unwrap_or_default();
-            let found = if !gpt.is_empty() {
-                gpt.into_iter().find(|p| p.part_num == pnum)
-            } else {
-                probe_mbr_partitions(&mut disk_file)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|p| p.part_num == pnum)
-            };
-            if let Some(info) = found {
-                part_uuid = Some(info.part_uuid);
-                if part_label.is_none() {
-                    part_label = info.part_label;
-                }
-            }
+        part_uuid = Some(info.part_uuid);
+        if part_label.is_none() {
+            part_label = info.part_label;
         }
     }
 
@@ -572,6 +665,101 @@ pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
         part_label,
         major_minor,
     })
+}
+
+pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<DeviceProbe> {
+    if is_zero_size_block_dev(dev_name) {
+        return None;
+    }
+    let dev_path = PathBuf::from("/dev").join(dev_name);
+    match spec {
+        RootSpec::Path(p) => {
+            let matched = dev_path == Path::new(p)
+                || fs::canonicalize(p).is_ok_and(|canon| canon == dev_path);
+            if !matched {
+                return None;
+            }
+            let fs = probe_dev_fs(&dev_path);
+            Some(DeviceProbe {
+                dev_path,
+                fs,
+                part_uuid: None,
+                part_label: None,
+                major_minor: None,
+            })
+        }
+        RootSpec::MajorMinor(maj, min) => {
+            let (major_minor, _, _) = read_uevent_info(dev_name);
+            if major_minor != Some((*maj, *min)) {
+                return None;
+            }
+            let fs = probe_dev_fs(&dev_path);
+            Some(DeviceProbe {
+                dev_path,
+                fs,
+                part_uuid: None,
+                part_label: None,
+                major_minor,
+            })
+        }
+        RootSpec::PartLabel(lbl) => {
+            let (major_minor, partn, mut part_label) = read_uevent_info(dev_name);
+            let pnum = partn?;
+            if part_label.as_deref() == Some(lbl.as_str()) {
+                let fs = probe_dev_fs(&dev_path);
+                return Some(DeviceProbe {
+                    dev_path,
+                    fs,
+                    part_uuid: None,
+                    part_label,
+                    major_minor,
+                });
+            }
+            if part_label.is_some() {
+                return None;
+            }
+            let info = probe_parent_partition(dev_name, pnum)?;
+            if info.part_label.as_deref() != Some(lbl.as_str()) {
+                return None;
+            }
+            part_label = info.part_label;
+            let fs = probe_dev_fs(&dev_path);
+            Some(DeviceProbe {
+                dev_path,
+                fs,
+                part_uuid: Some(info.part_uuid),
+                part_label,
+                major_minor,
+            })
+        }
+        RootSpec::PartUuid(u) => {
+            let (major_minor, partn, part_label) = read_uevent_info(dev_name);
+            let pnum = partn?;
+            let info = probe_parent_partition(dev_name, pnum)?;
+            if !info.part_uuid.eq_ignore_ascii_case(u) {
+                return None;
+            }
+            let fs = probe_dev_fs(&dev_path);
+            Some(DeviceProbe {
+                dev_path,
+                fs,
+                part_uuid: Some(info.part_uuid),
+                part_label: part_label.or(info.part_label),
+                major_minor,
+            })
+        }
+        RootSpec::Uuid(_) | RootSpec::Label(_) => {
+            let fs = probe_dev_fs(&dev_path);
+            Some(DeviceProbe {
+                dev_path,
+                fs,
+                part_uuid: None,
+                part_label: None,
+                major_minor: None,
+            })
+        }
+        RootSpec::Zfs(_) => None,
+    }
 }
 
 pub fn matches_root_spec(probe: &DeviceProbe, spec: &RootSpec) -> bool {
@@ -714,11 +902,26 @@ mod tests {
         // UTF-16LE name "boot"
         gpt[e0 + 56..e0 + 64].copy_from_slice(b"b\x00o\x00o\x00t\x00");
 
-        let parts = probe_gpt_partitions(&mut Cursor::new(gpt)).unwrap();
+        let parts = probe_gpt_partitions(&mut Cursor::new(gpt.clone())).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].part_num, 1);
         assert_eq!(parts[0].part_uuid, "01020304-0506-0708-090a-0b0c0d0e0f10");
         assert_eq!(parts[0].part_label.as_deref(), Some("boot"));
+
+        let single = probe_gpt_partition_by_num(&mut Cursor::new(gpt.clone()), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(single, parts[0]);
+        assert!(
+            probe_gpt_partition_by_num(&mut Cursor::new(gpt.clone()), 2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            probe_gpt_partition_by_num(&mut Cursor::new(gpt), 99)
+                .unwrap()
+                .is_none()
+        );
 
         // MBR
         let mut mbr = vec![0u8; 512];

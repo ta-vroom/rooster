@@ -3,6 +3,8 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Uevent {
@@ -53,58 +55,94 @@ pub fn parse_uevent(buf: &[u8]) -> Uevent {
     ev
 }
 
+fn open_netlink_socket() -> io::Result<OwnedFd> {
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::NETLINK_KOBJECT_UEVENT,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    // Best-effort 2 MiB receive buffer to avoid dropping coldplug bursts.
+    let rcvbuf: libc::c_int = 2 * 1024 * 1024;
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &rcvbuf as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    addr.nl_pid = 0;
+    addr.nl_groups = 1; // kernel uevents
+
+    let rc = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(fd)
+}
+
 pub struct UeventListener {
-    fd: OwnedFd,
+    fd: Mutex<Option<OwnedFd>>,
+    stop_coldplug: Arc<AtomicBool>,
 }
 
 impl UeventListener {
-    pub fn open() -> io::Result<Self> {
-        let raw_fd = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                libc::NETLINK_KOBJECT_UEVENT,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(io::Error::last_os_error());
+    pub fn new_lazy() -> Self {
+        Self {
+            fd: Mutex::new(None),
+            stop_coldplug: Arc::new(AtomicBool::new(false)),
         }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    }
 
-        // Best-effort 2 MiB receive buffer to avoid dropping coldplug bursts.
-        let rcvbuf: libc::c_int = 2 * 1024 * 1024;
-        unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &rcvbuf as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
+    pub fn ensure_started(&self) -> io::Result<libc::c_int> {
+        let mut guard = self
+            .fd
+            .lock()
+            .map_err(|_| io::Error::other("uevent listener mutex poisoned"))?;
+        if let Some(ref fd) = *guard {
+            return Ok(fd.as_raw_fd());
         }
 
-        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        addr.nl_pid = 0;
-        addr.nl_groups = 1; // kernel uevents
+        // Open and bind netlink socket before spawning coldplug so no events are missed.
+        let fd = open_netlink_socket()?;
+        let raw_fd = fd.as_raw_fd();
+        *guard = Some(fd);
+        drop(guard);
 
-        let rc = unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let stop = Arc::clone(&self.stop_coldplug);
+        thread::spawn(move || {
+            trigger_coldplug(Path::new("/sys"), &stop);
+        });
 
-        Ok(Self { fd })
+        Ok(raw_fd)
+    }
+
+    pub fn stop(&self) {
+        self.stop_coldplug.store(true, Ordering::Relaxed);
     }
 
     pub fn poll_event(&self, timeout_ms: i32) -> io::Result<Option<Uevent>> {
+        let raw_fd = self.ensure_started()?;
         let mut pfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
+            fd: raw_fd,
             events: libc::POLLIN,
             revents: 0,
         };
@@ -121,14 +159,7 @@ impl UeventListener {
         }
 
         let mut buf = [0u8; 8192];
-        let n = unsafe {
-            libc::recv(
-                self.fd.as_raw_fd(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                0,
-            )
-        };
+        let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::WouldBlock {

@@ -1,12 +1,12 @@
 use crate::log::Logger;
 use crate::syscall;
 use rooster_common::kmod::{
-    ModuleDep, SoftDep, glob_match, normalize_mod_name, parse_modules_alias, parse_modules_dep,
-    parse_modules_softdep,
+    ModuleDep, SoftDep, glob_match, normalize_mod_name, parse_modules_dep, parse_modules_softdep,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -27,13 +27,19 @@ impl ModuleBackend for KernelBackend {
     }
 }
 
+type AliasRangeMap = HashMap<String, Vec<(Range<usize>, Range<usize>)>>;
+type AliasRangeVec = Vec<(Range<usize>, Range<usize>)>;
+
 pub struct ModuleLoader<B: ModuleBackend> {
     modules_dir: PathBuf,
+    deps_loaded: bool,
     deps: HashMap<String, ModuleDep>,
-    aliases_by_prefix: HashMap<String, Vec<(String, String)>>,
-    wildcard_aliases: Vec<(String, String)>,
-    seen_modaliases: HashSet<String>,
     softdeps: HashMap<String, SoftDep>,
+    aliases_loaded: bool,
+    alias_source: String,
+    aliases_by_prefix: AliasRangeMap,
+    wildcard_aliases: AliasRangeVec,
+    seen_modaliases: HashSet<String>,
     builtins: HashSet<String>,
     blacklist: HashSet<String>,
     module_params: HashMap<String, Vec<String>>,
@@ -46,6 +52,47 @@ fn has_glob_meta(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
 }
 
+fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
+    let mut by_prefix: AliasRangeMap = HashMap::new();
+    let mut wildcard: AliasRangeVec = Vec::new();
+    let base = src.as_ptr() as usize;
+
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        if kind != "alias" {
+            continue;
+        }
+        let (Some(pattern), Some(mod_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+
+        let pat_start = pattern.as_ptr() as usize - base;
+        let pat_range = pat_start..(pat_start + pattern.len());
+        let mod_start = mod_name.as_ptr() as usize - base;
+        let mod_range = mod_start..(mod_start + mod_name.len());
+
+        if let Some((prefix, _)) = pattern.split_once(':')
+            && !has_glob_meta(prefix)
+        {
+            by_prefix
+                .entry(prefix.to_string())
+                .or_default()
+                .push((pat_range, mod_range));
+        } else {
+            wildcard.push((pat_range, mod_range));
+        }
+    }
+
+    (by_prefix, wildcard)
+}
+
 impl<B: ModuleBackend> ModuleLoader<B> {
     pub fn from_dir(
         modules_dir: PathBuf,
@@ -54,44 +101,48 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         module_params: HashMap<String, Vec<String>>,
         backend: B,
     ) -> Self {
-        let deps = fs::read_to_string(modules_dir.join("modules.dep"))
-            .map(|s| parse_modules_dep(&s))
-            .unwrap_or_default();
-        let raw_aliases = fs::read_to_string(modules_dir.join("modules.alias"))
-            .map(|s| parse_modules_alias(&s))
-            .unwrap_or_default();
-        let softdeps = fs::read_to_string(modules_dir.join("modules.softdep"))
-            .map(|s| parse_modules_softdep(&s))
-            .unwrap_or_default();
-
-        let mut aliases_by_prefix: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        let mut wildcard_aliases: Vec<(String, String)> = Vec::new();
-        for (pattern, mod_name) in raw_aliases {
-            if let Some((prefix, _)) = pattern.split_once(':')
-                && !has_glob_meta(prefix)
-            {
-                aliases_by_prefix
-                    .entry(prefix.to_string())
-                    .or_default()
-                    .push((pattern, mod_name));
-            } else {
-                wildcard_aliases.push((pattern, mod_name));
-            }
-        }
-
         Self {
             modules_dir,
-            deps,
-            aliases_by_prefix,
-            wildcard_aliases,
+            deps_loaded: false,
+            deps: HashMap::new(),
+            softdeps: HashMap::new(),
+            aliases_loaded: false,
+            alias_source: String::new(),
+            aliases_by_prefix: HashMap::new(),
+            wildcard_aliases: Vec::new(),
             seen_modaliases: HashSet::new(),
-            softdeps,
             builtins,
             blacklist,
             module_params,
             loaded: HashSet::new(),
             loading: HashSet::new(),
             backend,
+        }
+    }
+
+    fn ensure_deps_loaded(&mut self) {
+        if self.deps_loaded {
+            return;
+        }
+        self.deps_loaded = true;
+        self.deps = fs::read_to_string(self.modules_dir.join("modules.dep"))
+            .map(|s| parse_modules_dep(&s))
+            .unwrap_or_default();
+        self.softdeps = fs::read_to_string(self.modules_dir.join("modules.softdep"))
+            .map(|s| parse_modules_softdep(&s))
+            .unwrap_or_default();
+    }
+
+    fn ensure_aliases_loaded(&mut self) {
+        if self.aliases_loaded {
+            return;
+        }
+        self.aliases_loaded = true;
+        if let Ok(src) = fs::read_to_string(self.modules_dir.join("modules.alias")) {
+            let (by_prefix, wildcard) = parse_alias_ranges(&src);
+            self.alias_source = src;
+            self.aliases_by_prefix = by_prefix;
+            self.wildcard_aliases = wildcard;
         }
     }
 
@@ -105,6 +156,8 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         {
             return Ok(());
         }
+
+        self.ensure_deps_loaded();
 
         let Some(entry) = self.deps.get(&norm).cloned() else {
             return Err(io::Error::new(
@@ -176,19 +229,24 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         if !self.seen_modaliases.insert(modalias.to_string()) {
             return;
         }
+        self.ensure_aliases_loaded();
 
         let prefix_bucket = modalias
             .split_once(':')
             .and_then(|(prefix, _)| self.aliases_by_prefix.get(prefix));
 
         let mut matched: Vec<String> = Vec::new();
-        for (pattern, mod_name) in prefix_bucket
+        for (pat_range, mod_range) in prefix_bucket
             .into_iter()
             .flatten()
             .chain(self.wildcard_aliases.iter())
         {
-            if glob_match(pattern, modalias) && !matched.contains(mod_name) {
-                matched.push(mod_name.clone());
+            let pattern = &self.alias_source[pat_range.clone()];
+            if glob_match(pattern, modalias) {
+                let mod_name = normalize_mod_name(&self.alias_source[mod_range.clone()]);
+                if !matched.contains(&mod_name) {
+                    matched.push(mod_name);
+                }
             }
         }
         for mod_name in matched {
@@ -310,18 +368,25 @@ alias crypto-aes* crypto_drv
 
         let mut loader = ModuleLoader::from_dir(
             dir.clone(),
-            HashSet::new(),
+            ["ext4".to_string()].into_iter().collect(),
             HashSet::new(),
             HashMap::new(),
             MockBackend::new(),
         );
 
+        // Built-in module must not trigger loading modules.dep or modules.alias.
+        loader.load_module("ext4", None).unwrap();
+        assert!(!loader.deps_loaded);
+        assert!(!loader.aliases_loaded);
+
+        // Prefix-indexed lookup + duplicate suppression on repeated modalias.
+        loader.load_by_modalias("pci:v00001AF4d00001001sv00001AF4", None);
+        assert!(loader.aliases_loaded);
+        assert!(loader.deps_loaded);
         assert!(loader.aliases_by_prefix.contains_key("pci"));
         assert!(loader.aliases_by_prefix.contains_key("usb"));
         assert_eq!(loader.wildcard_aliases.len(), 2);
 
-        // Prefix-indexed lookup + duplicate suppression on repeated modalias.
-        loader.load_by_modalias("pci:v00001AF4d00001001sv00001AF4", None);
         loader.load_by_modalias("pci:v00001AF4d00001001sv00001AF4", None);
         // Wildcard prefix lookup (glob in prefix before ':').
         loader.load_by_modalias("acpi:v9999foo", None);
