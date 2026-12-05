@@ -91,7 +91,8 @@ jobs:
             swtpm \
             swtpm-tools \
             tpm2-tools \
-            policycoreutils
+            policycoreutils \
+            openssh-client
           if ! ls /boot/vmlinuz-* >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends linux-image-virtual
           fi
@@ -121,3 +122,9 @@ jobs:
 
       - name: Run QEMU SELinux relabeling boot tests
         run: ./tests/qemu-selinux.sh
+
+      - name: Run QEMU network & SSH unlock boot tests
+        run: ./tests/qemu-ssh.sh
+
+      - name: Run QEMU dm-verity & A/B boot tests
+        run: ./tests/qemu-verity-ab.sh

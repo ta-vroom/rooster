@@ -40,6 +40,135 @@ fn default_mount_timeout_secs() -> u64 {
     10
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_network_timeout_secs() -> u64 {
+    15
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_verity_name() -> String {
+    "root".to_string()
+}
+
+fn default_ab_slot() -> String {
+    "a".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub enable: bool,
+    #[serde(default = "default_true")]
+    pub dhcp: bool,
+    pub interface: Option<String>,
+    pub static_ip: Option<String>,
+    pub gateway: Option<String>,
+    #[serde(default = "default_network_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            dhcp: default_true(),
+            interface: None,
+            static_ip: None,
+            gateway: None,
+            timeout_secs: default_network_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConfig {
+    pub enable: bool,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub authorized_keys: Option<String>,
+    pub host_key: Option<String>,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            port: default_ssh_port(),
+            authorized_keys: None,
+            host_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerityConfig {
+    pub enable: bool,
+    #[serde(default = "default_verity_name")]
+    pub name: String,
+    pub data_device: Option<String>,
+    pub hash_device: Option<String>,
+    pub root_hash: Option<String>,
+    pub hash_offset: Option<u64>,
+    pub options: Vec<String>,
+}
+
+impl Default for VerityConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            name: default_verity_name(),
+            data_device: None,
+            hash_device: None,
+            root_hash: None,
+            hash_offset: None,
+            options: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AbSlotConfig {
+    pub data_device: Option<String>,
+    pub hash_device: Option<String>,
+    pub root_hash: Option<String>,
+    pub hash_offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AbConfig {
+    pub enable: bool,
+    #[serde(default = "default_ab_slot")]
+    pub default_slot: String,
+    pub state_device: Option<String>,
+    #[serde(default = "default_true")]
+    pub fallback: bool,
+    pub slot_a: AbSlotConfig,
+    pub slot_b: AbSlotConfig,
+}
+
+impl Default for AbConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            default_slot: default_ab_slot(),
+            state_device: None,
+            fallback: default_true(),
+            slot_a: AbSlotConfig::default(),
+            slot_b: AbSlotConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InitConfig {
@@ -47,6 +176,10 @@ pub struct InitConfig {
     pub builtin_modules: Vec<String>,
     pub mount_timeout_secs: u64,
     pub debug: bool,
+    pub network: NetworkConfig,
+    pub ssh: SshConfig,
+    pub verity: VerityConfig,
+    pub ab: AbConfig,
 }
 
 impl Default for InitConfig {
@@ -56,6 +189,10 @@ impl Default for InitConfig {
             builtin_modules: Vec::new(),
             mount_timeout_secs: default_mount_timeout_secs(),
             debug: false,
+            network: NetworkConfig::default(),
+            ssh: SshConfig::default(),
+            verity: VerityConfig::default(),
+            ab: AbConfig::default(),
         }
     }
 }
@@ -70,6 +207,10 @@ pub struct GeneratorConfig {
     pub mount_timeout_secs: u64,
     pub extra_files: Vec<String>,
     pub debug: bool,
+    pub network: NetworkConfig,
+    pub ssh: SshConfig,
+    pub verity: VerityConfig,
+    pub ab: AbConfig,
 }
 
 impl Default for GeneratorConfig {
@@ -82,6 +223,10 @@ impl Default for GeneratorConfig {
             mount_timeout_secs: default_mount_timeout_secs(),
             extra_files: Vec::new(),
             debug: false,
+            network: NetworkConfig::default(),
+            ssh: SshConfig::default(),
+            verity: VerityConfig::default(),
+            ab: AbConfig::default(),
         }
     }
 }
@@ -106,5 +251,79 @@ mod tests {
         assert!(!cfg.debug);
         assert!(cfg.modules_force_load.is_empty());
         assert!(cfg.builtin_modules.is_empty());
+        assert!(!cfg.network.enable);
+        assert!(cfg.network.dhcp);
+        assert_eq!(cfg.network.timeout_secs, 15);
+        assert!(!cfg.ssh.enable);
+        assert_eq!(cfg.ssh.port, 22);
+        assert!(cfg.ssh.authorized_keys.is_none());
+        assert!(cfg.ssh.host_key.is_none());
+        assert!(!cfg.verity.enable);
+        assert_eq!(cfg.verity.name, "root");
+        assert!(cfg.verity.options.is_empty());
+        assert!(!cfg.ab.enable);
+        assert_eq!(cfg.ab.default_slot, "a");
+        assert!(cfg.ab.fallback);
+    }
+
+    #[test]
+    fn verity_and_ab_config_roundtrip() {
+        let cfg = GeneratorConfig {
+            verity: VerityConfig {
+                enable: true,
+                name: "verity_root".to_string(),
+                data_device: Some("PARTLABEL=root_a".to_string()),
+                hash_device: Some("PARTLABEL=verity_a".to_string()),
+                root_hash: Some("deadbeef".to_string()),
+                hash_offset: Some(4096),
+                options: vec!["ignore_corruption".to_string()],
+            },
+            ab: AbConfig {
+                enable: true,
+                default_slot: "b".to_string(),
+                state_device: Some("PARTLABEL=ab_state".to_string()),
+                fallback: false,
+                slot_a: AbSlotConfig {
+                    data_device: Some("PARTLABEL=root_a".to_string()),
+                    hash_device: Some("PARTLABEL=verity_a".to_string()),
+                    root_hash: Some("aaaa".to_string()),
+                    hash_offset: None,
+                },
+                slot_b: AbSlotConfig {
+                    data_device: Some("PARTLABEL=root_b".to_string()),
+                    hash_device: Some("PARTLABEL=verity_b".to_string()),
+                    root_hash: Some("bbbb".to_string()),
+                    hash_offset: Some(8192),
+                },
+            },
+            ..GeneratorConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn network_and_ssh_config_roundtrip() {
+        let cfg = GeneratorConfig {
+            network: NetworkConfig {
+                enable: true,
+                dhcp: false,
+                interface: Some("eth0".to_string()),
+                static_ip: Some("10.0.2.15/24".to_string()),
+                gateway: Some("10.0.2.2".to_string()),
+                timeout_secs: 20,
+            },
+            ssh: SshConfig {
+                enable: true,
+                port: 2222,
+                authorized_keys: Some("/etc/rooster/authorized_keys".to_string()),
+                host_key: Some("/etc/rooster/ssh_host_key".to_string()),
+            },
+            ..GeneratorConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
     }
 }

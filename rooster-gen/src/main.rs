@@ -4,8 +4,10 @@ mod modules;
 
 use crate::builder::{build_image, inspect_image, BuildOptions};
 use clap::{Parser, Subcommand};
+use rooster_common::ab::{AbState, Slot, SlotMeta, AB_STATE_SIZE};
 use rooster_common::config::{Compression, GeneratorConfig};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -20,6 +22,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Build a compressed initramfs image
     Build {
@@ -56,6 +59,24 @@ enum Commands {
         /// Enable debug logging inside rooster-init
         #[arg(long)]
         debug: bool,
+        /// Include network drivers and enable early network bring-up
+        #[arg(long)]
+        enable_network: bool,
+        /// Path to OpenSSH authorized_keys file for remote LUKS unlock (enables SSH & network)
+        #[arg(long)]
+        ssh_authorized_keys: Option<PathBuf>,
+        /// Optional path to OpenSSH private host key file for initramfs SSH server
+        #[arg(long)]
+        ssh_host_key: Option<PathBuf>,
+        /// SSH server port for remote LUKS unlock (default 22)
+        #[arg(long)]
+        ssh_port: Option<u16>,
+        /// Include dm-verity kernel modules and enable verified rootfs support
+        #[arg(long)]
+        enable_verity: bool,
+        /// Enable A/B slot selection support (also seeds dm-verity modules)
+        #[arg(long)]
+        enable_ab: bool,
     },
     /// Inspect an existing initramfs image
     Inspect {
@@ -64,6 +85,54 @@ enum Commands {
         /// Print every entry inside the archive
         #[arg(long)]
         list: bool,
+    },
+    /// Manage A/B boot-control state partition or image
+    Ab {
+        #[command(subcommand)]
+        action: AbCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum AbCommands {
+    /// Initialize a 512-byte A/B boot-control state block
+    Init {
+        /// Output file or block device path
+        path: PathBuf,
+        /// Initial active slot (a or b)
+        #[arg(long, default_value = "a")]
+        active: String,
+        /// Priority for slot A (0 = unbootable)
+        #[arg(long, default_value_t = 15)]
+        priority_a: u8,
+        /// Priority for slot B (0 = unbootable)
+        #[arg(long, default_value_t = 14)]
+        priority_b: u8,
+        /// Remaining boot tries for slot A
+        #[arg(long, default_value_t = 0)]
+        tries_a: u8,
+        /// Remaining boot tries for slot B
+        #[arg(long, default_value_t = 0)]
+        tries_b: u8,
+        /// Mark slot A as already successful
+        #[arg(long)]
+        successful_a: bool,
+        /// Mark slot B as already successful
+        #[arg(long)]
+        successful_b: bool,
+    },
+    /// Inspect an A/B boot-control state partition or file
+    Inspect {
+        /// Path to A/B state file or block device
+        path: PathBuf,
+    },
+    /// Mark an A/B slot as successful and active
+    MarkGood {
+        /// Path to A/B state file or block device
+        path: PathBuf,
+        /// Slot to mark successful (a or b)
+        #[arg(long)]
+        slot: String,
     },
 }
 
@@ -101,6 +170,12 @@ fn main() {
             force_load,
             extra_files,
             debug,
+            enable_network,
+            ssh_authorized_keys,
+            ssh_host_key,
+            ssh_port,
+            enable_verity,
+            enable_ab,
         } => {
             let mut gen_cfg = if let Some(cfg_path) = config {
                 let raw = match fs::read_to_string(&cfg_path) {
@@ -129,6 +204,26 @@ fn main() {
             }
             if debug {
                 gen_cfg.debug = true;
+            }
+            if enable_network {
+                gen_cfg.network.enable = true;
+            }
+            if let Some(keys_path) = ssh_authorized_keys {
+                gen_cfg.ssh.enable = true;
+                gen_cfg.network.enable = true;
+                gen_cfg.ssh.authorized_keys = Some(keys_path.to_string_lossy().into_owned());
+            }
+            if let Some(host_key_path) = ssh_host_key {
+                gen_cfg.ssh.host_key = Some(host_key_path.to_string_lossy().into_owned());
+            }
+            if let Some(port) = ssh_port {
+                gen_cfg.ssh.port = port;
+            }
+            if enable_verity {
+                gen_cfg.verity.enable = true;
+            }
+            if enable_ab {
+                gen_cfg.ab.enable = true;
             }
             gen_cfg.modules.extend(add_modules);
             gen_cfg.modules_force_load.extend(force_load);
@@ -184,6 +279,26 @@ fn main() {
                         cfg.modules_force_load,
                         cfg.builtin_modules.len()
                     );
+                    if cfg.network.enable || cfg.ssh.enable {
+                        println!(
+                            "network/ssh: net_enable={}, dhcp={}, ssh_enable={}, ssh_port={}, auth_keys={:?}",
+                            cfg.network.enable,
+                            cfg.network.dhcp,
+                            cfg.ssh.enable,
+                            cfg.ssh.port,
+                            cfg.ssh.authorized_keys
+                        );
+                    }
+                    if cfg.verity.enable || cfg.ab.enable {
+                        println!(
+                            "verity/ab: verity_enable={}, verity_name={}, ab_enable={}, default_slot={}, fallback={}",
+                            cfg.verity.enable,
+                            cfg.verity.name,
+                            cfg.ab.enable,
+                            cfg.ab.default_slot,
+                            cfg.ab.fallback
+                        );
+                    }
                 }
                 if list {
                     for entry in &report.entries {
@@ -206,6 +321,122 @@ fn main() {
             Err(e) => {
                 eprintln!("error: inspect failed: {e}");
                 std::process::exit(1);
+            }
+        },
+        Commands::Ab { action } => match action {
+            AbCommands::Init {
+                path,
+                active,
+                priority_a,
+                priority_b,
+                tries_a,
+                tries_b,
+                successful_a,
+                successful_b,
+            } => {
+                let Some(active_slot) = Slot::parse(&active) else {
+                    eprintln!("error: invalid slot '{active}' (expected a or b)");
+                    std::process::exit(1);
+                };
+                let state = AbState {
+                    active_slot,
+                    flags: 0,
+                    slots: [
+                        SlotMeta {
+                            priority: priority_a,
+                            tries_remaining: tries_a,
+                            successful: successful_a,
+                        },
+                        SlotMeta {
+                            priority: priority_b,
+                            tries_remaining: tries_b,
+                            successful: successful_b,
+                        },
+                    ],
+                };
+                let write_res = (|| -> std::io::Result<()> {
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&path)?;
+                    f.seek(SeekFrom::Start(0))?;
+                    f.write_all(&state.to_bytes())?;
+                    f.sync_all()
+                })();
+                if let Err(e) = write_res {
+                    eprintln!(
+                        "error: failed to write A/B state to {}: {e}",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+                println!(
+                    "initialized A/B state in {} (active={})",
+                    path.display(),
+                    state.active_slot
+                );
+            }
+            AbCommands::Inspect { path } => {
+                let mut buf = [0u8; AB_STATE_SIZE];
+                let read_res = fs::File::open(&path).and_then(|mut f| f.read_exact(&mut buf));
+                let state = match read_res.and_then(|()| AbState::from_bytes(&buf)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to inspect A/B state {}: {e}", path.display());
+                        std::process::exit(1);
+                    }
+                };
+                println!(
+                    "active_slot={} flags={:#04x}",
+                    state.active_slot, state.flags
+                );
+                for slot in [Slot::A, Slot::B] {
+                    let m = state.slot_meta(slot);
+                    println!(
+                        "slot_{}: priority={} tries_remaining={} successful={} bootable={}",
+                        slot.as_str(),
+                        m.priority,
+                        m.tries_remaining,
+                        m.successful,
+                        m.is_bootable()
+                    );
+                }
+            }
+            AbCommands::MarkGood { path, slot } => {
+                let Some(target_slot) = Slot::parse(&slot) else {
+                    eprintln!("error: invalid slot '{slot}' (expected a or b)");
+                    std::process::exit(1);
+                };
+                let mut buf = [0u8; AB_STATE_SIZE];
+                let mut state = match fs::File::open(&path)
+                    .and_then(|mut f| f.read_exact(&mut buf))
+                    .and_then(|()| AbState::from_bytes(&buf))
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: failed to read A/B state {}: {e}", path.display());
+                        std::process::exit(1);
+                    }
+                };
+                state.mark_successful(target_slot);
+                let write_res = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|mut f| {
+                        f.seek(SeekFrom::Start(0))?;
+                        f.write_all(&state.to_bytes())?;
+                        f.sync_all()
+                    });
+                if let Err(e) = write_res {
+                    eprintln!("error: failed to update A/B state {}: {e}", path.display());
+                    std::process::exit(1);
+                }
+                println!(
+                    "marked slot '{}' successful and active in {}",
+                    target_slot.as_str(),
+                    path.display()
+                );
             }
         },
     }

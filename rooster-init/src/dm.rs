@@ -1,4 +1,5 @@
 use crate::luks2::UnlockedVolume;
+use crate::verity::VeritySuperblock;
 use rooster_common::cmdline::LuksMapping;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -17,6 +18,7 @@ const DM_DEV_CREATE: u64 = 0xC138_FD03;
 const DM_DEV_REMOVE: u64 = 0xC138_FD04;
 const DM_DEV_SUSPEND: u64 = 0xC138_FD06;
 const DM_TABLE_LOAD: u64 = 0xC138_FD09;
+const DM_READONLY_FLAG: u32 = 1 << 0;
 const BLKGETSIZE64: u64 = 0x8008_1272;
 
 #[repr(C)]
@@ -323,6 +325,206 @@ pub fn activate_crypt_device(
     Ok(mapper_path)
 }
 
+pub fn format_dm_verity_params(
+    data_maj_min: (u32, u32),
+    hash_maj_min: (u32, u32),
+    sb: &VeritySuperblock,
+    hash_start_block: u64,
+    root_hash: &str,
+    options: &[String],
+) -> String {
+    let salt_hex = if sb.salt.is_empty() {
+        "-".to_string()
+    } else {
+        encode_hex(&sb.salt).to_string()
+    };
+
+    let mut params = format!(
+        "{} {}:{} {}:{} {} {} {} {} {} {} {}",
+        sb.hash_type,
+        data_maj_min.0,
+        data_maj_min.1,
+        hash_maj_min.0,
+        hash_maj_min.1,
+        sb.data_block_size,
+        sb.hash_block_size,
+        sb.data_blocks,
+        hash_start_block,
+        sb.algorithm,
+        root_hash,
+        salt_hex
+    );
+
+    if !options.is_empty() {
+        params.push_str(&format!(" {} {}", options.len(), options.join(" ")));
+    }
+    params
+}
+
+pub fn activate_verity_device(
+    name: &str,
+    data_maj_min: (u32, u32),
+    hash_maj_min: (u32, u32),
+    sb: &VeritySuperblock,
+    hash_start_block: u64,
+    root_hash: &str,
+    options: &[String],
+) -> io::Result<(PathBuf, String)> {
+    let sectors_per_block = u64::from(sb.data_block_size / 512);
+    let length_sectors = sb
+        .data_blocks
+        .checked_mul(sectors_per_block)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dm-verity data device sector count overflow or zero",
+            )
+        })?;
+
+    let ctrl = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/mapper/control")?;
+    let ctrl_fd = ctrl.as_raw_fd();
+
+    let hdr_size = std::mem::size_of::<DmIoctl>();
+    let spec_size = std::mem::size_of::<DmTargetSpec>();
+
+    // 1. DM_DEV_CREATE
+    let dm_uuid = format!("VERITY-{}-{}", sb.uuid.replace('-', ""), name);
+    let mut create_hdr = DmIoctl::default();
+    copy_cstr_field(&mut create_hdr.name, name)?;
+    copy_cstr_field(&mut create_hdr.uuid, &dm_uuid)?;
+
+    let mut create_buf = vec![0u8; hdr_size];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&create_hdr as *const DmIoctl) as *const u8,
+            create_buf.as_mut_ptr(),
+            hdr_size,
+        );
+    }
+    dm_ioctl_call(ctrl_fd, DM_DEV_CREATE, &mut create_buf)?;
+
+    let created_hdr: DmIoctl =
+        unsafe { std::ptr::read_unaligned(create_buf.as_ptr() as *const DmIoctl) };
+    let minor = libc::minor(created_hdr.dev as libc::dev_t);
+
+    let res = (|| -> io::Result<()> {
+        // 2. DM_TABLE_LOAD with DM_READONLY_FLAG (dm-verity requires read-only table)
+        let params = format_dm_verity_params(
+            data_maj_min,
+            hash_maj_min,
+            sb,
+            hash_start_block,
+            root_hash,
+            options,
+        );
+        let params_len = params.len() + 1;
+        let total_unaligned = hdr_size + spec_size + params_len;
+        let total_aligned = (total_unaligned + 7) & !7;
+        let buf_len = total_aligned.max(4096);
+
+        let mut load_hdr = DmIoctl {
+            data_size: buf_len as u32,
+            data_start: hdr_size as u32,
+            target_count: 1,
+            flags: DM_READONLY_FLAG,
+            ..DmIoctl::default()
+        };
+        copy_cstr_field(&mut load_hdr.name, name)?;
+
+        let mut spec = DmTargetSpec {
+            sector_start: 0,
+            length: length_sectors,
+            status: 0,
+            next: 0,
+            target_type: [0u8; 16],
+        };
+        copy_cstr_field(&mut spec.target_type, "verity")?;
+
+        let mut load_buf = vec![0u8; buf_len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&load_hdr as *const DmIoctl) as *const u8,
+                load_buf.as_mut_ptr(),
+                hdr_size,
+            );
+            std::ptr::copy_nonoverlapping(
+                (&spec as *const DmTargetSpec) as *const u8,
+                load_buf.as_mut_ptr().add(hdr_size),
+                spec_size,
+            );
+        }
+        load_buf[hdr_size + spec_size..hdr_size + spec_size + params.len()]
+            .copy_from_slice(params.as_bytes());
+        load_buf[hdr_size + spec_size + params.len()] = 0;
+
+        dm_ioctl_call(ctrl_fd, DM_TABLE_LOAD, &mut load_buf)?;
+
+        // 3. DM_DEV_SUSPEND with flags = 0 (resume)
+        let mut resume_hdr = DmIoctl {
+            flags: 0,
+            ..DmIoctl::default()
+        };
+        copy_cstr_field(&mut resume_hdr.name, name)?;
+        let mut resume_buf = vec![0u8; hdr_size];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&resume_hdr as *const DmIoctl) as *const u8,
+                resume_buf.as_mut_ptr(),
+                hdr_size,
+            );
+        }
+        dm_ioctl_call(ctrl_fd, DM_DEV_SUSPEND, &mut resume_buf)?;
+
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        dm_dev_remove(ctrl_fd, name);
+        return Err(e);
+    }
+
+    let dm_node_name = format!("dm-{minor}");
+    let dm_node = PathBuf::from(format!("/dev/{dm_node_name}"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !dm_node.exists() {
+        if Instant::now() >= deadline {
+            dm_dev_remove(ctrl_fd, name);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out waiting for {}", dm_node.display()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    fs::create_dir_all("/dev/mapper")?;
+    let mapper_path = PathBuf::from(format!("/dev/mapper/{name}"));
+    if mapper_path.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&mapper_path);
+    }
+    symlink(&dm_node, &mapper_path)?;
+
+    Ok((mapper_path, dm_node_name))
+}
+
+pub fn remove_dm_device(name: &str) {
+    if let Ok(ctrl) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/mapper/control")
+    {
+        dm_dev_remove(ctrl.as_raw_fd(), name);
+    }
+    let mapper_path = PathBuf::from(format!("/dev/mapper/{name}"));
+    if mapper_path.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&mapper_path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,6 +571,43 @@ mod tests {
         assert_eq!(
             format_dm_crypt_params(&opts, (8, 2), &vol_4k).as_str(),
             "aes-xts-plain64 abcdef01 0 8:2 32768 4 sector_size:4096 allow_discards no_read_workqueue no_write_workqueue"
+        );
+    }
+
+    #[test]
+    fn formats_dm_verity_table_params() {
+        let sb = VeritySuperblock {
+            version: 1,
+            hash_type: 1,
+            uuid: "1234-5678".to_string(),
+            algorithm: "sha256".to_string(),
+            data_block_size: 4096,
+            hash_block_size: 4096,
+            data_blocks: 4096,
+            salt: vec![0xaa, 0xbb, 0xcc, 0xdd],
+        };
+        assert_eq!(
+            format_dm_verity_params((254, 1), (254, 2), &sb, 1, "00112233", &[]),
+            "1 254:1 254:2 4096 4096 4096 1 sha256 00112233 aabbccdd"
+        );
+
+        let sb_no_salt = VeritySuperblock {
+            salt: Vec::new(),
+            ..sb
+        };
+        assert_eq!(
+            format_dm_verity_params(
+                (8, 2),
+                (8, 3),
+                &sb_no_salt,
+                2,
+                "deadbeef",
+                &[
+                    "ignore_corruption".to_string(),
+                    "check_at_most_once".to_string()
+                ]
+            ),
+            "1 8:2 8:3 4096 4096 4096 2 sha256 deadbeef - 2 ignore_corruption check_at_most_once"
         );
     }
 }
