@@ -107,6 +107,7 @@ trap cleanup EXIT
 
 # 1. Build a minimal static Rust /sbin/init binary that records CLOCK_MONOTONIC and powers off QEMU.
 cat > "$WORKDIR/bench_init.rs" <<'EOF'
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
 
@@ -144,6 +145,10 @@ fn main() {
             -1.0
         }
     };
+
+    if let Ok(mut kmsg) = OpenOptions::new().write(true).open("/dev/kmsg") {
+        let _ = kmsg.write_all(b"<2>BENCH_BOOT_KMSG\n");
+    }
 
     emit(&format!("\nBENCH_BOOT_OK monotonic_ms={monotonic_ms:.3}\n"));
 
@@ -221,6 +226,23 @@ measure_build() {
 
     printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$label" "$img" "$img_bytes" "$build_ms" >> "$IMAGES_TSV"
 }
+
+# Warm page cache before timing initramfs builds.
+"$ROOSTER_BIN_PATH" build \
+    --universal \
+    --kernel "$KVER" \
+    --init-bin "$ROOSTER_INIT_FULL_BIN" \
+    --output "$WORKDIR/warmup-rooster.img" \
+    --compression "$COMPRESSION" >/dev/null
+"$BOOSTER_BIN_PATH" build \
+    --force \
+    --universal \
+    --compression "$COMPRESSION" \
+    --init-binary "$BOOSTER_INIT_BIN" \
+    --kernel-version "$KVER" \
+    --config "$WORKDIR/booster.yaml" \
+    "$WORKDIR/warmup-booster.img" >/dev/null
+rm -f "$WORKDIR/warmup-rooster.img" "$WORKDIR/warmup-booster.img"
 
 ROOSTER_FULL_IMG="$WORKDIR/initramfs-rooster-full.img"
 measure_build "rooster-full" "rooster (full)" "$ROOSTER_FULL_IMG" \
@@ -327,9 +349,11 @@ if not mono_match:
 monotonic_ms = float(mono_match.group(1))
 
 init_match = re.search(r"\[\s*([0-9]+(?:\.[0-9]+)?)\]\s+Run /init as init process", text)
-if init_match:
+kmsg_match = re.search(r"\[\s*([0-9]+(?:\.[0-9]+)?)\]\s+BENCH_BOOT_KMSG", text)
+if init_match and kmsg_match:
     run_init_ms = float(init_match.group(1)) * 1000.0
-    initramfs_ms = f"{monotonic_ms - run_init_ms:.3f}"
+    kmsg_ms = float(kmsg_match.group(1)) * 1000.0
+    initramfs_ms = f"{kmsg_ms - run_init_ms:.3f}"
 else:
     initramfs_ms = "null"
 
