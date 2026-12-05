@@ -2,6 +2,7 @@
 <p align="center">
   <img src="docs/rooster.png" alt="Rooster initramfs generator" width="250">
 </p>
+
 A fast, udev-less Linux initramfs generator and PID 1 `init` binary written in Rust, modeled after [booster](https://github.com/anatol/booster).
 
 ## Architecture
