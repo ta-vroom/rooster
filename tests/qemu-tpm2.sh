@@ -148,7 +148,8 @@ sudo cryptsetup open --type luks2 --key-file "$WORKDIR/pw_file" "$WORKDIR/luks.i
 sudo dd if="$WORKDIR/part.ext4" of="/dev/mapper/$DM_NAME" bs=1M conv=fsync status=none
 sudo cryptsetup close "$DM_NAME"
 
-# 4. Seal raw_secret.bin against PCR 7 using swtpm and import systemd-tpm2 token.
+# 4. Seal raw_secret.bin against PCR 15 using swtpm and import systemd-tpm2 token.
+# (PCR 15 is untouched by SeaBIOS POST, unlike PCRs 0-7 which receive EV_SEPARATOR.)
 mkdir -p "$WORKDIR/tpmstate"
 swtpm socket \
     --tpm2 \
@@ -174,7 +175,7 @@ tpm2_createprimary \
     -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda|restricted|decrypt' \
     -c "$WORKDIR/primary.ctx"
 tpm2_startauthsession --policy-session -S "$WORKDIR/session.ctx"
-tpm2_policypcr -S "$WORKDIR/session.ctx" -l sha256:7 -L "$WORKDIR/policy.digest"
+tpm2_policypcr -S "$WORKDIR/session.ctx" -l sha256:15 -L "$WORKDIR/policy.digest"
 tpm2_create \
     -C "$WORKDIR/primary.ctx" \
     -a 'fixedtpm|fixedparent|adminwithpolicy|noda' \
@@ -205,7 +206,7 @@ token = {
     "type": "systemd-tpm2",
     "keyslots": ["1"],
     "tpm2-blob": base64.b64encode(blob).decode("ascii"),
-    "tpm2-pcrs": [7],
+    "tpm2-pcrs": [15],
     "tpm2-pcr-bank": "sha256",
     "tpm2-primary-alg": "ecc",
     "tpm2-policy-hash": policy.hex(),
@@ -278,14 +279,14 @@ run_qemu_tpm2_case() {
 
     start_swtpm_unix
 
-    python3 - "$KIMAGE" "$WORKDIR/initramfs.img" "$WORKDIR/disk.img" "$WORKDIR/swtpm.sock" "$append_cmdline" "$FALLBACK_PASS" "$expect_prompt" "$log_file" "$KVM_ARGS" <<'PYEOF'
+    python3 - "$label" "$KIMAGE" "$WORKDIR/initramfs.img" "$WORKDIR/disk.img" "$WORKDIR/swtpm.sock" "$append_cmdline" "$FALLBACK_PASS" "$expect_prompt" "$log_file" "$WORKDIR/swtpm-qemu.log" "$KVM_ARGS" <<'PYEOF'
 import os
 import select
 import subprocess
 import sys
 import time
 
-kimage, initrd, disk, sock, cmdline, passphrase, expect_prompt_str, log_file, kvm_arg = sys.argv[1:10]
+label, kimage, initrd, disk, sock, cmdline, passphrase, expect_prompt_str, log_file, swtpm_log, kvm_arg = sys.argv[1:12]
 expect_prompt = expect_prompt_str == "yes"
 
 cmd = ["qemu-system-x86_64"]
@@ -332,6 +333,9 @@ while time.monotonic() < deadline:
                 proc.stdin.write((passphrase + "\n").encode("utf-8"))
                 proc.stdin.flush()
                 sent_pass = True
+            elif not expect_prompt:
+                proc.kill()
+                break
         if b"ROOSTER_BOOT_OK" in buf:
             break
     elif proc.poll() is not None:
@@ -346,19 +350,29 @@ except subprocess.TimeoutExpired:
 with open(log_file, "wb") as f:
     f.write(buf)
 
-if b"ROOSTER_BOOT_OK" not in buf:
-    sys.stderr.write(f"error: QEMU TPM2 test '{label}' failed. Serial log:\n")
-    sys.stderr.write(buf.decode("utf-8", errors="replace"))
-    sys.exit(1)
+def dump_swtpm_log():
+    if os.path.exists(swtpm_log):
+        with open(swtpm_log, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        if content:
+            sys.stderr.write(f"swtpm log ({swtpm_log}):\n{content}\n")
 
 if not expect_prompt and saw_prompt:
     sys.stderr.write(f"error: QEMU TPM2 test '{label}' unexpectedly prompted for passphrase\n")
     sys.stderr.write(buf.decode("utf-8", errors="replace"))
+    dump_swtpm_log()
+    sys.exit(1)
+
+if b"ROOSTER_BOOT_OK" not in buf:
+    sys.stderr.write(f"error: QEMU TPM2 test '{label}' failed. Serial log:\n")
+    sys.stderr.write(buf.decode("utf-8", errors="replace"))
+    dump_swtpm_log()
     sys.exit(1)
 
 if expect_prompt and not saw_prompt:
     sys.stderr.write(f"error: QEMU TPM2 test '{label}' did not prompt for fallback passphrase\n")
     sys.stderr.write(buf.decode("utf-8", errors="replace"))
+    dump_swtpm_log()
     sys.exit(1)
 PYEOF
 
