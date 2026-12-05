@@ -1149,7 +1149,7 @@ pub struct SshUnlockServer {
     local_addr: SocketAddr,
     state: Arc<(Mutex<UnlockPromptState>, Condvar)>,
     shutdown: Arc<AtomicBool>,
-    attempt_rx: mpsc::Receiver<PassphraseAttempt>,
+    attempt_rx: Mutex<mpsc::Receiver<PassphraseAttempt>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -1217,7 +1217,7 @@ impl SshUnlockServer {
             local_addr,
             state,
             shutdown,
-            attempt_rx,
+            attempt_rx: Mutex::new(attempt_rx),
             accept_thread: Some(accept_thread),
         })
     }
@@ -1242,7 +1242,10 @@ impl SshUnlockServer {
     }
 
     pub fn recv_attempt_timeout(&self, timeout: Duration) -> Option<PassphraseAttempt> {
-        self.attempt_rx.recv_timeout(timeout).ok()
+        self.attempt_rx
+            .lock()
+            .ok()
+            .and_then(|rx| rx.recv_timeout(timeout).ok())
     }
 
     pub fn finish_and_shutdown(&mut self) {

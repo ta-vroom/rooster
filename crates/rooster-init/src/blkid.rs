@@ -39,6 +39,63 @@ impl ProbeOpts {
     }
 }
 
+pub const GPT_FLAG_READ_ONLY: u64 = 1u64 << 60;
+pub const GPT_FLAG_NO_AUTO: u64 = 1u64 << 63;
+
+/// Returns the Discoverable Partitions Specification GPT root partition type GUID
+/// for the current target architecture.
+pub fn native_gpt_root_type_guid() -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some("4f68bce3-e8cd-4db1-96e7-fbcaf984b709")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some("b921b045-1df0-41c3-af44-4c6f280d3fae")
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Some("44479540-f297-41b2-9af7-d131d5f0458a")
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        Some("69dad710-2ce4-4e3c-b16c-21a1d49abed3")
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        Some("72ec70a6-cf74-40e6-bd49-4bda08e8f224")
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        Some("77055800-792c-4f94-b39a-98c91b762bb6")
+    }
+    #[cfg(target_arch = "s390x")]
+    {
+        Some("5eead9a9-fe09-4a1e-a1d7-520d00531306")
+    }
+    #[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+    {
+        Some("912ade1d-a839-4913-8964-a10eee08fbd2")
+    }
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big"))]
+    {
+        Some("c31c45e6-3f39-412e-80fb-4809c4980599")
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+        target_arch = "powerpc64"
+    )))]
+    {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsInfo {
     pub fs_type: &'static str,
@@ -51,6 +108,8 @@ pub struct PartInfo {
     pub part_num: u32,
     pub part_uuid: String,
     pub part_label: Option<String>,
+    pub part_type_guid: Option<String>,
+    pub gpt_flags: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +118,8 @@ pub struct DeviceProbe {
     pub fs: Option<FsInfo>,
     pub part_uuid: Option<String>,
     pub part_label: Option<String>,
+    pub part_type_guid: Option<String>,
+    pub gpt_flags: u64,
     pub major_minor: Option<(u32, u32)>,
 }
 
@@ -518,6 +579,51 @@ pub fn probe_filesystem_with_opts<R: Read + Seek>(
         }
     }
 
+    // 5. Check Linux swap / hibernation suspend headers across common page sizes.
+    for page_size in [4096u64, 16384u64, 65536u64] {
+        let mut magic = [0u8; 10];
+        if !read_at(reader, page_size - 10, &mut magic)? {
+            continue;
+        }
+        let fs_type = if &magic == b"SWAPSPACE2" {
+            Some("swap")
+        } else if magic.starts_with(b"S1SUSPEND")
+            || magic.starts_with(b"S2SUSPEND")
+            || magic.starts_with(b"ULSUSPEND")
+        {
+            Some("swsuspend")
+        } else if &magic == b"SWAP-SPACE" {
+            return Ok(Some(FsInfo {
+                fs_type: "swap",
+                uuid: None,
+                label: None,
+            }));
+        } else {
+            None
+        };
+
+        if let Some(fs_type) = fs_type {
+            let mut info = [0u8; 44];
+            let (uuid, label) = if read_at(reader, 1024, &mut info)? {
+                let raw_uuid: [u8; 16] = info[12..28].try_into().unwrap();
+                let uuid = if is_all_zero(&raw_uuid) {
+                    None
+                } else {
+                    Some(format_uuid_be(&raw_uuid))
+                };
+                let label = parse_c_str(&info[28..44]);
+                (uuid, label)
+            } else {
+                (None, None)
+            };
+            return Ok(Some(FsInfo {
+                fs_type,
+                uuid,
+                label,
+            }));
+        }
+    }
+
     Ok(None)
 }
 
@@ -525,13 +631,18 @@ fn parse_gpt_entry(entry: &[u8], part_num: u32) -> Option<PartInfo> {
     if entry.len() < 128 || is_all_zero(&entry[0..16]) {
         return None;
     }
+    let type_guid: [u8; 16] = entry[0..16].try_into().unwrap();
+    let part_type_guid = Some(format_gpt_guid(&type_guid));
     let uniq_guid: [u8; 16] = entry[16..32].try_into().unwrap();
     let part_uuid = format_gpt_guid(&uniq_guid);
+    let gpt_flags = u64::from_le_bytes(entry[48..56].try_into().unwrap());
     let part_label = parse_utf16le_str(&entry[56..128]);
     Some(PartInfo {
         part_num,
         part_uuid,
         part_label,
+        part_type_guid,
+        gpt_flags,
     })
 }
 
@@ -624,6 +735,8 @@ pub fn probe_mbr_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<Pa
             part_num: idx + 1,
             part_uuid: format!("{disk_sig:08x}-{:02x}", idx + 1),
             part_label: None,
+            part_type_guid: None,
+            gpt_flags: 0,
         });
     }
     Ok(parts)
@@ -710,10 +823,14 @@ pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
     let (major_minor, partn, mut part_label) = read_uevent_info(dev_name);
 
     let mut part_uuid = None;
+    let mut part_type_guid = None;
+    let mut gpt_flags = 0;
     if let Some(pnum) = partn
         && let Some(info) = probe_parent_partition(dev_name, pnum)
     {
         part_uuid = Some(info.part_uuid);
+        part_type_guid = info.part_type_guid;
+        gpt_flags = info.gpt_flags;
         if part_label.is_none() {
             part_label = info.part_label;
         }
@@ -724,6 +841,8 @@ pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
         fs,
         part_uuid,
         part_label,
+        part_type_guid,
+        gpt_flags,
         major_minor,
     })
 }
@@ -751,6 +870,8 @@ pub fn probe_block_device_for_spec(
                 fs,
                 part_uuid: None,
                 part_label: None,
+                part_type_guid: None,
+                gpt_flags: 0,
                 major_minor,
             })
         }
@@ -765,6 +886,8 @@ pub fn probe_block_device_for_spec(
                 fs,
                 part_uuid: None,
                 part_label: None,
+                part_type_guid: None,
+                gpt_flags: 0,
                 major_minor,
             })
         }
@@ -778,6 +901,8 @@ pub fn probe_block_device_for_spec(
                     fs,
                     part_uuid: None,
                     part_label,
+                    part_type_guid: None,
+                    gpt_flags: 0,
                     major_minor,
                 });
             }
@@ -795,6 +920,8 @@ pub fn probe_block_device_for_spec(
                 fs,
                 part_uuid: Some(info.part_uuid),
                 part_label,
+                part_type_guid: info.part_type_guid,
+                gpt_flags: info.gpt_flags,
                 major_minor,
             })
         }
@@ -811,6 +938,8 @@ pub fn probe_block_device_for_spec(
                 fs,
                 part_uuid: Some(info.part_uuid),
                 part_label: part_label.or(info.part_label),
+                part_type_guid: info.part_type_guid,
+                gpt_flags: info.gpt_flags,
                 major_minor,
             })
         }
@@ -829,6 +958,8 @@ pub fn probe_block_device_for_spec(
                 fs: Some(fs),
                 part_uuid: None,
                 part_label: None,
+                part_type_guid: None,
+                gpt_flags: 0,
                 major_minor,
             })
         }
@@ -843,6 +974,30 @@ pub fn probe_block_device_for_spec(
                 fs: Some(fs),
                 part_uuid: None,
                 part_label: None,
+                part_type_guid: None,
+                gpt_flags: 0,
+                major_minor,
+            })
+        }
+        RootSpec::GptAuto => {
+            let target_guid = native_gpt_root_type_guid()?;
+            let (major_minor, partn, part_label) = read_uevent_info(dev_name);
+            let pnum = partn?;
+            let info = probe_parent_partition(dev_name, pnum)?;
+            let type_guid = info.part_type_guid.as_deref()?;
+            if !type_guid.eq_ignore_ascii_case(target_guid)
+                || (info.gpt_flags & GPT_FLAG_NO_AUTO) != 0
+            {
+                return None;
+            }
+            let fs = probe_dev_fs(&dev_path, opts);
+            Some(DeviceProbe {
+                dev_path,
+                fs,
+                part_uuid: Some(info.part_uuid),
+                part_label: part_label.or(info.part_label),
+                part_type_guid: info.part_type_guid,
+                gpt_flags: info.gpt_flags,
                 major_minor,
             })
         }
@@ -877,6 +1032,16 @@ pub fn matches_root_spec(probe: &DeviceProbe, spec: &RootSpec) -> bool {
             .is_some_and(|found| found.eq_ignore_ascii_case(u)),
         RootSpec::PartLabel(l) => probe.part_label.as_ref().is_some_and(|found| found == l),
         RootSpec::MajorMinor(maj, min) => probe.major_minor == Some((*maj, *min)),
+        RootSpec::GptAuto => {
+            let Some(target_guid) = native_gpt_root_type_guid() else {
+                return false;
+            };
+            probe
+                .part_type_guid
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(target_guid))
+                && (probe.gpt_flags & GPT_FLAG_NO_AUTO) == 0
+        }
         RootSpec::Zfs(_) => false,
     }
 }
@@ -1033,6 +1198,8 @@ mod tests {
             }),
             part_uuid: Some("aaaa-bbbb".to_string()),
             part_label: Some("Linux Root".to_string()),
+            part_type_guid: None,
+            gpt_flags: 0,
             major_minor: Some((254, 2)),
         };
 
@@ -1078,6 +1245,8 @@ mod tests {
             fs: Some(info),
             part_uuid: None,
             part_label: None,
+            part_type_guid: None,
+            gpt_flags: 0,
             major_minor: Some((254, 2)),
         };
         assert!(matches_root_spec(
@@ -1218,5 +1387,113 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn encode_gpt_guid(guid: &str) -> [u8; 16] {
+        let hex: String = guid.chars().filter(|&c| c != '-').collect();
+        let bytes: Vec<u8> = (0..16)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        [
+            bytes[3], bytes[2], bytes[1], bytes[0], bytes[5], bytes[4], bytes[7], bytes[6],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]
+    }
+
+    #[test]
+    fn probes_gpt_autodiscovery_type_guid_and_flags() {
+        let Some(native_guid) = native_gpt_root_type_guid() else {
+            return;
+        };
+        let mut gpt = vec![0u8; 4096];
+        gpt[512..520].copy_from_slice(b"EFI PART");
+        gpt[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        gpt[512 + 80..512 + 84].copy_from_slice(&3u32.to_le_bytes());
+        gpt[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+
+        // Entry 1: native root GUID, read-only flag
+        let e0 = 1024;
+        gpt[e0..e0 + 16].copy_from_slice(&encode_gpt_guid(native_guid));
+        gpt[e0 + 16..e0 + 32].copy_from_slice(&[0x11; 16]);
+        gpt[e0 + 48..e0 + 56].copy_from_slice(&GPT_FLAG_READ_ONLY.to_le_bytes());
+
+        // Entry 2: native root GUID with NO_AUTO flag
+        let e1 = 1024 + 128;
+        gpt[e1..e1 + 16].copy_from_slice(&encode_gpt_guid(native_guid));
+        gpt[e1 + 16..e1 + 32].copy_from_slice(&[0x22; 16]);
+        gpt[e1 + 48..e1 + 56].copy_from_slice(&GPT_FLAG_NO_AUTO.to_le_bytes());
+
+        // Entry 3: non-root GUID (EFI System Partition)
+        let e2 = 1024 + 256;
+        gpt[e2..e2 + 16].copy_from_slice(&encode_gpt_guid("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"));
+        gpt[e2 + 16..e2 + 32].copy_from_slice(&[0x33; 16]);
+
+        let parts = probe_gpt_partitions(&mut Cursor::new(gpt)).unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].part_type_guid.as_deref(), Some(native_guid));
+        assert_eq!(parts[0].gpt_flags, GPT_FLAG_READ_ONLY);
+
+        let p0 = DeviceProbe {
+            dev_path: PathBuf::from("/dev/vda1"),
+            fs: None,
+            part_uuid: Some(parts[0].part_uuid.clone()),
+            part_label: None,
+            part_type_guid: parts[0].part_type_guid.clone(),
+            gpt_flags: parts[0].gpt_flags,
+            major_minor: Some((254, 1)),
+        };
+        assert!(matches_root_spec(&p0, &RootSpec::GptAuto));
+
+        let p1 = DeviceProbe {
+            dev_path: PathBuf::from("/dev/vda2"),
+            fs: None,
+            part_uuid: Some(parts[1].part_uuid.clone()),
+            part_label: None,
+            part_type_guid: parts[1].part_type_guid.clone(),
+            gpt_flags: parts[1].gpt_flags,
+            major_minor: Some((254, 2)),
+        };
+        assert!(!matches_root_spec(&p1, &RootSpec::GptAuto));
+
+        let p2 = DeviceProbe {
+            dev_path: PathBuf::from("/dev/vda3"),
+            fs: None,
+            part_uuid: Some(parts[2].part_uuid.clone()),
+            part_label: None,
+            part_type_guid: parts[2].part_type_guid.clone(),
+            gpt_flags: parts[2].gpt_flags,
+            major_minor: Some((254, 3)),
+        };
+        assert!(!matches_root_spec(&p2, &RootSpec::GptAuto));
+    }
+
+    #[test]
+    fn probes_linux_swap_and_swsuspend_headers() {
+        let mut swap = vec![0u8; 4096];
+        swap[4096 - 10..4096].copy_from_slice(b"SWAPSPACE2");
+        swap[1024 + 12..1024 + 28].copy_from_slice(&[
+            0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00,
+            0xaa, 0xbb,
+        ]);
+        swap[1024 + 28..1024 + 35].copy_from_slice(b"myswap\0");
+        let swap_info = probe_filesystem(&mut Cursor::new(swap)).unwrap().unwrap();
+        assert_eq!(swap_info.fs_type, "swap");
+        assert_eq!(
+            swap_info.uuid.as_deref(),
+            Some("aabbccdd-1122-3344-5566-77889900aabb")
+        );
+        assert_eq!(swap_info.label.as_deref(), Some("myswap"));
+
+        let mut susp = vec![0u8; 4096];
+        susp[4096 - 10..4096].copy_from_slice(b"S1SUSPEND\0");
+        susp[1024 + 12..1024 + 28].copy_from_slice(&[0x12; 16]);
+        susp[1024 + 28..1024 + 35].copy_from_slice(b"hibern\0");
+        let susp_info = probe_filesystem(&mut Cursor::new(susp)).unwrap().unwrap();
+        assert_eq!(susp_info.fs_type, "swsuspend");
+        assert_eq!(
+            susp_info.uuid.as_deref(),
+            Some("12121212-1212-1212-1212-121212121212")
+        );
+        assert_eq!(susp_info.label.as_deref(), Some("hibern"));
     }
 }

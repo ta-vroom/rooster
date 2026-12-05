@@ -8,6 +8,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
@@ -15,6 +17,7 @@ use zeroize::{Zeroize, Zeroizing};
 const CTAPHID_PING: u8 = 0x01;
 const CTAPHID_INIT: u8 = 0x06;
 const CTAPHID_CBOR: u8 = 0x10;
+const CTAPHID_CANCEL: u8 = 0x11;
 const CTAPHID_KEEPALIVE: u8 = 0x3B;
 const CTAPHID_ERROR: u8 = 0x3F;
 
@@ -35,7 +38,11 @@ const CTAP2_PIN_SUBCMD_GET_PIN_UV_AUTH_TOKEN_USING_PIN_WITH_PERMS: u64 = 0x09;
 const CTAP2_PIN_PERM_GA: u64 = 0x02;
 
 const CTAP1_ERR_INVALID_PARAMETER: u8 = 0x02;
+const CTAP2_ERR_INVALID_CREDENTIAL: u8 = 0x22;
 const CTAP2_ERR_INVALID_SUBCOMMAND: u8 = 0x27;
+const CTAP2_ERR_UNSUPPORTED_OPTION: u8 = 0x2B;
+const CTAP2_ERR_NO_CREDENTIALS: u8 = 0x2E;
+const CTAP2_ERR_PIN_REQUIRED: u8 = 0x36;
 
 const MAX_CBOR_DEPTH: usize = 16;
 
@@ -529,9 +536,24 @@ pub trait CtapTransport {
     ) -> io::Result<(u8, Vec<u8>)>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrecheckResult {
+    Matched,
+    NoMatch,
+    Unsupported,
+}
+
+#[derive(Debug)]
+pub enum Fido2UnlockResult {
+    Unlocked(Zeroizing<Vec<u8>>),
+    WrongKey,
+    Cancelled,
+}
+
 pub struct HidrawTransport {
     file: File,
     cid: u32,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl HidrawTransport {
@@ -540,9 +562,27 @@ impl HidrawTransport {
         let mut transport = Self {
             file,
             cid: CTAPHID_BROADCAST_CID,
+            cancel: None,
         };
         transport.init_channel()?;
         Ok(transport)
+    }
+
+    pub fn open_cancellable(path: &Path, cancel: Arc<AtomicBool>) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut transport = Self {
+            file,
+            cid: CTAPHID_BROADCAST_CID,
+            cancel: Some(cancel),
+        };
+        transport.init_channel()?;
+        Ok(transport)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     fn write_packet(&mut self, pkt: &[u8; CTAPHID_PACKET_SIZE]) -> io::Result<()> {
@@ -628,6 +668,15 @@ impl HidrawTransport {
         let mut touch_notified = false;
 
         let (resp_cmd, total_len, mut buf) = loop {
+            if self.is_cancelled() {
+                if cid != CTAPHID_BROADCAST_CID {
+                    let _ = self.send_message(cid, CTAPHID_CANCEL, &[]);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "FIDO2 operation cancelled",
+                ));
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err(io::Error::new(
@@ -635,7 +684,22 @@ impl HidrawTransport {
                     "timed out waiting for FIDO2 device",
                 ));
             }
-            let pkt = self.read_packet(rem.as_millis().min(30_000) as i32)?;
+            let pkt = match self.read_packet(rem.as_millis().min(100) as i32) {
+                Ok(pkt) => pkt,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    if self.is_cancelled() {
+                        if cid != CTAPHID_BROADCAST_CID {
+                            let _ = self.send_message(cid, CTAPHID_CANCEL, &[]);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "FIDO2 operation cancelled",
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let pkt_cid = u32::from_be_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
             if pkt_cid != cid {
                 continue;
@@ -667,6 +731,15 @@ impl HidrawTransport {
 
         let mut expected_seq = 0u8;
         while buf.len() < total_len {
+            if self.is_cancelled() {
+                if cid != CTAPHID_BROADCAST_CID {
+                    let _ = self.send_message(cid, CTAPHID_CANCEL, &[]);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "FIDO2 operation cancelled",
+                ));
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err(io::Error::new(
@@ -674,7 +747,11 @@ impl HidrawTransport {
                     "timed out reading FIDO2 continuation packet",
                 ));
             }
-            let pkt = self.read_packet(rem.as_millis().min(5_000) as i32)?;
+            let pkt = match self.read_packet(rem.as_millis().min(100) as i32) {
+                Ok(pkt) => pkt,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
+                Err(e) => return Err(e),
+            };
             let pkt_cid = u32::from_be_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]);
             if pkt_cid != cid {
                 continue;
@@ -1154,12 +1231,61 @@ fn extract_hmac_secret_bytes(auth_data: &[u8]) -> io::Result<Vec<u8>> {
     Ok(secret_enc.to_vec())
 }
 
-pub fn unlock_token_with_transport<T: CtapTransport>(
+pub fn precheck_credential_with_transport<T: CtapTransport>(
+    transport: &mut T,
+    token: &Fido2Token,
+) -> io::Result<PrecheckResult> {
+    let client_data_hash: [u8; 32] = Sha256::digest(b"rooster-fido2-precheck").into();
+    let allow_list = CborValue::Array(vec![CborValue::Map(vec![
+        (
+            CborValue::Text("type".to_string()),
+            CborValue::Text("public-key".to_string()),
+        ),
+        (
+            CborValue::Text("id".to_string()),
+            CborValue::Bytes(token.credential.clone()),
+        ),
+    ])]);
+    let options = CborValue::Map(vec![(
+        CborValue::Text("up".to_string()),
+        CborValue::Bool(false),
+    )]);
+    let req = CborValue::Map(vec![
+        (CborValue::Unsigned(1), CborValue::Text(token.rp.clone())),
+        (
+            CborValue::Unsigned(2),
+            CborValue::Bytes(client_data_hash.to_vec()),
+        ),
+        (CborValue::Unsigned(3), allow_list),
+        (CborValue::Unsigned(5), options),
+    ]);
+
+    let mut noop = || {};
+    let (status, _) = transport.ctap_cbor(CTAP2_CMD_GET_ASSERTION, &req.encode(), &mut noop)?;
+    match status {
+        0x00 | CTAP2_ERR_PIN_REQUIRED => Ok(PrecheckResult::Matched),
+        CTAP2_ERR_NO_CREDENTIALS | CTAP2_ERR_INVALID_CREDENTIAL => Ok(PrecheckResult::NoMatch),
+        CTAP2_ERR_UNSUPPORTED_OPTION | CTAP1_ERR_INVALID_PARAMETER => {
+            Ok(PrecheckResult::Unsupported)
+        }
+        _ => Ok(PrecheckResult::Unsupported),
+    }
+}
+
+pub fn precheck_credential(dev_path: &Path, token: &Fido2Token) -> io::Result<PrecheckResult> {
+    let mut transport = HidrawTransport::open(dev_path)?;
+    let mut noop = || {};
+    let info = ctap_cbor_checked(&mut transport, CTAP2_CMD_GET_INFO, None, &mut noop)?;
+    let _ = select_protocol(&info)?;
+    precheck_credential_with_transport(&mut transport, token)
+}
+
+pub fn unlock_token_with_transport_checked<T: CtapTransport>(
     transport: &mut T,
     token: &Fido2Token,
     get_pin: &mut dyn FnMut() -> io::Result<Zeroizing<String>>,
     on_touch_required: &mut dyn FnMut(),
-) -> io::Result<Zeroizing<Vec<u8>>> {
+) -> io::Result<Fido2UnlockResult> {
     if token.salt.len() != 32 && token.salt.len() != 64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1171,10 +1297,26 @@ pub fn unlock_token_with_transport<T: CtapTransport>(
     }
 
     // 1. authenticatorGetInfo
-    let info = ctap_cbor_checked(transport, CTAP2_CMD_GET_INFO, None, on_touch_required)?;
+    let info = match ctap_cbor_checked(transport, CTAP2_CMD_GET_INFO, None, on_touch_required) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            return Ok(Fido2UnlockResult::Cancelled);
+        }
+        Err(e) => return Err(e),
+    };
     let protocol = select_protocol(&info)?;
 
-    // 2. authenticatorClientPIN(getKeyAgreement)
+    // 2. Silent credential pre-check before requesting PIN or touch.
+    match precheck_credential_with_transport(transport, token) {
+        Ok(PrecheckResult::NoMatch) => return Ok(Fido2UnlockResult::WrongKey),
+        Ok(PrecheckResult::Matched | PrecheckResult::Unsupported) => {}
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            return Ok(Fido2UnlockResult::Cancelled);
+        }
+        Err(e) => return Err(e),
+    }
+
+    // 3. authenticatorClientPIN(getKeyAgreement)
     let ka_req = CborValue::Map(vec![
         (
             CborValue::Unsigned(1),
@@ -1185,12 +1327,18 @@ pub fn unlock_token_with_transport<T: CtapTransport>(
             CborValue::Unsigned(CTAP2_PIN_SUBCMD_GET_KEY_AGREEMENT),
         ),
     ]);
-    let ka_resp = ctap_cbor_checked(
+    let ka_resp = match ctap_cbor_checked(
         transport,
         CTAP2_CMD_CLIENT_PIN,
         Some(&ka_req),
         on_touch_required,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            return Ok(Fido2UnlockResult::Cancelled);
+        }
+        Err(e) => return Err(e),
+    };
     let auth_cose = ka_resp.map_get_int(1).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1205,22 +1353,34 @@ pub fn unlock_token_with_transport<T: CtapTransport>(
     let ecdh_shared_x = sk.ecdh(&auth_x, &auth_y)?;
     let proto_state = PinUvState::new(protocol, &ecdh_shared_x);
 
-    // 3. Obtain PIN token if PIN is required by token metadata.
+    // 4. Obtain PIN token if PIN is required by token metadata.
     let pin_uv_auth_token = if token.client_pin_required {
-        let pin = get_pin()?;
-        Some(obtain_pin_token(
+        let pin = match get_pin() {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                return Ok(Fido2UnlockResult::Cancelled);
+            }
+            Err(e) => return Err(e),
+        };
+        match obtain_pin_token(
             transport,
             &proto_state,
             &platform_cose,
             &token.rp,
             pin.as_bytes(),
             on_touch_required,
-        )?)
+        ) {
+            Ok(tok) => Some(tok),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                return Ok(Fido2UnlockResult::Cancelled);
+            }
+            Err(e) => return Err(e),
+        }
     } else {
         None
     };
 
-    // 4. authenticatorGetAssertion with hmac-secret extension.
+    // 5. authenticatorGetAssertion with hmac-secret extension.
     let client_data_hash: [u8; 32] = Sha256::digest(b"rooster-fido2-unlock").into();
     let salt_enc = proto_state.encrypt(&token.salt)?;
     let salt_auth = proto_state.authenticate_shared(&salt_enc);
@@ -1278,12 +1438,18 @@ pub fn unlock_token_with_transport<T: CtapTransport>(
         ));
     }
 
-    let ga_resp = ctap_cbor_checked(
+    let ga_resp = match ctap_cbor_checked(
         transport,
         CTAP2_CMD_GET_ASSERTION,
         Some(&CborValue::Map(ga_entries)),
         on_touch_required,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            return Ok(Fido2UnlockResult::Cancelled);
+        }
+        Err(e) => return Err(e),
+    };
 
     let auth_data = ga_resp
         .map_get_int(2)
@@ -1300,17 +1466,47 @@ pub fn unlock_token_with_transport<T: CtapTransport>(
     if secret.len() > 32 && token.salt.len() == 32 {
         secret.truncate(32);
     }
-    Ok(secret)
+    Ok(Fido2UnlockResult::Unlocked(secret))
 }
 
-pub fn unlock_token(
-    dev_path: &Path,
+#[cfg(test)]
+pub fn unlock_token_with_transport<T: CtapTransport>(
+    transport: &mut T,
     token: &Fido2Token,
     get_pin: &mut dyn FnMut() -> io::Result<Zeroizing<String>>,
     on_touch_required: &mut dyn FnMut(),
 ) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut transport = HidrawTransport::open(dev_path)?;
-    unlock_token_with_transport(&mut transport, token, get_pin, on_touch_required)
+    match unlock_token_with_transport_checked(transport, token, get_pin, on_touch_required)? {
+        Fido2UnlockResult::Unlocked(secret) => Ok(secret),
+        Fido2UnlockResult::WrongKey => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "FIDO2 key does not hold matching credential",
+        )),
+        Fido2UnlockResult::Cancelled => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "FIDO2 operation cancelled",
+        )),
+    }
+}
+
+pub fn unlock_token_cancellable(
+    dev_path: &Path,
+    token: &Fido2Token,
+    cancel: Arc<AtomicBool>,
+    get_pin: &mut dyn FnMut() -> io::Result<Zeroizing<String>>,
+    on_touch_required: &mut dyn FnMut(),
+) -> io::Result<Fido2UnlockResult> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(Fido2UnlockResult::Cancelled);
+    }
+    let mut transport = match HidrawTransport::open_cancellable(dev_path, cancel) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            return Ok(Fido2UnlockResult::Cancelled);
+        }
+        Err(e) => return Err(e),
+    };
+    unlock_token_with_transport_checked(&mut transport, token, get_pin, on_touch_required)
 }
 
 #[cfg(test)]
@@ -1382,6 +1578,7 @@ mod tests {
         include_at_in_auth_data: bool,
         saw_pin_with_perms: bool,
         saw_legacy_pin_token: bool,
+        precheck_status_override: Option<u8>,
     }
 
     impl MockAuthenticator {
@@ -1405,6 +1602,7 @@ mod tests {
                 include_at_in_auth_data: false,
                 saw_pin_with_perms: false,
                 saw_legacy_pin_token: false,
+                precheck_status_override: None,
             }
         }
     }
@@ -1507,17 +1705,33 @@ mod tests {
                     }
                 }
                 CTAP2_CMD_GET_ASSERTION => {
-                    on_touch_required();
                     let req = CborValue::decode_exact(payload)?;
                     assert_eq!(
                         req.map_get_int(1),
                         Some(&CborValue::Text(self.expected_rp.clone()))
                     );
                     let allow = req.map_get_int(3).unwrap().as_array().unwrap();
-                    assert_eq!(
-                        allow[0].map_get_str("id").unwrap().as_bytes(),
-                        Some(self.expected_credential.as_slice())
-                    );
+                    let cred_id = allow[0].map_get_str("id").unwrap().as_bytes().unwrap();
+
+                    // Silent pre-check has up=false and no extensions (map key 4).
+                    let is_precheck = req.map_get_int(4).is_none()
+                        && req.map_get_int(5).and_then(|o| o.map_get_str("up"))
+                            == Some(&CborValue::Bool(false));
+                    if is_precheck {
+                        if let Some(status) = self.precheck_status_override {
+                            return Ok((status, Vec::new()));
+                        }
+                        if cred_id != self.expected_credential.as_slice() {
+                            return Ok((CTAP2_ERR_NO_CREDENTIALS, Vec::new()));
+                        }
+                        if self.expected_pin.is_some() {
+                            return Ok((CTAP2_ERR_PIN_REQUIRED, Vec::new()));
+                        }
+                        return Ok((0x00, Vec::new()));
+                    }
+
+                    on_touch_required();
+                    assert_eq!(cred_id, self.expected_credential.as_slice());
 
                     let exts = req.map_get_int(4).unwrap();
                     let hmac_ext = exts.map_get_str("hmac-secret").unwrap();
@@ -1675,5 +1889,76 @@ mod tests {
         assert!(mock.saw_pin_with_perms);
         assert!(!mock.saw_legacy_pin_token);
         assert_eq!(got.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn precheck_skips_wrong_key_without_prompting_pin_or_touch() {
+        let mut mock = MockAuthenticator::new(vec![2, 1], true);
+        mock.expected_pin = Some(b"123456".to_vec());
+        mock.expected_credential = vec![9, 9, 9, 9]; // different credential on key
+
+        let token = Fido2Token {
+            id: "3".to_string(),
+            keyslots: vec!["1".to_string()],
+            credential: vec![1, 2, 3, 4],
+            salt: vec![0x55; 32],
+            rp: "io.systemd.cryptsetup".to_string(),
+            client_pin_required: true,
+            up_required: true,
+            uv_required: None,
+        };
+
+        let mut pin_called = false;
+        let mut touch_called = false;
+        let res = unlock_token_with_transport_checked(
+            &mut mock,
+            &token,
+            &mut || {
+                pin_called = true;
+                Ok(Zeroizing::new("123456".to_string()))
+            },
+            &mut || {
+                touch_called = true;
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(res, Fido2UnlockResult::WrongKey));
+        assert!(!pin_called);
+        assert!(!touch_called);
+    }
+
+    #[test]
+    fn precheck_unsupported_option_falls_through_to_unlock() {
+        let mut mock = MockAuthenticator::new(vec![2, 1], true);
+        mock.expected_pin = Some(b"secret-pin".to_vec());
+        mock.precheck_status_override = Some(CTAP2_ERR_UNSUPPORTED_OPTION);
+        let expected = mock.hmac_output.clone();
+
+        let token = Fido2Token {
+            id: "4".to_string(),
+            keyslots: vec!["1".to_string()],
+            credential: vec![1, 2, 3, 4],
+            salt: vec![0x55; 32],
+            rp: "io.systemd.cryptsetup".to_string(),
+            client_pin_required: true,
+            up_required: true,
+            uv_required: None,
+        };
+
+        let res = unlock_token_with_transport_checked(
+            &mut mock,
+            &token,
+            &mut || Ok(Zeroizing::new("secret-pin".to_string())),
+            &mut || {},
+        )
+        .unwrap();
+
+        match res {
+            Fido2UnlockResult::Unlocked(secret) => {
+                assert_eq!(secret.as_slice(), expected.as_slice())
+            }
+            other => panic!("expected Unlocked, got {other:?}"),
+        }
     }
 }
