@@ -138,7 +138,7 @@ run_qemu_case() {
     timeout 90s qemu-system-x86_64 \
         "${KVM_ARGS[@]}" \
         -cpu max \
-        -m 512M \
+        -m 1024M \
         -kernel "$KIMAGE" \
         -initrd "$WORKDIR/initramfs.img" \
         -drive "file=$WORKDIR/disk.img,format=raw,if=virtio" \
