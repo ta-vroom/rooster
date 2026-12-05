@@ -53,7 +53,6 @@ trap cleanup EXIT
 # 1. Build a minimal static C /sbin/init binary that verifies boot and powers off QEMU.
 cat > "$WORKDIR/test_init.c" <<'EOF'
 #include <fcntl.h>
-#include <linux/reboot.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/reboot.h>
@@ -82,7 +81,7 @@ int main(void) {
     }
 
     sync();
-    reboot(LINUX_REBOOT_CMD_POWER_OFF);
+    reboot(RB_POWER_OFF);
     return 0;
 }
 EOF
