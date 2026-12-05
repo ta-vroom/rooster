@@ -32,6 +32,7 @@ pub struct BootParams {
     pub module_params: HashMap<String, Vec<String>>,
     pub blacklist: HashSet<String>,
     pub luks_mappings: Vec<LuksMapping>,
+    pub luks_tpm2: bool,
 }
 
 impl Default for BootParams {
@@ -47,6 +48,7 @@ impl Default for BootParams {
             module_params: HashMap::new(),
             blacklist: HashSet::new(),
             luks_mappings: Vec::new(),
+            luks_tpm2: true,
         }
     }
 }
@@ -266,6 +268,21 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                     pending_luks_options.push(val.to_string());
                 }
             }
+            "rd.luks.tpm2" => {
+                if val == "0"
+                    || val.eq_ignore_ascii_case("false")
+                    || val.eq_ignore_ascii_case("no")
+                    || val.eq_ignore_ascii_case("off")
+                {
+                    params.luks_tpm2 = false;
+                } else if val == "1"
+                    || val.eq_ignore_ascii_case("true")
+                    || val.eq_ignore_ascii_case("yes")
+                    || val.eq_ignore_ascii_case("on")
+                {
+                    params.luks_tpm2 = true;
+                }
+            }
             "cryptdevice" => {
                 let mut parts = val.splitn(3, ':');
                 let spec_str = parts.next().unwrap_or("");
@@ -435,5 +452,15 @@ mod tests {
                 no_write_workqueue: false,
             }]
         );
+        assert!(p5.luks_tpm2);
+    }
+
+    #[test]
+    fn parse_luks_tpm2_flag() {
+        assert!(parse_cmdline("root=/dev/vda1").luks_tpm2);
+        assert!(!parse_cmdline("rd.luks.tpm2=0").luks_tpm2);
+        assert!(!parse_cmdline("rd.luks.tpm2=false").luks_tpm2);
+        assert!(!parse_cmdline("rd.luks.tpm2=no").luks_tpm2);
+        assert!(parse_cmdline("rd.luks.tpm2=0 rd.luks.tpm2=1").luks_tpm2);
     }
 }

@@ -87,7 +87,10 @@ jobs:
             musl-tools \
             e2fsprogs \
             fdisk \
-            cryptsetup
+            cryptsetup \
+            swtpm \
+            swtpm-tools \
+            tpm2-tools
           if ! ls /boot/vmlinuz-* >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends linux-image-virtual
           fi
@@ -111,3 +114,6 @@ jobs:
 
       - name: Run QEMU LUKS2 boot tests
         run: ./tests/qemu-luks2.sh
+
+      - name: Run QEMU TPM2 auto-unlock boot tests
+        run: ./tests/qemu-tpm2.sh

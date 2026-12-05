@@ -13,16 +13,16 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
-toml = "0.8"
+toml = "1.2.3+spec-1.1.0"
 flate2 = "1"
-zstd = "0.12"
-argon2 = "0.5"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-sha2 = "0.10"
-hmac = "0.12"
-aes = "0.8"
-xts-mode = "0.5"
-base64 = "0.22"
+zstd = "0.14.5"
+argon2 = "0.6.0"
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+sha2 = "0.11.3"
+hmac = "0.13.0"
+aes = "0.9.4"
+xts-mode = "0.6.0"
+base64 = "0.23.1"
 zeroize = "1"
 
 [profile.release]
