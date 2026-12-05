@@ -252,7 +252,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `policycoreutils` (`setfiles`) for SELinux, `openssh-client` for SSH, and a readable kernel image in `/boot/vmlinuz-*`):
+Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `policycoreutils` (`setfiles`) for SELinux, `openssh-client` for SSH, `lvm2` for LVM2, `mdadm` for RAID, `zfsutils-linux` + `zfs.ko` for ZFS, and a readable kernel image in `/boot/vmlinuz-*`):
 
 ```sh
 cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
@@ -263,6 +263,9 @@ cargo build --release -p rooster-gen
 ./tests/qemu-selinux.sh
 ./tests/qemu-ssh.sh
 ./tests/qemu-verity-ab.sh
+./tests/qemu-lvm.sh
+./tests/qemu-mdraid.sh
+./tests/qemu-zfs.sh
 ```
 
 GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
