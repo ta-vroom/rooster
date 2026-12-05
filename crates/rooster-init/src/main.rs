@@ -1246,6 +1246,7 @@ fn activate_verity_and_mount(
     data_spec: &RootSpec,
     hash_spec: &RootSpec,
     root_hash_raw: &str,
+    root_hash_sig_spec: Option<&str>,
     hash_offset: u64,
     verity_options: &[String],
     probe_opts: ProbeOpts,
@@ -1315,7 +1316,18 @@ fn activate_verity_and_mount(
     load_dm_verity_modules(&sb.algorithm, loader, logger);
     wait_for_dm_control()?;
 
-    let (mapper_path, dm_node_name) = dm::activate_verity_device(
+    let (key_desc, added_key_id) = if let Some(sig_spec) = root_hash_sig_spec {
+        let sig = verity::resolve_root_hash_sig(sig_spec)?;
+        let (desc, key_id) = verity::load_verity_sig_key(verity_name, &sig)?;
+        logger.debug(&format!(
+            "prepared dm-verity root hash signature key '{desc}' (temporary_id={key_id:?})"
+        ));
+        (Some(desc), key_id)
+    } else {
+        (None, None)
+    };
+
+    let activate_res = dm::activate_verity_device(
         verity_name,
         data_maj_min,
         hash_maj_min,
@@ -1323,7 +1335,14 @@ fn activate_verity_and_mount(
         hash_start_block,
         &root_hash,
         verity_options,
-    )?;
+        key_desc.as_deref(),
+    );
+
+    if let Some(key_id) = added_key_id {
+        let _ = syscall::keyctl_unlink(key_id, syscall::KEY_SPEC_THREAD_KEYRING);
+    }
+
+    let (mapper_path, dm_node_name) = activate_res?;
 
     logger.info(&format!(
         "activated dm-verity device {} (data={}, hash={})",
@@ -1466,6 +1485,29 @@ fn slot_hash_offset(slot: Slot, params: &BootParams, config: &InitConfig) -> Opt
     slot_cfg
         .or(params.verity.hash_offset)
         .or(config.verity.hash_offset)
+}
+
+#[cfg(all(feature = "ab", feature = "verity"))]
+fn slot_root_hash_sig(slot: Slot, params: &BootParams, config: &InitConfig) -> Option<String> {
+    let cmdline_sig = match slot {
+        Slot::A => params.ab.slot_a_roothash_sig.as_ref(),
+        Slot::B => params.ab.slot_b_roothash_sig.as_ref(),
+    };
+    if let Some(sig) = cmdline_sig {
+        return Some(sig.clone());
+    }
+    let cfg_sig = match slot {
+        Slot::A => config.ab.slot_a.root_hash_sig.as_ref(),
+        Slot::B => config.ab.slot_b.root_hash_sig.as_ref(),
+    };
+    if let Some(sig) = cfg_sig {
+        return Some(sig.clone());
+    }
+    params
+        .verity
+        .root_hash_sig
+        .clone()
+        .or_else(|| config.verity.root_hash_sig.clone())
 }
 
 #[cfg(feature = "ab")]
@@ -1613,6 +1655,7 @@ fn mount_ab_root(
                 let hash_offset_opt = slot_hash_offset(slot, params, config);
                 let hash_spec =
                     slot_hash_spec(slot, &data_spec, hash_offset_opt.is_some(), params, config);
+                let root_hash_sig = slot_root_hash_sig(slot, params, config);
                 let verity_name = format!("{base_verity_name}_{}", slot.as_str());
 
                 match activate_verity_and_mount(
@@ -1620,6 +1663,7 @@ fn mount_ab_root(
                     &data_spec,
                     &hash_spec,
                     &root_hash,
+                    root_hash_sig.as_deref(),
                     hash_offset_opt.unwrap_or(0),
                     &verity_options,
                     probe_opts,
@@ -1752,12 +1796,18 @@ fn mount_single_verity_root(
             )
         })?;
 
+    let root_hash_sig = params
+        .verity
+        .root_hash_sig
+        .clone()
+        .or_else(|| config.verity.root_hash_sig.clone());
     let verity_options = merge_verity_options(&config.verity.options, &params.verity.options);
     let (mapper_path, flags) = activate_verity_and_mount(
         verity_name,
         &data_spec,
         &hash_spec,
         root_hash,
+        root_hash_sig.as_deref(),
         hash_offset_opt.unwrap_or(0),
         &verity_options,
         probe_opts,

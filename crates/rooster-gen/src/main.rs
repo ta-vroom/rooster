@@ -75,6 +75,9 @@ enum Commands {
         /// Include dm-verity kernel modules and enable verified rootfs support
         #[arg(long)]
         enable_verity: bool,
+        /// Path or spec (base64:<b64>, key:<desc>, or file path) for dm-verity PKCS#7 root hash signature
+        #[arg(long)]
+        verity_root_hash_sig: Option<String>,
         /// Enable A/B slot selection support (also seeds dm-verity modules)
         #[arg(long)]
         enable_ab: bool,
@@ -200,6 +203,7 @@ fn main() {
             ssh_host_key,
             ssh_port,
             enable_verity,
+            verity_root_hash_sig,
             enable_ab,
             firmware_dir,
             add_firmware,
@@ -253,6 +257,10 @@ fn main() {
             }
             if enable_verity {
                 gen_cfg.verity.enable = true;
+            }
+            if let Some(sig_spec) = verity_root_hash_sig {
+                gen_cfg.verity.enable = true;
+                gen_cfg.verity.root_hash_sig = Some(sig_spec);
             }
             if enable_ab {
                 gen_cfg.ab.enable = true;
@@ -357,14 +365,26 @@ fn main() {
                         );
                     }
                     if cfg.verity.enable || cfg.ab.enable {
-                        println!(
-                            "verity/ab: verity_enable={}, verity_name={}, ab_enable={}, default_slot={}, fallback={}",
-                            cfg.verity.enable,
-                            cfg.verity.name,
-                            cfg.ab.enable,
-                            cfg.ab.default_slot,
-                            cfg.ab.fallback
-                        );
+                        if let Some(ref sig) = cfg.verity.root_hash_sig {
+                            println!(
+                                "verity/ab: verity_enable={}, verity_name={}, root_hash_sig={:?}, ab_enable={}, default_slot={}, fallback={}",
+                                cfg.verity.enable,
+                                cfg.verity.name,
+                                sig,
+                                cfg.ab.enable,
+                                cfg.ab.default_slot,
+                                cfg.ab.fallback
+                            );
+                        } else {
+                            println!(
+                                "verity/ab: verity_enable={}, verity_name={}, ab_enable={}, default_slot={}, fallback={}",
+                                cfg.verity.enable,
+                                cfg.verity.name,
+                                cfg.ab.enable,
+                                cfg.ab.default_slot,
+                                cfg.ab.fallback
+                            );
+                        }
                     }
                     if cfg.lvm.enable || cfg.mdraid.enable || cfg.zfs.enable {
                         println!(

@@ -1,3 +1,5 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use std::io::{self, Read, Seek, SeekFrom};
 
 const VERITY_SIGNATURE: &[u8; 8] = b"verity\0\0";
@@ -161,6 +163,82 @@ pub fn normalize_root_hash(raw: &str) -> io::Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerityRootHashSig {
+    Pkcs7(Vec<u8>),
+    KeyDesc(String),
+}
+
+pub fn resolve_root_hash_sig(spec: &str) -> io::Result<VerityRootHashSig> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dm-verity root hash signature spec cannot be empty",
+        ));
+    }
+
+    if let Some(b64) = trimmed.strip_prefix("base64:") {
+        let compact: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let bytes = BASE64.decode(&compact).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid base64 dm-verity root hash signature: {e}"),
+            )
+        })?;
+        if bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "base64 dm-verity root hash signature is empty",
+            ));
+        }
+        return Ok(VerityRootHashSig::Pkcs7(bytes));
+    }
+
+    if let Some(desc) = trimmed.strip_prefix("key:") {
+        if desc.is_empty() || desc.chars().any(|c| c.is_ascii_whitespace()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid dm-verity keyring description '{desc}'"),
+            ));
+        }
+        return Ok(VerityRootHashSig::KeyDesc(desc.to_string()));
+    }
+
+    let bytes = std::fs::read(trimmed).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to read dm-verity root hash signature file '{trimmed}': {e}"),
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("dm-verity root hash signature file '{trimmed}' is empty"),
+        ));
+    }
+    Ok(VerityRootHashSig::Pkcs7(bytes))
+}
+
+pub fn load_verity_sig_key(
+    verity_name: &str,
+    sig: &VerityRootHashSig,
+) -> io::Result<(String, Option<i32>)> {
+    match sig {
+        VerityRootHashSig::KeyDesc(desc) => Ok((desc.clone(), None)),
+        VerityRootHashSig::Pkcs7(bytes) => {
+            let desc = format!("verity:{verity_name}");
+            let id = crate::syscall::add_key(
+                "user",
+                &desc,
+                bytes,
+                crate::syscall::KEY_SPEC_THREAD_KEYRING,
+            )?;
+            Ok((desc, Some(id)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,10 +381,81 @@ mod tests {
         let hash_start = compute_hash_start_block(0, sb.hash_block_size).unwrap();
         assert_eq!(hash_start, 1);
 
-        let params = format_dm_verity_params((254, 1), (254, 2), &sb, hash_start, &norm, &[]);
+        let params = format_dm_verity_params((254, 1), (254, 2), &sb, hash_start, &norm, &[], None);
         assert!(params.starts_with("1 254:1 254:2 4096 4096 256 1 sha256 "));
         assert!(params.contains(&norm));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_root_hash_sig_variants_and_rejects_invalid() {
+        assert_eq!(
+            resolve_root_hash_sig("base64:AQIDBA==").unwrap(),
+            VerityRootHashSig::Pkcs7(vec![1, 2, 3, 4])
+        );
+        assert_eq!(
+            resolve_root_hash_sig("  base64:AQI\nDBA== ").unwrap(),
+            VerityRootHashSig::Pkcs7(vec![1, 2, 3, 4])
+        );
+        assert!(resolve_root_hash_sig("").is_err());
+        assert!(resolve_root_hash_sig("base64:").is_err());
+        assert!(resolve_root_hash_sig("base64:!!!").is_err());
+
+        assert_eq!(
+            resolve_root_hash_sig("key:verity_root").unwrap(),
+            VerityRootHashSig::KeyDesc("verity_root".to_string())
+        );
+        assert!(resolve_root_hash_sig("key:").is_err());
+        assert!(resolve_root_hash_sig("key:bad desc").is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("rooster_verity_sig_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sig_file = dir.join("root.p7s");
+        fs::write(&sig_file, [0x30u8, 0x82, 0x01, 0x02]).unwrap();
+        assert_eq!(
+            resolve_root_hash_sig(sig_file.to_str().unwrap()).unwrap(),
+            VerityRootHashSig::Pkcs7(vec![0x30, 0x82, 0x01, 0x02])
+        );
+
+        let empty_file = dir.join("empty.p7s");
+        fs::write(&empty_file, []).unwrap();
+        assert!(resolve_root_hash_sig(empty_file.to_str().unwrap()).is_err());
+        assert!(resolve_root_hash_sig(dir.join("missing.p7s").to_str().unwrap()).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_and_unlinks_keyring_signature_when_permitted() {
+        let sig = VerityRootHashSig::KeyDesc("preloaded_key".to_string());
+        assert_eq!(
+            load_verity_sig_key("root", &sig).unwrap(),
+            ("preloaded_key".to_string(), None)
+        );
+
+        let pkcs7 = VerityRootHashSig::Pkcs7(vec![0x30, 0x82, 0x01, 0x00]);
+        match load_verity_sig_key("test_sig", &pkcs7) {
+            Ok((desc, Some(key_id))) => {
+                assert_eq!(desc, "verity:test_sig");
+                crate::syscall::keyctl_unlink(key_id, crate::syscall::KEY_SPEC_THREAD_KEYRING)
+                    .unwrap();
+            }
+            Ok((_, None)) => panic!("expected kernel key id for Pkcs7 payload"),
+            Err(e) => {
+                // Sandboxed/restricted environments may deny add_key with EPERM/EACCES/ENOSYS.
+                let raw = e.raw_os_error();
+                assert!(
+                    matches!(
+                        raw,
+                        Some(libc::EPERM) | Some(libc::EACCES) | Some(libc::ENOSYS)
+                    ),
+                    "unexpected add_key error: {e}"
+                );
+            }
+        }
     }
 }

@@ -45,6 +45,7 @@ pub struct VerityParams {
     pub data_device: Option<RootSpec>,
     pub hash_device: Option<RootSpec>,
     pub root_hash: Option<String>,
+    pub root_hash_sig: Option<String>,
     pub hash_offset: Option<u64>,
     pub options: Vec<String>,
 }
@@ -61,6 +62,8 @@ pub struct AbParams {
     pub slot_b_hash: Option<RootSpec>,
     pub slot_a_roothash: Option<String>,
     pub slot_b_roothash: Option<String>,
+    pub slot_a_roothash_sig: Option<String>,
+    pub slot_b_roothash_sig: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +441,24 @@ fn apply_verity_options(verity: &mut VerityParams, opts: &str) {
             }
             continue;
         }
+        if let Some(sig_str) = opt
+            .strip_prefix("root-hash-signature=")
+            .or_else(|| opt.strip_prefix("root_hash_signature="))
+        {
+            if !sig_str.is_empty() {
+                verity.root_hash_sig = Some(sig_str.to_string());
+            }
+            continue;
+        }
+        if let Some(desc_str) = opt
+            .strip_prefix("root-hash-sig-key-desc=")
+            .or_else(|| opt.strip_prefix("root_hash_sig_key_desc="))
+        {
+            if !desc_str.is_empty() {
+                verity.root_hash_sig = Some(format!("key:{desc_str}"));
+            }
+            continue;
+        }
         let normalized = match opt {
             "ignore-corruption" => "ignore_corruption",
             "restart-on-corruption" => "restart_on_corruption",
@@ -630,6 +651,13 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                     params.verity.root_hash = Some(val.to_string());
                 }
             }
+            "systemd.verity_root_hash_sig"
+            | "verity.roothashsig"
+            | "rooster.verity.roothashsig" => {
+                if !val.is_empty() {
+                    params.verity.root_hash_sig = Some(val.to_string());
+                }
+            }
             "systemd.verity" | "rd.verity" | "rooster.verity" => {
                 if let Some(enabled) = parse_bool_flag(val) {
                     params.verity.enabled = Some(enabled);
@@ -692,6 +720,16 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "rooster.slot.b.roothash" => {
                 if !val.is_empty() {
                     params.ab.slot_b_roothash = Some(val.to_string());
+                }
+            }
+            "rooster.slot.a.roothashsig" => {
+                if !val.is_empty() {
+                    params.ab.slot_a_roothash_sig = Some(val.to_string());
+                }
+            }
+            "rooster.slot.b.roothashsig" => {
+                if !val.is_empty() {
+                    params.ab.slot_b_roothash_sig = Some(val.to_string());
                 }
             }
             "rd.lvm" => {
@@ -1054,10 +1092,11 @@ mod tests {
 
     #[test]
     fn parse_verity_and_ab_params() {
-        let cmd = "roothash=0123456789abcdef systemd.verity=1 systemd.verity_root_data=PARTLABEL=root_a systemd.verity_root_hash=PARTLABEL=verity_a systemd.verity_root_options=ignore-corruption,hash-offset=8192,check-at-most-once verity.name=verityroot";
+        let cmd = "roothash=0123456789abcdef systemd.verity_root_hash_sig=base64:AQID== systemd.verity=1 systemd.verity_root_data=PARTLABEL=root_a systemd.verity_root_hash=PARTLABEL=verity_a systemd.verity_root_options=ignore-corruption,hash-offset=8192,check-at-most-once verity.name=verityroot";
         let p = parse_cmdline(cmd);
         assert_eq!(p.verity.enabled, Some(true));
         assert_eq!(p.verity.root_hash.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(p.verity.root_hash_sig.as_deref(), Some("base64:AQID=="));
         assert_eq!(
             p.verity.data_device,
             Some(RootSpec::PartLabel("root_a".to_string()))
@@ -1074,7 +1113,7 @@ mod tests {
         );
         assert!(p.module_params.is_empty());
 
-        let ab_cmd = "rooster.ab=1 rooster.ab.fallback=0 rooster.ab.state=PARTLABEL=ab_state androidboot.slot_suffix=_b rooster.slot.a=PARTLABEL=root_a rooster.slot.b=PARTLABEL=root_b rooster.slot.a.hash=PARTLABEL=verity_a rooster.slot.b.hash=PARTLABEL=verity_b rooster.slot.a.roothash=aaaa rooster.slot.b.roothash=bbbb";
+        let ab_cmd = "rooster.ab=1 rooster.ab.fallback=0 rooster.ab.state=PARTLABEL=ab_state androidboot.slot_suffix=_b rooster.slot.a=PARTLABEL=root_a rooster.slot.b=PARTLABEL=root_b rooster.slot.a.hash=PARTLABEL=verity_a rooster.slot.b.hash=PARTLABEL=verity_b rooster.slot.a.roothash=aaaa rooster.slot.b.roothash=bbbb rooster.slot.a.roothashsig=/etc/sig_a.p7s rooster.slot.b.roothashsig=key:verity_b";
         let p2 = parse_cmdline(ab_cmd);
         assert_eq!(p2.ab.enabled, Some(true));
         assert_eq!(p2.ab.fallback, Some(false));
@@ -1101,12 +1140,36 @@ mod tests {
         );
         assert_eq!(p2.ab.slot_a_roothash.as_deref(), Some("aaaa"));
         assert_eq!(p2.ab.slot_b_roothash.as_deref(), Some("bbbb"));
+        assert_eq!(p2.ab.slot_a_roothash_sig.as_deref(), Some("/etc/sig_a.p7s"));
+        assert_eq!(p2.ab.slot_b_roothash_sig.as_deref(), Some("key:verity_b"));
         assert!(p2.module_params.is_empty());
 
-        let p3 = parse_cmdline("rauc.slot=a verity.hashoffset=4096 rd.verity=0");
+        let p3 = parse_cmdline(
+            "rauc.slot=a verity.hashoffset=4096 rd.verity=0 verity.roothashsig=/etc/root.p7s",
+        );
         assert_eq!(p3.ab.slot, Some(Slot::A));
         assert_eq!(p3.verity.hash_offset, Some(4096));
         assert_eq!(p3.verity.enabled, Some(false));
+        assert_eq!(p3.verity.root_hash_sig.as_deref(), Some("/etc/root.p7s"));
+
+        let p4 = parse_cmdline(
+            "systemd.verity_root_options=ignore-corruption,root-hash-signature=base64:deadbeef==,check-at-most-once",
+        );
+        assert_eq!(
+            p4.verity.root_hash_sig.as_deref(),
+            Some("base64:deadbeef==")
+        );
+        assert_eq!(
+            p4.verity.options,
+            vec!["ignore_corruption", "check_at_most_once"]
+        );
+
+        let p5 = parse_cmdline("verity.options=root-hash-sig-key-desc=my_verity_key");
+        assert_eq!(
+            p5.verity.root_hash_sig.as_deref(),
+            Some("key:my_verity_key")
+        );
+        assert!(p5.verity.options.is_empty());
     }
 
     #[test]
