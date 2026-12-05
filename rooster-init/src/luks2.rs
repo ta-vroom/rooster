@@ -33,6 +33,173 @@ pub struct Luks2Metadata {
     pub segments: BTreeMap<String, Segment>,
     #[serde(default)]
     pub digests: BTreeMap<String, DigestEntry>,
+    #[serde(default)]
+    pub tokens: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tpm2Token {
+    pub id: String,
+    pub keyslots: Vec<String>,
+    pub blob: Vec<u8>,
+    pub pcrs: Vec<u8>,
+    pub pcr_bank: String,
+    pub primary_alg: String,
+    pub policy_hash: Option<String>,
+    pub pin: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fido2Token {
+    pub id: String,
+    pub keyslots: Vec<String>,
+    pub credential: Vec<u8>,
+    pub salt: Vec<u8>,
+    pub rp: String,
+    pub client_pin_required: bool,
+    pub up_required: bool,
+    pub uv_required: Option<bool>,
+}
+
+fn parse_token_keyslots(val: &serde_json::Value) -> Vec<String> {
+    val.get("keyslots")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| item.as_u64().map(|n| n.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl Luks2Header {
+    pub fn tpm2_tokens(&self) -> Vec<Tpm2Token> {
+        let mut out = Vec::new();
+        for (id, val) in &self.metadata.tokens {
+            if val.get("type").and_then(|v| v.as_str()) != Some("systemd-tpm2") {
+                continue;
+            }
+            let Some(blob_b64) = val.get("tpm2-blob").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(blob) = BASE64.decode(blob_b64.as_bytes()) else {
+                continue;
+            };
+
+            let keyslots = parse_token_keyslots(val);
+
+            let pcrs = val
+                .get("tpm2-pcrs")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_u64().and_then(|n| u8::try_from(n).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let pcr_bank = val
+                .get("tpm2-pcr-bank")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sha256")
+                .to_string();
+
+            let primary_alg = val
+                .get("tpm2-primary-alg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ecc")
+                .to_string();
+
+            let policy_hash = val
+                .get("tpm2-policy-hash")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+
+            let pin = val
+                .get("tpm2-pin")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            out.push(Tpm2Token {
+                id: id.clone(),
+                keyslots,
+                blob,
+                pcrs,
+                pcr_bank,
+                primary_alg,
+                policy_hash,
+                pin,
+            });
+        }
+        out
+    }
+
+    pub fn fido2_tokens(&self) -> Vec<Fido2Token> {
+        let mut out = Vec::new();
+        for (id, val) in &self.metadata.tokens {
+            if val.get("type").and_then(|v| v.as_str()) != Some("systemd-fido2") {
+                continue;
+            }
+            let Some(cred_b64) = val.get("fido2-credential").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(credential) = BASE64.decode(cred_b64.as_bytes()) else {
+                continue;
+            };
+            if credential.is_empty() {
+                continue;
+            }
+            let Some(salt_b64) = val.get("fido2-salt").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(salt) = BASE64.decode(salt_b64.as_bytes()) else {
+                continue;
+            };
+            if salt.is_empty() {
+                continue;
+            }
+
+            let keyslots = parse_token_keyslots(val);
+            let rp = val
+                .get("fido2-rp")
+                .and_then(|v| v.as_str())
+                .unwrap_or("io.systemd.cryptsetup")
+                .to_string();
+            let client_pin_required = val
+                .get("fido2-clientPin-required")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let up_required = val
+                .get("fido2-up-required")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let uv_required = match val.get("fido2-uv-required") {
+                Some(serde_json::Value::Bool(b)) => Some(*b),
+                Some(serde_json::Value::String(s)) => match s.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            };
+
+            out.push(Fido2Token {
+                id: id.clone(),
+                keyslots,
+                credential,
+                salt,
+                rp,
+                client_pin_required,
+                up_required,
+                uv_required,
+            });
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -430,9 +597,23 @@ pub fn unlock_luks2<R: Read + Seek>(
     header: &Luks2Header,
     passphrase: &[u8],
 ) -> io::Result<Option<UnlockedVolume>> {
+    unlock_luks2_with_keyslots(reader, header, passphrase, None)
+}
+
+pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
+    reader: &mut R,
+    header: &Luks2Header,
+    passphrase: &[u8],
+    allowed_keyslots: Option<&[String]>,
+) -> io::Result<Option<UnlockedVolume>> {
     let mut last_err: Option<io::Error> = None;
 
     for (slot_id, slot) in &header.metadata.keyslots {
+        if let Some(allowed) = allowed_keyslots {
+            if !allowed.is_empty() && !allowed.iter().any(|id| id == slot_id) {
+                continue;
+            }
+        }
         if slot.kind != "luks2" {
             continue;
         }
@@ -781,5 +962,146 @@ mod tests {
         assert_eq!(vol.cipher, "aes-xts-plain64");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_systemd_tpm2_tokens_from_metadata() {
+        let blob = [0x00, 0x02, 0xaa, 0xbb, 0x00, 0x02, 0xcc, 0xdd];
+        let json = format!(
+            r#"{{
+                "keyslots": {{}},
+                "segments": {{}},
+                "digests": {{}},
+                "tokens": {{
+                    "0": {{
+                        "type": "systemd-tpm2",
+                        "keyslots": ["1"],
+                        "tpm2-blob": "{}",
+                        "tpm2-pcrs": [0, 7],
+                        "tpm2-pcr-bank": "sha256",
+                        "tpm2-primary-alg": "ecc",
+                        "tpm2-policy-hash": "deadbeef",
+                        "tpm2-pin": true
+                    }},
+                    "1": {{
+                        "type": "systemd-fido2",
+                        "keyslots": ["2"]
+                    }}
+                }}
+            }}"#,
+            BASE64.encode(blob)
+        );
+        let metadata: Luks2Metadata = serde_json::from_str(&json).unwrap();
+        let hdr = Luks2Header {
+            label: None,
+            uuid: "1234".to_string(),
+            metadata,
+        };
+
+        let tokens = hdr.tpm2_tokens();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(
+            tokens[0],
+            Tpm2Token {
+                id: "0".to_string(),
+                keyslots: vec!["1".to_string()],
+                blob: blob.to_vec(),
+                pcrs: vec![0, 7],
+                pcr_bank: "sha256".to_string(),
+                primary_alg: "ecc".to_string(),
+                policy_hash: Some("deadbeef".to_string()),
+                pin: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_systemd_fido2_tokens_from_metadata() {
+        let cred1 = [0x10u8, 0x20, 0x30, 0x40];
+        let salt1 = [0xaa_u8; 32];
+        let cred2 = [0x50u8, 0x60, 0x70];
+        let salt2 = [0xbb_u8; 32];
+        let json = format!(
+            r#"{{
+                "keyslots": {{}},
+                "segments": {{}},
+                "digests": {{}},
+                "tokens": {{
+                    "0": {{
+                        "type": "systemd-tpm2",
+                        "keyslots": ["0"],
+                        "tpm2-blob": "AAAA"
+                    }},
+                    "1": {{
+                        "type": "systemd-fido2",
+                        "keyslots": ["1"],
+                        "fido2-credential": "{cred1}",
+                        "fido2-salt": "{salt1}",
+                        "fido2-rp": "example.rp",
+                        "fido2-clientPin-required": true,
+                        "fido2-up-required": false,
+                        "fido2-uv-required": true
+                    }},
+                    "2": {{
+                        "type": "systemd-fido2",
+                        "keyslots": [2],
+                        "fido2-credential": "{cred2}",
+                        "fido2-salt": "{salt2}",
+                        "fido2-uv-required": "omit"
+                    }},
+                    "3": {{
+                        "type": "systemd-fido2",
+                        "keyslots": ["3"],
+                        "fido2-credential": "!!!invalid-b64!!!",
+                        "fido2-salt": "{salt2}"
+                    }},
+                    "4": {{
+                        "type": "systemd-fido2",
+                        "keyslots": ["4"],
+                        "fido2-credential": "{cred2}",
+                        "fido2-salt": ""
+                    }}
+                }}
+            }}"#,
+            cred1 = BASE64.encode(cred1),
+            salt1 = BASE64.encode(salt1),
+            cred2 = BASE64.encode(cred2),
+            salt2 = BASE64.encode(salt2),
+        );
+        let metadata: Luks2Metadata = serde_json::from_str(&json).unwrap();
+        let hdr = Luks2Header {
+            label: None,
+            uuid: "1234".to_string(),
+            metadata,
+        };
+
+        let tokens = hdr.fido2_tokens();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(
+            tokens[0],
+            Fido2Token {
+                id: "1".to_string(),
+                keyslots: vec!["1".to_string()],
+                credential: cred1.to_vec(),
+                salt: salt1.to_vec(),
+                rp: "example.rp".to_string(),
+                client_pin_required: true,
+                up_required: false,
+                uv_required: Some(true),
+            }
+        );
+        assert_eq!(
+            tokens[1],
+            Fido2Token {
+                id: "2".to_string(),
+                keyslots: vec!["2".to_string()],
+                credential: cred2.to_vec(),
+                salt: salt2.to_vec(),
+                rp: "io.systemd.cryptsetup".to_string(),
+                client_pin_required: false,
+                up_required: true,
+                uv_required: None,
+            }
+        );
     }
 }

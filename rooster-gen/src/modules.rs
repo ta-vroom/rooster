@@ -17,6 +17,7 @@ const BOOT_PREFIXES: &[&str] = &[
     "kernel/drivers/virtio/",
     "kernel/drivers/mmc/",
     "kernel/drivers/md/",
+    "kernel/drivers/char/tpm/",
     "kernel/drivers/hid/",
     "kernel/drivers/usb/host/",
     "kernel/drivers/usb/storage/",

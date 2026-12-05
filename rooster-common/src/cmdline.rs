@@ -32,6 +32,8 @@ pub struct BootParams {
     pub module_params: HashMap<String, Vec<String>>,
     pub blacklist: HashSet<String>,
     pub luks_mappings: Vec<LuksMapping>,
+    pub luks_tpm2: bool,
+    pub luks_fido2: bool,
 }
 
 impl Default for BootParams {
@@ -47,6 +49,8 @@ impl Default for BootParams {
             module_params: HashMap::new(),
             blacklist: HashSet::new(),
             luks_mappings: Vec::new(),
+            luks_tpm2: true,
+            luks_fido2: true,
         }
     }
 }
@@ -149,6 +153,24 @@ fn apply_luks_options(mapping: &mut LuksMapping, opts: &str) {
             "no-write-workqueue" => mapping.no_write_workqueue = true,
             _ => {}
         }
+    }
+}
+
+fn parse_bool_flag(val: &str) -> Option<bool> {
+    if val == "0"
+        || val.eq_ignore_ascii_case("false")
+        || val.eq_ignore_ascii_case("no")
+        || val.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else if val == "1"
+        || val.eq_ignore_ascii_case("true")
+        || val.eq_ignore_ascii_case("yes")
+        || val.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -264,6 +286,16 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "rd.luks.options" => {
                 if !val.is_empty() {
                     pending_luks_options.push(val.to_string());
+                }
+            }
+            "rd.luks.tpm2" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.luks_tpm2 = enabled;
+                }
+            }
+            "rd.luks.fido2" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.luks_fido2 = enabled;
                 }
             }
             "cryptdevice" => {
@@ -435,5 +467,27 @@ mod tests {
                 no_write_workqueue: false,
             }]
         );
+        assert!(p5.luks_tpm2);
+        assert!(p5.luks_fido2);
+    }
+
+    #[test]
+    fn parse_luks_tpm2_flag() {
+        assert!(parse_cmdline("root=/dev/vda1").luks_tpm2);
+        assert!(!parse_cmdline("rd.luks.tpm2=0").luks_tpm2);
+        assert!(!parse_cmdline("rd.luks.tpm2=false").luks_tpm2);
+        assert!(!parse_cmdline("rd.luks.tpm2=no").luks_tpm2);
+        assert!(parse_cmdline("rd.luks.tpm2=0 rd.luks.tpm2=1").luks_tpm2);
+    }
+
+    #[test]
+    fn parse_luks_fido2_flag() {
+        assert!(parse_cmdline("root=/dev/vda1").luks_fido2);
+        assert!(!parse_cmdline("rd.luks.fido2=0").luks_fido2);
+        assert!(!parse_cmdline("rd.luks.fido2=false").luks_fido2);
+        assert!(!parse_cmdline("rd.luks.fido2=no").luks_fido2);
+        assert!(!parse_cmdline("rd.luks.fido2=off").luks_fido2);
+        assert!(parse_cmdline("rd.luks.fido2=0 rd.luks.fido2=1").luks_fido2);
+        assert!(parse_cmdline("rd.luks.fido2=0 rd.luks.fido2=yes").luks_fido2);
     }
 }

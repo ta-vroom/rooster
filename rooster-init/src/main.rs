@@ -1,17 +1,22 @@
 mod blkid;
 mod dm;
+mod fido2;
 mod fs;
 mod log;
 mod luks2;
 mod modules;
+mod p256;
 mod switch_root;
 mod syscall;
+mod tpm2;
 mod uevent;
 
 use crate::blkid::{matches_root_spec, probe_block_device, DeviceProbe};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 use crate::uevent::{trigger_coldplug, UeventListener};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use rooster_common::cmdline::{parse_cmdline, BootParams, LuksMapping, RootSpec};
 use rooster_common::config::InitConfig;
 use rooster_common::kmod::normalize_mod_name;
@@ -279,8 +284,243 @@ fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>,
     }
 }
 
+fn write_console_message(msg: &str) {
+    if let Ok(mut console) = OpenOptions::new().write(true).open("/dev/console") {
+        let _ = console.write_all(msg.as_bytes());
+        let _ = console.flush();
+        return;
+    }
+    let mut stdout = io::stdout();
+    let _ = stdout.write_all(msg.as_bytes());
+    let _ = stdout.flush();
+}
+
+fn load_tpm2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
+    for mod_name in ["tpm", "tpm_tis_core", "tpm_tis", "tpm_crb"] {
+        if let Err(e) = loader.load_module(mod_name, Some(logger)) {
+            logger.debug(&format!(
+                "module '{mod_name}' not loaded (may be built-in or absent): {e}"
+            ));
+        }
+    }
+}
+
+fn load_fido2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
+    for mod_name in [
+        "hid",
+        "usbhid",
+        "hid_generic",
+        "uhid",
+        "xhci_pci",
+        "xhci_hcd",
+        "ehci_pci",
+        "ehci_hcd",
+        "ohci_pci",
+        "uhci_hcd",
+    ] {
+        if let Err(e) = loader.load_module(mod_name, Some(logger)) {
+            logger.debug(&format!(
+                "module '{mod_name}' not loaded (may be built-in or absent): {e}"
+            ));
+        }
+    }
+}
+
+fn find_tpm2_device(timeout: Duration) -> Option<PathBuf> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        for dev in ["/dev/tpmrm0", "/dev/tpm0"] {
+            let p = Path::new(dev);
+            if p.exists() {
+                return Some(p.to_path_buf());
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn try_unlock_with_secret(
+    dev_file: &mut stdfs::File,
+    header: &luks2::Luks2Header,
+    mapping_name: &str,
+    token_desc: &str,
+    token_keyslots: &[String],
+    secret: &[u8],
+    logger: &Logger,
+) -> Option<luks2::UnlockedVolume> {
+    let b64_pass = Zeroizing::new(BASE64.encode(secret));
+    let keyslots = if token_keyslots.is_empty() {
+        None
+    } else {
+        Some(token_keyslots)
+    };
+
+    match luks2::unlock_luks2_with_keyslots(dev_file, header, b64_pass.as_bytes(), keyslots) {
+        Ok(Some(vol)) => {
+            logger.info(&format!(
+                "unlocked LUKS2 volume {mapping_name} via {token_desc}"
+            ));
+            return Some(vol);
+        }
+        Ok(None) => {
+            if let Ok(Some(vol)) =
+                luks2::unlock_luks2_with_keyslots(dev_file, header, secret, keyslots)
+            {
+                logger.info(&format!(
+                    "unlocked LUKS2 volume {mapping_name} via {token_desc}"
+                ));
+                return Some(vol);
+            }
+            logger.warn(&format!(
+                "{token_desc} secret did not match LUKS2 keyslots for {mapping_name}"
+            ));
+        }
+        Err(e) => {
+            logger.warn(&format!(
+                "{token_desc} keyslot unlock error for {mapping_name}: {e}"
+            ));
+        }
+    }
+
+    None
+}
+
+fn try_tpm2_unlock(
+    dev_file: &mut stdfs::File,
+    header: &luks2::Luks2Header,
+    mapping: &LuksMapping,
+    loader: &mut ModuleLoader<KernelBackend>,
+    logger: &Logger,
+) -> Option<luks2::UnlockedVolume> {
+    let tokens = header.tpm2_tokens();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    load_tpm2_modules(loader, logger);
+    let Some(tpm_dev) = find_tpm2_device(Duration::from_secs(2)) else {
+        logger.warn(&format!(
+            "TPM2 token present for {} but no /dev/tpmrm0 or /dev/tpm0 device found",
+            mapping.name
+        ));
+        return None;
+    };
+
+    for token in &tokens {
+        let pin = if token.pin {
+            match read_passphrase(&format!("Enter TPM2 PIN for {}: ", mapping.name)) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    logger.warn(&format!("failed to read TPM2 PIN: {e}"));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        let secret = match tpm2::unseal_token(&tpm_dev, token, pin.as_ref().map(|p| p.as_bytes())) {
+            Ok(s) => s,
+            Err(e) => {
+                logger.warn(&format!(
+                    "TPM2 unseal for {} (token {}) failed: {e}",
+                    mapping.name, token.id
+                ));
+                continue;
+            }
+        };
+
+        let token_desc = format!("TPM2 token {}", token.id);
+        if let Some(vol) = try_unlock_with_secret(
+            dev_file,
+            header,
+            &mapping.name,
+            &token_desc,
+            &token.keyslots,
+            secret.as_slice(),
+            logger,
+        ) {
+            return Some(vol);
+        }
+    }
+
+    None
+}
+
+fn try_fido2_unlock(
+    dev_file: &mut stdfs::File,
+    header: &luks2::Luks2Header,
+    mapping: &LuksMapping,
+    loader: &mut ModuleLoader<KernelBackend>,
+    logger: &Logger,
+) -> Option<luks2::UnlockedVolume> {
+    let tokens = header.fido2_tokens();
+    if tokens.is_empty() {
+        return None;
+    }
+
+    load_fido2_modules(loader, logger);
+    let devices = fido2::find_fido2_devices(Duration::from_secs(2));
+    if devices.is_empty() {
+        logger.warn(&format!(
+            "FIDO2 token present for {} but no FIDO2 hidraw device found",
+            mapping.name
+        ));
+        return None;
+    }
+
+    for dev_path in &devices {
+        for token in &tokens {
+            let mut pin_cb = || read_passphrase(&format!("Enter FIDO2 PIN for {}: ", mapping.name));
+            let mut touch_prompted = false;
+            let mut touch_cb = || {
+                if !touch_prompted {
+                    touch_prompted = true;
+                    write_console_message(&format!(
+                        "Touch FIDO2 security key for {}...\n",
+                        mapping.name
+                    ));
+                }
+            };
+
+            let secret = match fido2::unlock_token(dev_path, token, &mut pin_cb, &mut touch_cb) {
+                Ok(s) => s,
+                Err(e) => {
+                    logger.warn(&format!(
+                        "FIDO2 unlock for {} on {} (token {}) failed: {e}",
+                        mapping.name,
+                        dev_path.display(),
+                        token.id
+                    ));
+                    continue;
+                }
+            };
+
+            let token_desc = format!("FIDO2 token {}", token.id);
+            if let Some(vol) = try_unlock_with_secret(
+                dev_file,
+                header,
+                &mapping.name,
+                &token_desc,
+                &token.keyslots,
+                secret.as_slice(),
+                logger,
+            ) {
+                return Some(vol);
+            }
+        }
+    }
+
+    None
+}
+
 fn unlock_luks_mappings(
     mappings: &[LuksMapping],
+    enable_tpm2: bool,
+    enable_fido2: bool,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
@@ -318,24 +558,35 @@ fn unlock_luks_mappings(
             header.label
         ));
 
-        let mut unlocked = None;
-        for attempt in 1..=3 {
-            let prompt = format!(
-                "Enter passphrase for {} ({}): ",
-                mapping.name,
-                probe.dev_path.display()
-            );
-            let passphrase = read_passphrase(&prompt)?;
-            match luks2::unlock_luks2(&mut dev_file, &header, passphrase.as_bytes())? {
-                Some(vol) => {
-                    unlocked = Some(vol);
-                    break;
-                }
-                None => {
-                    logger.warn(&format!(
-                        "incorrect passphrase for {} (attempt {attempt}/3)",
-                        mapping.name
-                    ));
+        let mut unlocked = if enable_tpm2 {
+            try_tpm2_unlock(&mut dev_file, &header, mapping, loader, logger)
+        } else {
+            None
+        };
+
+        if unlocked.is_none() && enable_fido2 {
+            unlocked = try_fido2_unlock(&mut dev_file, &header, mapping, loader, logger);
+        }
+
+        if unlocked.is_none() {
+            for attempt in 1..=3 {
+                let prompt = format!(
+                    "Enter passphrase for {} ({}): ",
+                    mapping.name,
+                    probe.dev_path.display()
+                );
+                let passphrase = read_passphrase(&prompt)?;
+                match luks2::unlock_luks2(&mut dev_file, &header, passphrase.as_bytes())? {
+                    Some(vol) => {
+                        unlocked = Some(vol);
+                        break;
+                    }
+                    None => {
+                        logger.warn(&format!(
+                            "incorrect passphrase for {} (attempt {attempt}/3)",
+                            mapping.name
+                        ));
+                    }
                 }
             }
         }
@@ -417,6 +668,8 @@ fn run() -> io::Result<()> {
     let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));
     unlock_luks_mappings(
         &params.luks_mappings,
+        params.luks_tpm2,
+        params.luks_fido2,
         &mut loader,
         &listener,
         timeout,
