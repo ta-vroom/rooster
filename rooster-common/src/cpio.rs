@@ -1,0 +1,284 @@
+use std::io::{self, Read, Write};
+
+const NEWC_MAGIC: &[u8; 6] = b"070701";
+const HEADER_LEN: usize = 110;
+const TRAILER_NAME: &str = "TRAILER!!!";
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFLNK: u32 = 0o120000;
+
+fn normalize_cpio_path(path: &str) -> io::Result<String> {
+    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cpio entry path cannot be empty or root '/'",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn pad4_len(len: usize) -> usize {
+    (4 - (len % 4)) % 4
+}
+
+fn write_padding<W: Write>(w: &mut W, len: usize) -> io::Result<()> {
+    let pad = pad4_len(len);
+    if pad > 0 {
+        w.write_all(&[0u8; 4][..pad])?;
+    }
+    Ok(())
+}
+
+/// Pure-Rust writer for SVR4 portable `newc` (`070701`) CPIO archives.
+pub struct CpioWriter<W: Write> {
+    inner: W,
+    next_ino: u32,
+    bytes_written: usize,
+    finished: bool,
+}
+
+impl<W: Write> CpioWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            next_ino: 1,
+            bytes_written: 0,
+            finished: false,
+        }
+    }
+
+    pub fn bytes_written(&self) -> usize {
+        self.bytes_written
+    }
+
+    pub fn add_dir(&mut self, path: &str, mode: u32) -> io::Result<()> {
+        let perm = mode & 0o7777;
+        self.write_entry(path, S_IFDIR | perm, 2, &[])
+    }
+
+    pub fn add_file(&mut self, path: &str, mode: u32, data: &[u8]) -> io::Result<()> {
+        let perm = mode & 0o7777;
+        self.write_entry(path, S_IFREG | perm, 1, data)
+    }
+
+    pub fn add_symlink(&mut self, path: &str, target: &str) -> io::Result<()> {
+        self.write_entry(path, S_IFLNK | 0o777, 1, target.as_bytes())
+    }
+
+    pub fn finish(mut self) -> io::Result<(W, usize)> {
+        self.write_raw_entry(TRAILER_NAME, 0, 0, 1, &[])?;
+        // Pad archive to 512-byte block boundary for maximum kernel compatibility.
+        let rem = self.bytes_written % 512;
+        if rem != 0 {
+            let pad = 512 - rem;
+            let zeros = [0u8; 512];
+            self.inner.write_all(&zeros[..pad])?;
+            self.bytes_written += pad;
+        }
+        self.inner.flush()?;
+        self.finished = true;
+        Ok((self.inner, self.bytes_written))
+    }
+
+    fn write_entry(&mut self, path: &str, mode: u32, nlink: u32, data: &[u8]) -> io::Result<()> {
+        let name = normalize_cpio_path(path)?;
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.wrapping_add(1);
+        self.write_raw_entry(&name, ino, mode, nlink, data)
+    }
+
+    fn write_raw_entry(
+        &mut self,
+        name: &str,
+        ino: u32,
+        mode: u32,
+        nlink: u32,
+        data: &[u8],
+    ) -> io::Result<()> {
+        let name_bytes = name.as_bytes();
+        let namesize = name_bytes.len() + 1; // include NUL terminator
+        let filesize = data.len();
+
+        let header = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            ino,
+            mode,
+            0u32, // uid
+            0u32, // gid
+            nlink,
+            0u32, // mtime
+            filesize as u32,
+            0u32, // devmajor
+            0u32, // devminor
+            0u32, // rdevmajor
+            0u32, // rdevminor
+            namesize as u32,
+            0u32, // check
+        );
+        debug_assert_eq!(header.len(), HEADER_LEN);
+
+        self.inner.write_all(header.as_bytes())?;
+        self.inner.write_all(name_bytes)?;
+        self.inner.write_all(&[0u8])?;
+        let header_and_name = HEADER_LEN + namesize;
+        write_padding(&mut self.inner, header_and_name)?;
+        self.bytes_written += header_and_name + pad4_len(header_and_name);
+
+        if !data.is_empty() {
+            self.inner.write_all(data)?;
+            write_padding(&mut self.inner, filesize)?;
+            self.bytes_written += filesize + pad4_len(filesize);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpioEntry {
+    pub name: String,
+    pub mode: u32,
+    pub data: Vec<u8>,
+}
+
+impl CpioEntry {
+    pub fn is_dir(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFDIR
+    }
+
+    pub fn is_file(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFREG
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFLNK
+    }
+}
+
+fn parse_hex_u32(slice: &[u8]) -> io::Result<u32> {
+    let s = std::str::from_utf8(slice)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 cpio header field"))?;
+    u32::from_str_radix(s, 16).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid hex in cpio header '{s}': {e}"),
+        )
+    })
+}
+
+fn discard_padding<R: Read>(r: &mut R, len: usize) -> io::Result<()> {
+    let pad = pad4_len(len);
+    if pad > 0 {
+        let mut buf = [0u8; 4];
+        r.read_exact(&mut buf[..pad])?;
+    }
+    Ok(())
+}
+
+/// Reads all entries from an SVR4 portable `newc` (`070701`) CPIO stream until `TRAILER!!!`.
+pub fn read_cpio_entries<R: Read>(mut reader: R) -> io::Result<Vec<CpioEntry>> {
+    let mut entries = Vec::new();
+    let mut header = [0u8; HEADER_LEN];
+
+    loop {
+        match reader.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !entries.is_empty() => break,
+            Err(e) => return Err(e),
+        }
+
+        if &header[0..6] != NEWC_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected cpio magic: {:?}", &header[0..6]),
+            ));
+        }
+
+        let mode = parse_hex_u32(&header[14..22])?;
+        let filesize = parse_hex_u32(&header[54..62])? as usize;
+        let namesize = parse_hex_u32(&header[94..102])? as usize;
+
+        if namesize == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cpio entry has namesize 0",
+            ));
+        }
+
+        let mut name_buf = vec![0u8; namesize];
+        reader.read_exact(&mut name_buf)?;
+        discard_padding(&mut reader, HEADER_LEN + namesize)?;
+
+        // Strip trailing NUL.
+        if name_buf.last() == Some(&0) {
+            name_buf.pop();
+        }
+        let name = String::from_utf8(name_buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 cpio entry name"))?;
+
+        let mut data = vec![0u8; filesize];
+        if filesize > 0 {
+            reader.read_exact(&mut data)?;
+            discard_padding(&mut reader, filesize)?;
+        }
+
+        if name == TRAILER_NAME {
+            break;
+        }
+
+        entries.push(CpioEntry { name, mode, data });
+    }
+
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpio_newc_roundtrip_all_alignments() {
+        let mut buf = Vec::new();
+        let mut writer = CpioWriter::new(&mut buf);
+        writer.add_dir("/dev", 0o755).unwrap();
+        writer.add_dir("usr/lib", 0o755).unwrap();
+        // Test file sizes 0, 1, 2, 3, 4, 5 to exercise every 4-byte alignment boundary.
+        writer.add_file("f0", 0o644, b"").unwrap();
+        writer.add_file("f1", 0o644, b"a").unwrap();
+        writer.add_file("f12", 0o644, b"ab").unwrap();
+        writer.add_file("f123", 0o644, b"abc").unwrap();
+        writer.add_file("f1234", 0o644, b"abcd").unwrap();
+        writer.add_file("/init", 0o755, b"hello init!").unwrap();
+        writer.add_symlink("bin/sh", "/bin/busybox").unwrap();
+        let (_, total) = writer.finish().unwrap();
+        assert_eq!(total % 512, 0);
+
+        let entries = read_cpio_entries(buf.as_slice()).unwrap();
+        assert_eq!(entries.len(), 9);
+        assert_eq!(entries[0].name, "dev");
+        assert!(entries[0].is_dir());
+        assert_eq!(entries[2].data, b"");
+        assert_eq!(entries[3].data, b"a");
+        assert_eq!(entries[4].data, b"ab");
+        assert_eq!(entries[5].data, b"abc");
+        assert_eq!(entries[6].data, b"abcd");
+        assert_eq!(entries[7].name, "init");
+        assert!(entries[7].is_file());
+        assert_eq!(entries[7].mode & 0o777, 0o755);
+        assert_eq!(entries[7].data, b"hello init!");
+        assert_eq!(entries[8].name, "bin/sh");
+        assert!(entries[8].is_symlink());
+        assert_eq!(entries[8].data, b"/bin/busybox");
+    }
+
+    #[test]
+    fn rejects_empty_path() {
+        let mut buf = Vec::new();
+        let mut writer = CpioWriter::new(&mut buf);
+        assert!(writer.add_dir("/", 0o755).is_err());
+        assert!(writer.add_file("", 0o644, b"").is_err());
+    }
+}

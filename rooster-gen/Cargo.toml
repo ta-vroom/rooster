@@ -1,0 +1,17 @@
+[package]
+name = "rooster-gen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rooster"
+path = "src/main.rs"
+
+[dependencies]
+rooster-common.workspace = true
+clap.workspace = true
+flate2.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+zstd.workspace = true

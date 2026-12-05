@@ -1,0 +1,328 @@
+use crate::host::HostInfo;
+use flate2::read::GzDecoder;
+use rooster_common::kmod::{
+    glob_match, normalize_ko_path, normalize_mod_name, parse_modules_alias, parse_modules_builtin,
+    parse_modules_dep, parse_modules_softdep, ModuleDep, SoftDep,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+const BOOT_PREFIXES: &[&str] = &[
+    "kernel/drivers/block/",
+    "kernel/drivers/ata/",
+    "kernel/drivers/scsi/",
+    "kernel/drivers/nvme/",
+    "kernel/drivers/virtio/",
+    "kernel/drivers/mmc/",
+    "kernel/drivers/md/",
+    "kernel/drivers/hid/",
+    "kernel/drivers/usb/host/",
+    "kernel/drivers/usb/storage/",
+    "kernel/fs/ext4/",
+    "kernel/fs/jbd2/",
+    "kernel/fs/mbcache",
+    "kernel/fs/btrfs/",
+    "kernel/fs/xfs/",
+    "kernel/fs/f2fs/",
+    "kernel/fs/fat/",
+    "kernel/fs/nls/",
+    "kernel/fs/erofs/",
+    "kernel/fs/squashfs/",
+    "kernel/crypto/crc32c",
+    "kernel/lib/crc",
+];
+
+#[derive(Debug, Clone)]
+pub struct SelectedModule {
+    pub src_rel_path: String,
+    pub dst_rel_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleSelection {
+    pub modules: Vec<SelectedModule>,
+    pub builtin_modules: Vec<String>,
+    pub modules_dep: String,
+    pub modules_alias: String,
+    pub modules_softdep: String,
+}
+
+fn is_boot_relevant_path(path: &str) -> bool {
+    BOOT_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+}
+
+fn resolve_module_recursive(
+    name: &str,
+    deps_map: &HashMap<String, ModuleDep>,
+    softdeps_map: &HashMap<String, SoftDep>,
+    builtins: &HashSet<String>,
+    excluded: &HashSet<String>,
+    included: &mut BTreeSet<String>,
+    visiting: &mut HashSet<String>,
+) {
+    let norm = normalize_mod_name(name);
+    if norm.is_empty()
+        || included.contains(&norm)
+        || builtins.contains(&norm)
+        || excluded.contains(&norm)
+        || visiting.contains(&norm)
+    {
+        return;
+    }
+
+    let Some(entry) = deps_map.get(&norm) else {
+        return;
+    };
+
+    visiting.insert(norm.clone());
+
+    if let Some(sd) = softdeps_map.get(&norm) {
+        for pre in &sd.pre {
+            resolve_module_recursive(
+                pre,
+                deps_map,
+                softdeps_map,
+                builtins,
+                excluded,
+                included,
+                visiting,
+            );
+        }
+    }
+
+    for dep in &entry.deps {
+        resolve_module_recursive(
+            dep,
+            deps_map,
+            softdeps_map,
+            builtins,
+            excluded,
+            included,
+            visiting,
+        );
+    }
+
+    visiting.remove(&norm);
+    included.insert(norm.clone());
+
+    if let Some(sd) = softdeps_map.get(&norm) {
+        for post in &sd.post {
+            resolve_module_recursive(
+                post,
+                deps_map,
+                softdeps_map,
+                builtins,
+                excluded,
+                included,
+                visiting,
+            );
+        }
+    }
+}
+
+pub fn select_modules(
+    modules_dir: &Path,
+    universal: bool,
+    configured_modules: &[String],
+    force_load: &[String],
+    host: &HostInfo,
+) -> io::Result<ModuleSelection> {
+    let dep_raw = fs::read_to_string(modules_dir.join("modules.dep"))?;
+    let alias_raw = fs::read_to_string(modules_dir.join("modules.alias")).unwrap_or_default();
+    let softdep_raw = fs::read_to_string(modules_dir.join("modules.softdep")).unwrap_or_default();
+    let builtin_raw = fs::read_to_string(modules_dir.join("modules.builtin")).unwrap_or_default();
+
+    let deps_map = parse_modules_dep(&dep_raw);
+    let aliases = parse_modules_alias(&alias_raw);
+    let softdeps_map = parse_modules_softdep(&softdep_raw);
+    let builtins = parse_modules_builtin(&builtin_raw);
+
+    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    let mut excluded: HashSet<String> = HashSet::new();
+
+    for spec in configured_modules {
+        if let Some(ex) = spec.strip_prefix('-') {
+            excluded.insert(normalize_mod_name(ex));
+        } else {
+            seeds.insert(normalize_mod_name(spec));
+        }
+    }
+
+    for fl in force_load {
+        seeds.insert(normalize_mod_name(fl));
+    }
+
+    if universal {
+        for (mod_name, entry) in &deps_map {
+            if is_boot_relevant_path(&entry.path) {
+                seeds.insert(mod_name.clone());
+            }
+        }
+    } else {
+        for loaded in &host.loaded_modules {
+            if let Some(entry) = deps_map.get(loaded) {
+                if is_boot_relevant_path(&entry.path) {
+                    seeds.insert(loaded.clone());
+                }
+            }
+        }
+        if let Some(ref fstype) = host.root_fstype {
+            let norm_fs = normalize_mod_name(fstype);
+            if deps_map.contains_key(&norm_fs) {
+                seeds.insert(norm_fs);
+            }
+        }
+        for modalias in &host.modaliases {
+            for (pattern, mod_name) in &aliases {
+                if let Some(entry) = deps_map.get(mod_name) {
+                    if is_boot_relevant_path(&entry.path) && glob_match(pattern, modalias) {
+                        seeds.insert(mod_name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut included: BTreeSet<String> = BTreeSet::new();
+    let mut visiting: HashSet<String> = HashSet::new();
+    for seed in seeds {
+        resolve_module_recursive(
+            &seed,
+            &deps_map,
+            &softdeps_map,
+            &builtins,
+            &excluded,
+            &mut included,
+            &mut visiting,
+        );
+    }
+
+    let mut modules_by_name: BTreeMap<String, SelectedModule> = BTreeMap::new();
+    let mut dep_lines = Vec::new();
+
+    for mod_name in &included {
+        if let Some(entry) = deps_map.get(mod_name) {
+            let dst_rel_path = normalize_ko_path(&entry.path);
+            let mut dep_paths = Vec::new();
+            for dep in &entry.deps {
+                if included.contains(dep) {
+                    if let Some(dep_entry) = deps_map.get(dep) {
+                        dep_paths.push(normalize_ko_path(&dep_entry.path));
+                    }
+                }
+            }
+            dep_lines.push(if dep_paths.is_empty() {
+                format!("{dst_rel_path}:")
+            } else {
+                format!("{dst_rel_path}: {}", dep_paths.join(" "))
+            });
+
+            modules_by_name.insert(
+                mod_name.clone(),
+                SelectedModule {
+                    src_rel_path: entry.path.clone(),
+                    dst_rel_path,
+                },
+            );
+        }
+    }
+
+    let mut alias_lines = Vec::new();
+    for (pattern, mod_name) in &aliases {
+        if included.contains(mod_name) {
+            alias_lines.push(format!("alias {pattern} {mod_name}"));
+        }
+    }
+
+    let mut softdep_lines = Vec::new();
+    for mod_name in &included {
+        if let Some(sd) = softdeps_map.get(mod_name) {
+            let pre: Vec<String> = sd
+                .pre
+                .iter()
+                .filter(|m| included.contains(*m))
+                .cloned()
+                .collect();
+            let post: Vec<String> = sd
+                .post
+                .iter()
+                .filter(|m| included.contains(*m))
+                .cloned()
+                .collect();
+            if !pre.is_empty() || !post.is_empty() {
+                let mut line = format!("softdep {mod_name}");
+                if !pre.is_empty() {
+                    line.push_str(" pre: ");
+                    line.push_str(&pre.join(" "));
+                }
+                if !post.is_empty() {
+                    line.push_str(" post: ");
+                    line.push_str(&post.join(" "));
+                }
+                softdep_lines.push(line);
+            }
+        }
+    }
+
+    let mut builtin_list: Vec<String> = builtins.into_iter().collect();
+    builtin_list.sort();
+
+    Ok(ModuleSelection {
+        modules: modules_by_name.into_values().collect(),
+        builtin_modules: builtin_list,
+        modules_dep: if dep_lines.is_empty() {
+            String::new()
+        } else {
+            dep_lines.join("\n") + "\n"
+        },
+        modules_alias: if alias_lines.is_empty() {
+            String::new()
+        } else {
+            alias_lines.join("\n") + "\n"
+        },
+        modules_softdep: if softdep_lines.is_empty() {
+            String::new()
+        } else {
+            softdep_lines.join("\n") + "\n"
+        },
+    })
+}
+
+pub fn read_decompressed_module(path: &Path) -> io::Result<Vec<u8>> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+
+    if name.ends_with(".gz") {
+        let file = File::open(path)?;
+        let mut decoder = GzDecoder::new(file);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        Ok(out)
+    } else if name.ends_with(".zst") {
+        let file = File::open(path)?;
+        zstd::stream::decode_all(file)
+    } else if name.ends_with(".xz") {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "unsupported .xz compressed module {} (recompress modules with zstd/gzip or provide uncompressed .ko)",
+                path.display()
+            ),
+        ))
+    } else {
+        fs::read(path)
+    }
+}
+
+pub fn default_modules_dir(kernel_version: &str) -> PathBuf {
+    let usr_lib = PathBuf::from("/usr/lib/modules").join(kernel_version);
+    if usr_lib.exists() {
+        usr_lib
+    } else {
+        PathBuf::from("/lib/modules").join(kernel_version)
+    }
+}

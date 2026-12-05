@@ -1,0 +1,131 @@
+# rooster
+
+A fast, udev-less Linux initramfs generator and PID 1 `init` binary written in Rust, modeled after [booster](https://github.com/anatol/booster).
+
+## Architecture
+
+The workspace consists of three crates:
+
+- **`rooster-common`**: Pure-Rust shared library containing:
+  - `cpio`: SVR4 portable `newc` (`070701`) CPIO archive writer and reader.
+  - `cmdline`: Kernel command line parser (`root=`, `rootfstype=`, `rootflags=`, `ro`/`rw`, `init=`, `rootdelay=`, `rooster.debug`, `module_blacklist=`, `<mod>.<param>=<val>`).
+  - `kmod`: Parsers for `modules.dep`, `modules.alias`, `modules.softdep`, `modules.builtin`, and pure-Rust `glob_match` for `MODALIAS` matching.
+  - `config`: Shared generator (`GeneratorConfig`) and init (`InitConfig`) configuration structs.
+- **`rooster-init`**: Minimal PID 1 init binary using Linux syscalls directly via `libc` (no `udev`, no `blkid` subprocesses, no C compression libraries):
+  - Mounts `/proc`, `/sys`, `/dev` (`devtmpfs`), `/dev/pts`, and `/run`.
+  - Reads `/etc/rooster.init.json` and `/proc/cmdline`.
+  - Force-loads configured modules, scans `/sys/devices/**/modalias`, opens a `NETLINK_KOBJECT_UEVENT` socket, and triggers kernel coldplug uevents.
+  - Resolves `modules.dep` hard dependencies and `modules.softdep` pre/post dependencies, loading uncompressed `.ko` modules via `finit_module(2)`.
+  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, plus GPT & MBR partition tables) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, or `major:minor`.
+  - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
+- **`rooster-gen`**: Host CLI (`rooster`) to build and inspect initramfs images:
+  - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
+  - Decompresses `.ko.gz` / `.ko.zst` modules into uncompressed `.ko` inside the CPIO archive and generates pruned `modules.dep`, `modules.alias`, and `modules.softdep`.
+  - Compresses the CPIO archive with `zstd` (default), `gzip`, or `none`.
+
+## Building
+
+Standard build:
+
+```sh
+cargo build --release
+```
+
+Static musl build for `rooster-init` (recommended for deploying into an initramfs without host `glibc` shared libraries):
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
+```
+
+The resulting binaries are in `target/release/rooster` and `target/<triple>/release/rooster-init`.
+
+## Usage
+
+### Build an initramfs image
+
+Host-only image for the current kernel (zstd compressed):
+
+```sh
+rooster build \
+  --output /boot/initramfs-rooster.img \
+  --init-bin target/x86_64-unknown-linux-musl/release/rooster-init
+```
+
+Universal image with custom options:
+
+```sh
+rooster build \
+  --output /boot/initramfs-universal.img \
+  --universal \
+  --compression zstd \
+  --add-module nvme \
+  --force-load virtio_blk \
+  --debug
+```
+
+Using a TOML configuration file (`rooster.toml`):
+
+```toml
+compression = "zstd"
+universal = false
+modules = ["nvme", "ext4", "-nouveau"]
+modules_force_load = ["ahci"]
+mount_timeout_secs = 10
+extra_files = ["/etc/modprobe.d/custom.conf:etc/modprobe.d/custom.conf"]
+debug = false
+```
+
+```sh
+rooster build --output /boot/initramfs-rooster.img --config rooster.toml
+```
+
+### Inspect an initramfs image
+
+```sh
+rooster inspect /boot/initramfs-rooster.img
+rooster inspect /boot/initramfs-rooster.img --list
+```
+
+## Supported Kernel Command Line Options
+
+| Parameter | Description |
+| --- | --- |
+| `root=<spec>` | Device path (`/dev/nvme0n1p2`), `UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, `maj:min`, or 4-hex `MMmm` |
+| `rootfstype=<fs>` | Override probed root filesystem type (e.g. `ext4`, `btrfs`, `xfs`) |
+| `rootflags=<opts>` | Comma-separated mount flags/options |
+| `ro` / `rw` | Mount root read-only (default) or read-write; last flag wins |
+| `init=<path>` | Real init executable path inside rootfs (default `/sbin/init`) |
+| `rootdelay=<secs>` | Sleep before probing for root block device |
+| `rooster.debug` / `rd.debug` | Enable verbose debug logging to `/dev/kmsg` |
+| `module_blacklist=<a,b>` / `rd.driver.blacklist=<a,b>` | Comma-separated list of modules not to load |
+| `<mod>.<param>=<val>` | Module parameters passed to `finit_module(2)` |
+
+## Testing & CI
+
+Run formatting, clippy, and unit/integration tests locally:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Run the end-to-end QEMU boot test (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, and a readable kernel image in `/boot/vmlinuz-*`):
+
+```sh
+cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
+cargo build --release -p rooster-gen
+./tests/qemu-boot.sh
+```
+
+GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
+
+## Roadmap / Planned Features
+
+- **LUKS2 / `dm-crypt` unlocking**: Passphrase unlock (Argon2id key derivation) and device-mapper (`dm-crypt`) volume activation.
+- **TPM2 auto-unlock**: PCR-bound / sealed LUKS2 token unlocking via TPM2.
+- **Network bring-up & remote SSH unlock**: Early NIC link-up, DHCP, and remote SSH unlocking of encrypted volumes (e.g., `ssh-var-luks`).
+- **`dm-verity` / A/B verified rootfs**: Verified read-only rootfs mounting and A/B slot selection.
+- **First-boot SELinux relabeling**: Running `setfiles` on first boot when needed.
+- **Additional storage, firmware & module formats**: Firmware bundling (`/lib/firmware`), `.ko.xz` module decompression, and LVM / software RAID (`mdadm`) assembly.

@@ -1,0 +1,199 @@
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Uevent {
+    pub action: String,
+    pub subsystem: String,
+    pub devname: Option<String>,
+    pub devtype: Option<String>,
+    pub modalias: Option<String>,
+    pub major: Option<u32>,
+    pub minor: Option<u32>,
+    pub partname: Option<String>,
+    pub partn: Option<u32>,
+}
+
+pub fn parse_uevent(buf: &[u8]) -> Uevent {
+    let mut ev = Uevent::default();
+    let mut first = true;
+    for chunk in buf.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(chunk) else {
+            first = false;
+            continue;
+        };
+        if first && !line.contains('=') {
+            // Skip netlink header like "add@/devices/..."
+            first = false;
+            continue;
+        }
+        first = false;
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k {
+            "ACTION" => ev.action = v.to_string(),
+            "SUBSYSTEM" => ev.subsystem = v.to_string(),
+            "DEVNAME" => ev.devname = Some(v.to_string()),
+            "DEVTYPE" => ev.devtype = Some(v.to_string()),
+            "MODALIAS" => ev.modalias = Some(v.to_string()),
+            "MAJOR" => ev.major = v.parse().ok(),
+            "MINOR" => ev.minor = v.parse().ok(),
+            "PARTNAME" => ev.partname = Some(v.to_string()),
+            "PARTN" => ev.partn = v.parse().ok(),
+            _ => {}
+        }
+    }
+    ev
+}
+
+pub struct UeventListener {
+    fd: OwnedFd,
+}
+
+impl UeventListener {
+    pub fn open() -> io::Result<Self> {
+        let raw_fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                libc::NETLINK_KOBJECT_UEVENT,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        // Best-effort 2 MiB receive buffer to avoid dropping coldplug bursts.
+        let rcvbuf: libc::c_int = 2 * 1024 * 1024;
+        unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &rcvbuf as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        addr.nl_pid = 0;
+        addr.nl_groups = 1; // kernel uevents
+
+        let rc = unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(Self { fd })
+    }
+
+    pub fn poll_event(&self, timeout_ms: i32) -> io::Result<Option<Uevent>> {
+        let mut pfd = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        if rc == 0 || (pfd.revents & libc::POLLIN) == 0 {
+            return Ok(None);
+        }
+
+        let mut buf = [0u8; 8192];
+        let n = unsafe {
+            libc::recv(
+                self.fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+
+        Ok(Some(parse_uevent(&buf[..n as usize])))
+    }
+}
+
+/// Walks `/sys/devices` (and `/sys/bus`, `/sys/class` if needed) and writes `"add\n"` to `uevent` files.
+pub fn trigger_coldplug(sys_dir: &Path) {
+    let devices_dir = sys_dir.join("devices");
+    let root = if devices_dir.exists() {
+        devices_dir
+    } else {
+        sys_dir.to_path_buf()
+    };
+
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && entry.file_name() == "uevent" {
+                let _ = fs::write(&path, b"add\n");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kernel_uevent_packet() {
+        let pkt = b"add@/devices/pci0000:00/0000:00:04.0/virtio1/block/vda/vda1\0ACTION=add\0DEVPATH=/devices/pci0000:00/0000:00:04.0/virtio1/block/vda/vda1\0SUBSYSTEM=block\0MAJOR=254\0MINOR=1\0DEVNAME=vda1\0DEVTYPE=partition\0PARTN=1\0PARTNAME=rootfs\0";
+        let ev = parse_uevent(pkt);
+        assert_eq!(ev.action, "add");
+        assert_eq!(ev.subsystem, "block");
+        assert_eq!(ev.devname.as_deref(), Some("vda1"));
+        assert_eq!(ev.devtype.as_deref(), Some("partition"));
+        assert_eq!(ev.major, Some(254));
+        assert_eq!(ev.minor, Some(1));
+        assert_eq!(ev.partn, Some(1));
+        assert_eq!(ev.partname.as_deref(), Some("rootfs"));
+    }
+
+    #[test]
+    fn parses_modalias_uevent() {
+        let pkt = b"add@/devices/pci0000:00/0000:00:01.0\0ACTION=add\0SUBSYSTEM=pci\0MODALIAS=pci:v00001AF4d00001001sv00001AF4sd00000002bc01sc00i00\0";
+        let ev = parse_uevent(pkt);
+        assert_eq!(ev.subsystem, "pci");
+        assert_eq!(
+            ev.modalias.as_deref(),
+            Some("pci:v00001AF4d00001001sv00001AF4sd00000002bc01sc00i00")
+        );
+    }
+}

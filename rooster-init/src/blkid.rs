@@ -1,0 +1,594 @@
+use rooster_common::cmdline::RootSpec;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsInfo {
+    pub fs_type: &'static str,
+    pub uuid: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartInfo {
+    pub part_num: u32,
+    pub part_uuid: String,
+    pub part_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceProbe {
+    pub dev_path: PathBuf,
+    pub fs: Option<FsInfo>,
+    pub part_uuid: Option<String>,
+    pub part_label: Option<String>,
+    pub major_minor: Option<(u32, u32)>,
+}
+
+fn read_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+    r.seek(SeekFrom::Start(offset))?;
+    let mut read_total = 0;
+    while read_total < buf.len() {
+        match r.read(&mut buf[read_total..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn format_uuid_be(b: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+fn format_gpt_guid(b: &[u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let d2 = u16::from_le_bytes([b[4], b[5]]);
+    let d3 = u16::from_le_bytes([b[6], b[7]]);
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d1, d2, d3, b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn parse_c_str(bytes: &[u8]) -> Option<String> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let s = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn parse_utf16le_str(bytes: &[u8]) -> Option<String> {
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*chunk);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    if units.is_empty() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&units).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn is_all_zero(b: &[u8]) -> bool {
+    b.iter().all(|&x| x == 0)
+}
+
+pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
+    // 1. Check offset 0x00 (XFS, Squashfs, VFAT boot sector)
+    let mut sec0 = [0u8; 512];
+    if read_at(reader, 0, &mut sec0)? {
+        // XFS: "XFSB" at 0x00, UUID at 0x20, label at 0x6C (12 bytes)
+        if &sec0[0..4] == b"XFSB" {
+            let uuid: [u8; 16] = sec0[0x20..0x30].try_into().unwrap();
+            let label = parse_c_str(&sec0[0x6C..0x78]);
+            return Ok(Some(FsInfo {
+                fs_type: "xfs",
+                uuid: if is_all_zero(&uuid) {
+                    None
+                } else {
+                    Some(format_uuid_be(&uuid))
+                },
+                label,
+            }));
+        }
+        // Squashfs: "hsqs" at 0x00
+        if &sec0[0..4] == b"hsqs" {
+            return Ok(Some(FsInfo {
+                fs_type: "squashfs",
+                uuid: None,
+                label: None,
+            }));
+        }
+    }
+
+    // 2. Check offset 0x400 (ext2/3/4, F2FS, EROFS)
+    let mut sb1024 = [0u8; 1024];
+    if read_at(reader, 0x400, &mut sb1024)? {
+        // ext2/ext3/ext4: magic 0xEF53 LE at +0x38 (0x438 total)
+        if u16::from_le_bytes([sb1024[0x38], sb1024[0x39]]) == 0xEF53 {
+            let compat = u32::from_le_bytes(sb1024[0x5C..0x60].try_into().unwrap());
+            let incompat = u32::from_le_bytes(sb1024[0x60..0x64].try_into().unwrap());
+            let ro_compat = u32::from_le_bytes(sb1024[0x64..0x68].try_into().unwrap());
+
+            let has_journal = (compat & 0x0004) != 0;
+            let has_ext4 =
+                (incompat & 0x0040) != 0 || (ro_compat & 0x0008) != 0 || (incompat & 0x0200) != 0;
+            let fs_type = if has_ext4 {
+                "ext4"
+            } else if has_journal {
+                "ext3"
+            } else {
+                "ext2"
+            };
+
+            let uuid: [u8; 16] = sb1024[0x68..0x78].try_into().unwrap();
+            let label = parse_c_str(&sb1024[0x78..0x88]);
+            return Ok(Some(FsInfo {
+                fs_type,
+                uuid: if is_all_zero(&uuid) {
+                    None
+                } else {
+                    Some(format_uuid_be(&uuid))
+                },
+                label,
+            }));
+        }
+
+        // F2FS: magic 0xF2F52010 LE at 0x400 (+0x00)
+        if u32::from_le_bytes(sb1024[0..4].try_into().unwrap()) == 0xF2F5_2010 {
+            let uuid: [u8; 16] = sb1024[0x6C..0x7C].try_into().unwrap();
+            let label = parse_utf16le_str(&sb1024[0x7C..0x47C.min(sb1024.len())]);
+            return Ok(Some(FsInfo {
+                fs_type: "f2fs",
+                uuid: if is_all_zero(&uuid) {
+                    None
+                } else {
+                    Some(format_uuid_be(&uuid))
+                },
+                label,
+            }));
+        }
+
+        // EROFS: magic 0xE0F5E1E2 LE at 0x400 (+0x00)
+        if u32::from_le_bytes(sb1024[0..4].try_into().unwrap()) == 0xE0F5_E1E2 {
+            let uuid: [u8; 16] = sb1024[0x30..0x40].try_into().unwrap();
+            let label = parse_c_str(&sb1024[0x40..0x50]);
+            return Ok(Some(FsInfo {
+                fs_type: "erofs",
+                uuid: if is_all_zero(&uuid) {
+                    None
+                } else {
+                    Some(format_uuid_be(&uuid))
+                },
+                label,
+            }));
+        }
+    }
+
+    // 3. Check Btrfs at 0x10000 (magic "_BHRfS_M" at 0x10040)
+    let mut btrfs_sb = [0u8; 0x13B];
+    if read_at(reader, 0x10000, &mut btrfs_sb)? && &btrfs_sb[0x40..0x48] == b"_BHRfS_M" {
+        let uuid: [u8; 16] = btrfs_sb[0x20..0x30].try_into().unwrap();
+        let label = parse_c_str(&btrfs_sb[0x12B..0x13B]);
+        return Ok(Some(FsInfo {
+            fs_type: "btrfs",
+            uuid: if is_all_zero(&uuid) {
+                None
+            } else {
+                Some(format_uuid_be(&uuid))
+            },
+            label,
+        }));
+    }
+
+    // 4. Check VFAT (FAT12/16/32) on sector 0 (checked after ext/f2fs/btrfs to avoid false positives).
+    if sec0[0x1FE] == 0x55 && sec0[0x1FF] == 0xAA {
+        if &sec0[0x52..0x5A] == b"FAT32   " {
+            let vol_id = u32::from_le_bytes(sec0[0x43..0x47].try_into().unwrap());
+            let uuid = format!(
+                "{:04X}-{:04X}",
+                (vol_id >> 16) as u16,
+                (vol_id & 0xFFFF) as u16
+            );
+            let raw_label = String::from_utf8_lossy(&sec0[0x47..0x52])
+                .trim()
+                .to_string();
+            let label = if raw_label.is_empty() || raw_label == "NO NAME" {
+                None
+            } else {
+                Some(raw_label)
+            };
+            return Ok(Some(FsInfo {
+                fs_type: "vfat",
+                uuid: Some(uuid),
+                label,
+            }));
+        }
+        if &sec0[0x36..0x3B] == b"FAT16"
+            || &sec0[0x36..0x3B] == b"FAT12"
+            || &sec0[0x36..0x3E] == b"FAT     "
+        {
+            let vol_id = u32::from_le_bytes(sec0[0x27..0x2B].try_into().unwrap());
+            let uuid = format!(
+                "{:04X}-{:04X}",
+                (vol_id >> 16) as u16,
+                (vol_id & 0xFFFF) as u16
+            );
+            let raw_label = String::from_utf8_lossy(&sec0[0x2B..0x36])
+                .trim()
+                .to_string();
+            let label = if raw_label.is_empty() || raw_label == "NO NAME" {
+                None
+            } else {
+                Some(raw_label)
+            };
+            return Ok(Some(FsInfo {
+                fs_type: "vfat",
+                uuid: Some(uuid),
+                label,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
+pub fn probe_gpt_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
+    for sector_size in [512u64, 4096u64] {
+        let mut hdr = [0u8; 92];
+        if !read_at(reader, sector_size, &mut hdr)? {
+            continue;
+        }
+        if &hdr[0..8] != b"EFI PART" {
+            continue;
+        }
+        let part_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+        let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()).min(1024);
+        let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap());
+        if !(128..=4096).contains(&entry_size) {
+            continue;
+        }
+
+        let mut parts = Vec::new();
+        let table_offset = part_lba.saturating_mul(sector_size);
+        let mut entry = vec![0u8; entry_size as usize];
+        for idx in 0..num_entries {
+            let off = table_offset + (idx as u64) * (entry_size as u64);
+            if !read_at(reader, off, &mut entry)? {
+                break;
+            }
+            if is_all_zero(&entry[0..16]) {
+                continue;
+            }
+            let uniq_guid: [u8; 16] = entry[16..32].try_into().unwrap();
+            let part_uuid = format_gpt_guid(&uniq_guid);
+            let part_label = parse_utf16le_str(&entry[56..128]);
+            parts.push(PartInfo {
+                part_num: idx + 1,
+                part_uuid,
+                part_label,
+            });
+        }
+        return Ok(parts);
+    }
+    Ok(Vec::new())
+}
+
+pub fn probe_mbr_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
+    let mut mbr = [0u8; 512];
+    if !read_at(reader, 0, &mut mbr)? {
+        return Ok(Vec::new());
+    }
+    if mbr[0x1FE] != 0x55 || mbr[0x1FF] != 0xAA {
+        return Ok(Vec::new());
+    }
+    let disk_sig = u32::from_le_bytes(mbr[0x1B8..0x1BC].try_into().unwrap());
+    if disk_sig == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut parts = Vec::new();
+    for idx in 0..4u32 {
+        let base = 0x1BE + (idx as usize) * 16;
+        let part_type = mbr[base + 4];
+        if part_type == 0 || part_type == 0xEE {
+            continue;
+        }
+        parts.push(PartInfo {
+            part_num: idx + 1,
+            part_uuid: format!("{disk_sig:08x}-{:02x}", idx + 1),
+            part_label: None,
+        });
+    }
+    Ok(parts)
+}
+
+fn parse_sysfs_uevent(content: &str) -> (Option<(u32, u32)>, Option<u32>, Option<String>) {
+    let mut major = None;
+    let mut minor = None;
+    let mut partn = None;
+    let mut partname = None;
+    for line in content.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k {
+            "MAJOR" => major = v.parse().ok(),
+            "MINOR" => minor = v.parse().ok(),
+            "PARTN" => partn = v.parse().ok(),
+            "PARTNAME" if !v.is_empty() => {
+                partname = Some(v.to_string());
+            }
+            _ => {}
+        }
+    }
+    (major.zip(minor), partn, partname)
+}
+
+fn find_parent_disk_name(dev_name: &str) -> Option<String> {
+    let sys_block = Path::new("/sys/class/block").join(dev_name);
+    let canon = fs::canonicalize(&sys_block).ok()?;
+    let parent = canon.parent()?;
+    // If this block entry is a partition, its parent directory in sysfs has a `dev` file too.
+    if parent.join("dev").exists() {
+        parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+    } else {
+        None
+    }
+}
+
+pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
+    let dev_path = PathBuf::from("/dev").join(dev_name);
+    let mut file = File::open(&dev_path).ok()?;
+    let fs = probe_filesystem(&mut file).ok().flatten();
+
+    let uevent_path = Path::new("/sys/class/block").join(dev_name).join("uevent");
+    let uevent_txt = fs::read_to_string(uevent_path).unwrap_or_default();
+    let (major_minor, partn, mut part_label) = parse_sysfs_uevent(&uevent_txt);
+
+    let mut part_uuid = None;
+    if let Some(pnum) = partn {
+        if let Some(parent_disk) = find_parent_disk_name(dev_name) {
+            let parent_dev = PathBuf::from("/dev").join(parent_disk);
+            if let Ok(mut disk_file) = File::open(parent_dev) {
+                let gpt = probe_gpt_partitions(&mut disk_file).unwrap_or_default();
+                let found = if !gpt.is_empty() {
+                    gpt.into_iter().find(|p| p.part_num == pnum)
+                } else {
+                    probe_mbr_partitions(&mut disk_file)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|p| p.part_num == pnum)
+                };
+                if let Some(info) = found {
+                    part_uuid = Some(info.part_uuid);
+                    if part_label.is_none() {
+                        part_label = info.part_label;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(DeviceProbe {
+        dev_path,
+        fs,
+        part_uuid,
+        part_label,
+        major_minor,
+    })
+}
+
+pub fn matches_root_spec(probe: &DeviceProbe, spec: &RootSpec) -> bool {
+    match spec {
+        RootSpec::Path(p) => {
+            if probe.dev_path == Path::new(p) {
+                return true;
+            }
+            if let Ok(canon) = fs::canonicalize(p) {
+                return canon == probe.dev_path;
+            }
+            false
+        }
+        RootSpec::Uuid(u) => probe
+            .fs
+            .as_ref()
+            .and_then(|f| f.uuid.as_ref())
+            .is_some_and(|found| found.eq_ignore_ascii_case(u)),
+        RootSpec::Label(l) => probe
+            .fs
+            .as_ref()
+            .and_then(|f| f.label.as_ref())
+            .is_some_and(|found| found == l),
+        RootSpec::PartUuid(u) => probe
+            .part_uuid
+            .as_ref()
+            .is_some_and(|found| found.eq_ignore_ascii_case(u)),
+        RootSpec::PartLabel(l) => probe.part_label.as_ref().is_some_and(|found| found == l),
+        RootSpec::MajorMinor(maj, min) => probe.major_minor == Some((*maj, *min)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn probes_ext4_superblock() {
+        let mut img = vec![0u8; 4096];
+        // magic 0xEF53 at 0x438
+        img[0x438..0x43A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        // compat: HAS_JOURNAL (0x0004) at 0x45C
+        img[0x45C..0x460].copy_from_slice(&0x0004u32.to_le_bytes());
+        // incompat: EXTENTS (0x0040) at 0x460
+        img[0x460..0x464].copy_from_slice(&0x0040u32.to_le_bytes());
+        // UUID at 0x468
+        let uuid = [
+            0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        img[0x468..0x478].copy_from_slice(&uuid);
+        // label at 0x478
+        img[0x478..0x480].copy_from_slice(b"rootfs\0\0");
+
+        let mut cur = Cursor::new(img);
+        let info = probe_filesystem(&mut cur).unwrap().unwrap();
+        assert_eq!(info.fs_type, "ext4");
+        assert_eq!(
+            info.uuid.as_deref(),
+            Some("12345678-9abc-def0-1122-334455667788")
+        );
+        assert_eq!(info.label.as_deref(), Some("rootfs"));
+    }
+
+    #[test]
+    fn probes_btrfs_xfs_f2fs_vfat_erofs_squashfs() {
+        // Btrfs
+        let mut btrfs = vec![0u8; 0x10200];
+        btrfs[0x10040..0x10048].copy_from_slice(b"_BHRfS_M");
+        btrfs[0x10020..0x10030].copy_from_slice(&[1; 16]);
+        btrfs[0x1012B..0x10130].copy_from_slice(b"broot");
+        let b = probe_filesystem(&mut Cursor::new(btrfs)).unwrap().unwrap();
+        assert_eq!(b.fs_type, "btrfs");
+        assert_eq!(b.label.as_deref(), Some("broot"));
+
+        // XFS
+        let mut xfs = vec![0u8; 4096];
+        xfs[0..4].copy_from_slice(b"XFSB");
+        xfs[0x20..0x30].copy_from_slice(&[2; 16]);
+        xfs[0x6C..0x71].copy_from_slice(b"xroot");
+        let x = probe_filesystem(&mut Cursor::new(xfs)).unwrap().unwrap();
+        assert_eq!(x.fs_type, "xfs");
+        assert_eq!(x.label.as_deref(), Some("xroot"));
+
+        // F2FS
+        let mut f2fs = vec![0u8; 4096];
+        f2fs[0x400..0x404].copy_from_slice(&0xF2F5_2010u32.to_le_bytes());
+        f2fs[0x46C..0x47C].copy_from_slice(&[3; 16]);
+        f2fs[0x47C..0x484].copy_from_slice(b"f\x002\x00f\x00s\x00");
+        let f = probe_filesystem(&mut Cursor::new(f2fs)).unwrap().unwrap();
+        assert_eq!(f.fs_type, "f2fs");
+        assert_eq!(f.label.as_deref(), Some("f2fs"));
+
+        // VFAT (FAT32)
+        let mut fat = vec![0u8; 2048];
+        fat[0x52..0x5A].copy_from_slice(b"FAT32   ");
+        fat[0x43..0x47].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        fat[0x47..0x52].copy_from_slice(b"EFI        ");
+        fat[0x1FE] = 0x55;
+        fat[0x1FF] = 0xAA;
+        let v = probe_filesystem(&mut Cursor::new(fat)).unwrap().unwrap();
+        assert_eq!(v.fs_type, "vfat");
+        assert_eq!(v.uuid.as_deref(), Some("DEAD-BEEF"));
+        assert_eq!(v.label.as_deref(), Some("EFI"));
+
+        // EROFS
+        let mut erofs = vec![0u8; 4096];
+        erofs[0x400..0x404].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
+        erofs[0x430..0x440].copy_from_slice(&[4; 16]);
+        erofs[0x440..0x445].copy_from_slice(b"eroot");
+        let e = probe_filesystem(&mut Cursor::new(erofs)).unwrap().unwrap();
+        assert_eq!(e.fs_type, "erofs");
+        assert_eq!(e.label.as_deref(), Some("eroot"));
+
+        // Squashfs
+        let mut sq = vec![0u8; 2048];
+        sq[0..4].copy_from_slice(b"hsqs");
+        let s = probe_filesystem(&mut Cursor::new(sq)).unwrap().unwrap();
+        assert_eq!(s.fs_type, "squashfs");
+    }
+
+    #[test]
+    fn probes_gpt_and_mbr_partitions() {
+        // GPT at LBA 1 (512B sectors), partition table at LBA 2 (offset 1024)
+        let mut gpt = vec![0u8; 4096];
+        gpt[512..520].copy_from_slice(b"EFI PART");
+        gpt[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes()); // part_lba = 2
+        gpt[512 + 80..512 + 84].copy_from_slice(&2u32.to_le_bytes()); // 2 entries
+        gpt[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes()); // entry size 128
+
+        let e0 = 1024;
+        gpt[e0..e0 + 16].copy_from_slice(&[0xAA; 16]); // non-zero type GUID
+                                                       // Unique GUID mixed-endian: 01020304-0506-0708-090a-0b0c0d0e0f10
+        gpt[e0 + 16..e0 + 20].copy_from_slice(&0x01020304u32.to_le_bytes());
+        gpt[e0 + 20..e0 + 22].copy_from_slice(&0x0506u16.to_le_bytes());
+        gpt[e0 + 22..e0 + 24].copy_from_slice(&0x0708u16.to_le_bytes());
+        gpt[e0 + 24..e0 + 32].copy_from_slice(&[0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]);
+        // UTF-16LE name "boot"
+        gpt[e0 + 56..e0 + 64].copy_from_slice(b"b\x00o\x00o\x00t\x00");
+
+        let parts = probe_gpt_partitions(&mut Cursor::new(gpt)).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].part_num, 1);
+        assert_eq!(parts[0].part_uuid, "01020304-0506-0708-090a-0b0c0d0e0f10");
+        assert_eq!(parts[0].part_label.as_deref(), Some("boot"));
+
+        // MBR
+        let mut mbr = vec![0u8; 512];
+        mbr[0x1B8..0x1BC].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
+        mbr[0x1BE + 4] = 0x83; // Linux partition at slot 1
+        mbr[0x1FE] = 0x55;
+        mbr[0x1FF] = 0xAA;
+        let mparts = probe_mbr_partitions(&mut Cursor::new(mbr)).unwrap();
+        assert_eq!(mparts.len(), 1);
+        assert_eq!(mparts[0].part_uuid, "deadbeef-01");
+    }
+
+    #[test]
+    fn matches_root_spec_variants() {
+        let probe = DeviceProbe {
+            dev_path: PathBuf::from("/dev/vda2"),
+            fs: Some(FsInfo {
+                fs_type: "ext4",
+                uuid: Some("1234-abcd".to_string()),
+                label: Some("rootfs".to_string()),
+            }),
+            part_uuid: Some("aaaa-bbbb".to_string()),
+            part_label: Some("Linux Root".to_string()),
+            major_minor: Some((254, 2)),
+        };
+
+        assert!(matches_root_spec(
+            &probe,
+            &RootSpec::Path("/dev/vda2".into())
+        ));
+        assert!(matches_root_spec(
+            &probe,
+            &RootSpec::Uuid("1234-ABCD".into())
+        ));
+        assert!(matches_root_spec(&probe, &RootSpec::Label("rootfs".into())));
+        assert!(matches_root_spec(
+            &probe,
+            &RootSpec::PartUuid("AAAA-BBBB".into())
+        ));
+        assert!(matches_root_spec(
+            &probe,
+            &RootSpec::PartLabel("Linux Root".into())
+        ));
+        assert!(matches_root_spec(&probe, &RootSpec::MajorMinor(254, 2)));
+        assert!(!matches_root_spec(&probe, &RootSpec::MajorMinor(8, 1)));
+    }
+}
