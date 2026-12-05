@@ -111,12 +111,14 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     })?;
 
     let network_enabled = opts.config.network.enable || opts.config.ssh.enable;
+    let verity_enabled = opts.config.verity.enable || opts.config.ab.enable;
 
     let host = detect_host_info();
     let selection = select_modules(
         &modules_dir,
         opts.config.universal,
         network_enabled,
+        verity_enabled,
         &opts.config.modules,
         &opts.config.modules_force_load,
         &host,
@@ -184,6 +186,8 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             debug: opts.config.debug,
             network: init_network,
             ssh: init_ssh,
+            verity: opts.config.verity.clone(),
+            ab: opts.config.ab.clone(),
         };
         let init_cfg_json = serde_json::to_vec_pretty(&init_cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -383,6 +387,8 @@ kernel/drivers/nvme/host/nvme.ko.zst:
                     debug: true,
                     network: Default::default(),
                     ssh: Default::default(),
+                    verity: Default::default(),
+                    ab: Default::default(),
                 },
             };
 
@@ -529,6 +535,89 @@ kernel/drivers/nvme/host/nvme.ko:
         assert!(names_ssh.contains(&"usr/lib/modules/kernel/net/packet/af_packet.ko"));
         assert!(names_ssh.contains(&"etc/rooster/authorized_keys"));
         assert!(names_ssh.contains(&"etc/rooster/ssh_host_key"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_includes_verity_modules_and_ab_config() {
+        use rooster_common::config::{AbConfig, VerityConfig};
+
+        let dir = make_temp_dir("verity_ab");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(mod_dir.join("kernel/drivers/md")).unwrap();
+        fs::create_dir_all(mod_dir.join("kernel/crypto")).unwrap();
+
+        fs::write(mod_dir.join("kernel/drivers/md/dm-mod.ko"), b"ELF_DM_MOD").unwrap();
+        fs::write(
+            mod_dir.join("kernel/drivers/md/dm-bufio.ko"),
+            b"ELF_DM_BUFIO",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("kernel/drivers/md/dm-verity.ko"),
+            b"ELF_DM_VERITY",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("kernel/crypto/sha256_generic.ko"),
+            b"ELF_SHA256",
+        )
+        .unwrap();
+
+        fs::write(
+            mod_dir.join("modules.dep"),
+            "\
+kernel/drivers/md/dm-mod.ko:
+kernel/drivers/md/dm-bufio.ko:
+kernel/drivers/md/dm-verity.ko: kernel/drivers/md/dm-mod.ko kernel/drivers/md/dm-bufio.ko
+kernel/crypto/sha256_generic.ko:
+",
+        )
+        .unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"MOCK_INIT_BINARY").unwrap();
+
+        let out = dir.join("verity_ab.img");
+        build_image(&BuildOptions {
+            output: out.clone(),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                universal: false,
+                verity: VerityConfig {
+                    enable: true,
+                    name: "verity_root".to_string(),
+                    ..VerityConfig::default()
+                },
+                ab: AbConfig {
+                    enable: true,
+                    default_slot: "b".to_string(),
+                    ..AbConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+
+        let report = inspect_image(&out).unwrap();
+        let cfg = report.init_config.unwrap();
+        assert!(cfg.verity.enable);
+        assert_eq!(cfg.verity.name, "verity_root");
+        assert!(cfg.ab.enable);
+        assert_eq!(cfg.ab.default_slot, "b");
+
+        let names: Vec<&str> = report.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"usr/lib/modules/kernel/drivers/md/dm-verity.ko"));
+        assert!(names.contains(&"usr/lib/modules/kernel/drivers/md/dm-mod.ko"));
+        assert!(names.contains(&"usr/lib/modules/kernel/drivers/md/dm-bufio.ko"));
+        assert!(names.contains(&"usr/lib/modules/kernel/crypto/sha256_generic.ko"));
 
         let _ = fs::remove_dir_all(&dir);
     }

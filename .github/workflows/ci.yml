@@ -121,3 +121,6 @@ jobs:
 
       - name: Run QEMU network & SSH unlock boot tests
         run: ./tests/qemu-ssh.sh
+
+      - name: Run QEMU dm-verity & A/B boot tests
+        run: ./tests/qemu-verity-ab.sh

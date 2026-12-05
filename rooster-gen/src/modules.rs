@@ -141,6 +141,7 @@ pub fn select_modules(
     modules_dir: &Path,
     universal: bool,
     include_network: bool,
+    include_verity: bool,
     configured_modules: &[String],
     force_load: &[String],
     host: &HostInfo,
@@ -198,6 +199,13 @@ pub fn select_modules(
                     {
                         seeds.insert(mod_name.clone());
                     }
+                }
+            }
+        }
+        if include_verity {
+            for mod_name in ["dm_mod", "dm_verity", "dm_bufio", "sha256_generic"] {
+                if deps_map.contains_key(mod_name) {
+                    seeds.insert(mod_name.to_string());
                 }
             }
         }

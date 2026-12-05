@@ -18,6 +18,7 @@ The workspace consists of three crates:
   - Resolves `modules.dep` hard dependencies and `modules.softdep` pre/post dependencies, loading uncompressed `.ko` modules via `finit_module(2)`.
   - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `crypto_LUKS` LUKS2, plus GPT & MBR partition tables) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, or `major:minor`.
   - Unlocks LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) with optional PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*`, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
+  - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`) and supports A/B slot selection (`PARTLABEL=root_a`/`root_b`, `verity_a`/`verity_b`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
 - **`rooster-gen`**: Host CLI (`rooster`) to build and inspect initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
@@ -66,6 +67,8 @@ rooster build \
   --ssh-authorized-keys /root/.ssh/authorized_keys \
   --ssh-host-key /etc/ssh/ssh_host_ed25519_key \
   --ssh-port 22 \
+  --enable-verity \
+  --enable-ab \
   --debug
 ```
 
@@ -93,6 +96,29 @@ enable = true
 port = 22
 authorized_keys = "/root/.ssh/authorized_keys"
 host_key = "/etc/ssh/ssh_host_ed25519_key"
+
+[verity]
+enable = true
+name = "root"
+# data_device = "PARTLABEL=root_a"
+# hash_device = "PARTLABEL=verity_a"
+# root_hash = "<hex>"
+# hash_offset = 0
+options = ["ignore_corruption"]
+
+[ab]
+enable = true
+default_slot = "a"
+state_device = "PARTLABEL=ab_state"
+fallback = true
+
+[ab.slot_a]
+data_device = "PARTLABEL=root_a"
+hash_device = "PARTLABEL=verity_a"
+
+[ab.slot_b]
+data_device = "PARTLABEL=root_b"
+hash_device = "PARTLABEL=verity_b"
 ```
 
 ```sh
@@ -104,6 +130,14 @@ rooster build --output /boot/initramfs-rooster.img --config rooster.toml
 ```sh
 rooster inspect /boot/initramfs-rooster.img
 rooster inspect /boot/initramfs-rooster.img --list
+```
+
+### Manage A/B boot-control state
+
+```sh
+rooster ab init /dev/disk/by-partlabel/ab_state --active a --priority-a 15 --priority-b 14 --successful-a
+rooster ab inspect /dev/disk/by-partlabel/ab_state
+rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 ```
 
 ## Supported Kernel Command Line Options
@@ -129,6 +163,20 @@ rooster inspect /boot/initramfs-rooster.img --list
 | `rd.neednet=0\|1` | Force early network bring-up (defaults to `ip=dhcp` if `ip=` is unset) |
 | `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server (`ssh-ed25519`, `ecdsa-sha2-nistp256`) |
 | `rd.ssh.port=<port>` / `rooster.ssh.port=<port>` | Override SSH unlock server TCP listening port (default `22`) |
+| `roothash=<hex>` | `dm-verity` root digest (forces read-only verified mount) |
+| `systemd.verity=0\|1` / `rd.verity=0\|1` / `rooster.verity=0\|1` | Enable or disable `dm-verity` verification |
+| `systemd.verity_root_data=<spec>` / `verity.datadev=<spec>` | `dm-verity` data device specification |
+| `systemd.verity_root_hash=<spec>` / `verity.hashdev=<spec>` | `dm-verity` hash tree device specification |
+| `systemd.verity_root_options=<opts>` / `verity.options=<opts>` | Comma-separated `dm-verity` options (`ignore-corruption`, `restart-on-corruption`, `panic-on-corruption`, `ignore-zero-blocks`, `check-at-most-once`, `hash-offset=<bytes>`) |
+| `verity.name=<name>` / `rooster.verity.name=<name>` | Device-mapper target name for `dm-verity` (default `root`) |
+| `verity.hashoffset=<bytes>` | Byte offset of `dm-verity` superblock/hash tree on hash device |
+| `rooster.ab=0\|1` | Enable or disable A/B rootfs slot selection |
+| `rooster.slot=<a\|b>` / `rauc.slot=<a\|b>` / `androidboot.slot_suffix=<_a\|_b>` | Explicitly select A/B slot (`a` or `b`) |
+| `rooster.ab.state=<spec>` | Block device/partition holding the 512-byte CRC32-protected A/B state |
+| `rooster.ab.fallback=0\|1` | Enable (default `1`) or disable (`0`) automatic fallback to the other slot on failure |
+| `rooster.slot.<a\|b>=<spec>` | Override slot A or B root data device (defaults to `PARTLABEL=root_a` / `PARTLABEL=root_b`) |
+| `rooster.slot.<a\|b>.hash=<spec>` | Override slot A or B verity hash device (defaults to `PARTLABEL=verity_a` / `PARTLABEL=verity_b`) |
+| `rooster.slot.<a\|b>.roothash=<hex>` | `dm-verity` root hash for slot A or B |
 
 ## Testing & CI
 
@@ -149,6 +197,7 @@ cargo build --release -p rooster-gen
 ./tests/qemu-luks2.sh
 ./tests/qemu-tpm2.sh
 ./tests/qemu-ssh.sh
+./tests/qemu-verity-ab.sh
 ```
 
 GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
@@ -159,6 +208,6 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**TPM2 auto-unlock**~~ *(implemented)*: PCR-bound / sealed LUKS2 `systemd-tpm2` token unlocking via `/dev/tpmrm0` with automatic passphrase fallback.
 - ~~**FIDO2 hardware key unlock**~~ *(implemented)*: Pure-Rust P-256 ECDH + CTAP2/CTAPHID `hmac-secret` unlocking for LUKS2 `systemd-fido2` tokens over `/dev/hidraw*` with PIN, touch prompt, and passphrase fallback.
 - ~~**Network bring-up & remote SSH unlock**~~ *(implemented)*: Early NIC link-up, pure-Rust DHCPv4 / static IPv4 (`ip=`, `rd.neednet=`), and pure-Rust SSH-2.0 remote unlocking (`ecdh-sha2-nistp256`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, `aes*-ctr`, `hmac-sha2-256*`) of encrypted LUKS2 volumes (`ssh-var-luks`, etc.) with local console coexistence and interface teardown before `switch_root`.
-- **`dm-verity` / A/B verified rootfs**: Verified read-only rootfs mounting and A/B slot selection.
+- ~~**`dm-verity` / A/B verified rootfs**~~ *(implemented)*: Verified read-only `dm-verity` rootfs mounting (superblock parsing, `DM_READONLY_FLAG`, `roothash=` / `systemd.verity*`) and A/B slot selection (`rooster.ab=`, `rooster.slot=`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
 - **First-boot SELinux relabeling**: Running `setfiles` on first boot when needed.
 - **Additional storage, firmware & module formats**: Firmware bundling (`/lib/firmware`), `.ko.xz` module decompression, and LVM / software RAID (`mdadm`) assembly.
