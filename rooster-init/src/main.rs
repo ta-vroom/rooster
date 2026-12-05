@@ -13,6 +13,7 @@ mod switch_root;
 mod syscall;
 mod tpm2;
 mod uevent;
+mod verity;
 
 use crate::blkid::{matches_root_spec, probe_block_device, DeviceProbe};
 use crate::log::Logger;
@@ -23,8 +24,10 @@ use crate::ssh::{
 use crate::uevent::{trigger_coldplug, UeventListener};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use rooster_common::ab::{AbState, Slot, AB_STATE_SIZE};
 use rooster_common::cmdline::{
-    parse_cmdline, parse_ipv4, parse_ipv4_cidr, BootParams, IpConfig, LuksMapping, RootSpec,
+    parse_cmdline, parse_ipv4, parse_ipv4_cidr, parse_root_spec, BootParams, IpConfig, LuksMapping,
+    RootSpec,
 };
 use rooster_common::config::InitConfig;
 use rooster_common::kmod::normalize_mod_name;
@@ -117,6 +120,7 @@ fn discover_block_device(
 fn mount_root(
     probe: &DeviceProbe,
     params: &BootParams,
+    force_ro: bool,
     loader: &mut ModuleLoader<KernelBackend>,
     logger: &Logger,
 ) -> io::Result<()> {
@@ -156,6 +160,10 @@ fn mount_root(
             "relatime" => flags |= libc::MS_RELATIME as libc::c_ulong,
             other => data_opts.push(other.to_string()),
         }
+    }
+
+    if force_ro {
+        flags |= libc::MS_RDONLY as libc::c_ulong;
     }
 
     let data = if data_opts.is_empty() {
@@ -293,6 +301,46 @@ fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>,
     }
 }
 
+fn wait_for_dm_control() -> io::Result<()> {
+    let ctrl_path = Path::new("/dev/mapper/control");
+    let ctrl_deadline = Instant::now() + Duration::from_secs(2);
+    while !ctrl_path.exists() {
+        if Instant::now() >= ctrl_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "/dev/mapper/control not found (is dm-mod loaded or built in?)",
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+fn load_dm_verity_modules(
+    algorithm: &str,
+    loader: &mut ModuleLoader<KernelBackend>,
+    logger: &Logger,
+) {
+    for mod_name in ["dm_mod", "dm_verity", "dm_bufio"] {
+        if let Err(e) = loader.load_module(mod_name, Some(logger)) {
+            logger.debug(&format!(
+                "module '{mod_name}' not loaded (may be built-in): {e}"
+            ));
+        }
+    }
+
+    loader.load_by_modalias(&format!("crypto-{algorithm}"), Some(logger));
+
+    for mod_name in [
+        "sha256_generic",
+        "sha256_ssse3",
+        "sha512_generic",
+        "sha1_generic",
+        "crc32c_generic",
+    ] {
+        let _ = loader.load_module(mod_name, Some(logger));
+    }
+}
 fn write_console_message(msg: &str) {
     if let Ok(mut console) = OpenOptions::new().write(true).open("/dev/console") {
         let _ = console.write_all(msg.as_bytes());
@@ -736,18 +784,7 @@ fn unlock_luks_mappings(
         })?;
 
         load_dm_crypt_modules(&vol.cipher, loader, logger);
-
-        let ctrl_path = Path::new("/dev/mapper/control");
-        let ctrl_deadline = Instant::now() + Duration::from_secs(2);
-        while !ctrl_path.exists() {
-            if Instant::now() >= ctrl_deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "/dev/mapper/control not found (is dm-mod loaded or built in?)",
-                ));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
+        wait_for_dm_control()?;
 
         let mapper_path = dm::activate_crypt_device(mapping, &probe.dev_path, maj_min, &vol)?;
         logger.info(&format!(
@@ -863,6 +900,550 @@ fn start_ssh_unlock_server(
     }
 }
 
+fn verify_mounted_init(init_path: &str) -> io::Result<()> {
+    let rel = init_path.trim_start_matches('/');
+    let mut candidate = Path::new("/newroot").join(rel);
+
+    if let Ok(meta) = stdfs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = stdfs::read_link(&candidate) {
+                if target.is_absolute() {
+                    let target_rel = target.to_string_lossy().trim_start_matches('/').to_string();
+                    candidate = Path::new("/newroot").join(target_rel);
+                }
+            }
+        }
+    }
+
+    let mut file = stdfs::File::open(&candidate).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "failed to open init {} inside mounted root: {e}",
+                candidate.display()
+            ),
+        )
+    })?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("init {} is empty", candidate.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn write_runtime_marker(slot: Option<Slot>, verity_dev: Option<&Path>) {
+    if stdfs::create_dir_all("/run/rooster").is_err() {
+        return;
+    }
+    if let Some(s) = slot {
+        let _ = stdfs::write("/run/rooster/slot", format!("{}\n", s.as_str()));
+    }
+    if let Some(v) = verity_dev {
+        let _ = stdfs::write("/run/rooster/verity", format!("{}\n", v.display()));
+    }
+}
+
+fn merge_verity_options(config_opts: &[String], cmdline_opts: &[String]) -> Vec<String> {
+    let mut merged = Vec::new();
+    for opt in config_opts.iter().chain(cmdline_opts.iter()) {
+        if !merged.iter().any(|existing| existing == opt) {
+            merged.push(opt.clone());
+        }
+    }
+    merged
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activate_verity_and_mount(
+    verity_name: &str,
+    data_spec: &RootSpec,
+    hash_spec: &RootSpec,
+    root_hash_raw: &str,
+    hash_offset: u64,
+    verity_options: &[String],
+    params: &BootParams,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<PathBuf> {
+    let data_probe = discover_block_device(data_spec, loader, listener, timeout, logger)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out waiting for dm-verity data device ({data_spec:?})"),
+            )
+        })?;
+    let data_maj_min = data_probe.major_minor.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "missing major:minor for dm-verity data device {}",
+                data_probe.dev_path.display()
+            ),
+        )
+    })?;
+
+    let hash_probe = if hash_spec == data_spec {
+        data_probe.clone()
+    } else {
+        discover_block_device(hash_spec, loader, listener, timeout, logger).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out waiting for dm-verity hash device ({hash_spec:?})"),
+            )
+        })?
+    };
+    let hash_maj_min = hash_probe.major_minor.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "missing major:minor for dm-verity hash device {}",
+                hash_probe.dev_path.display()
+            ),
+        )
+    })?;
+
+    let mut hash_file = stdfs::File::open(&hash_probe.dev_path)?;
+    let sb = verity::parse_verity_superblock(&mut hash_file, hash_offset)?;
+    let root_hash = verity::normalize_root_hash(root_hash_raw)?;
+    let hash_start_block = verity::compute_hash_start_block(hash_offset, sb.hash_block_size)?;
+
+    logger.debug(&format!(
+        "dm-verity superblock on {}: alg={} data_bs={} hash_bs={} data_blocks={} hash_start={}",
+        hash_probe.dev_path.display(),
+        sb.algorithm,
+        sb.data_block_size,
+        sb.hash_block_size,
+        sb.data_blocks,
+        hash_start_block
+    ));
+
+    load_dm_verity_modules(&sb.algorithm, loader, logger);
+    wait_for_dm_control()?;
+
+    let (mapper_path, dm_node_name) = dm::activate_verity_device(
+        verity_name,
+        data_maj_min,
+        hash_maj_min,
+        &sb,
+        hash_start_block,
+        &root_hash,
+        verity_options,
+    )?;
+
+    logger.info(&format!(
+        "activated dm-verity device {} (data={}, hash={})",
+        mapper_path.display(),
+        data_probe.dev_path.display(),
+        hash_probe.dev_path.display()
+    ));
+
+    let mount_res = (|| -> io::Result<()> {
+        let mut verity_probe = probe_block_device(&dm_node_name).unwrap_or(DeviceProbe {
+            dev_path: mapper_path.clone(),
+            fs: None,
+            part_uuid: None,
+            part_label: None,
+            major_minor: None,
+        });
+        verity_probe.dev_path = mapper_path.clone();
+
+        mount_root(&verity_probe, params, true, loader, logger)?;
+        verify_mounted_init(&params.init)?;
+        Ok(())
+    })();
+
+    if let Err(e) = mount_res {
+        let _ = syscall::umount2("/newroot", libc::MNT_DETACH);
+        dm::remove_dm_device(verity_name);
+        return Err(e);
+    }
+
+    Ok(mapper_path)
+}
+
+fn is_ab_mode_active(params: &BootParams, config: &InitConfig) -> bool {
+    if params.ab.enabled == Some(true) {
+        return true;
+    }
+    if params.ab.enabled == Some(false) {
+        return false;
+    }
+    config.ab.enable
+        || params.ab.slot.is_some()
+        || params.ab.state_device.is_some()
+        || params.ab.slot_a_data.is_some()
+        || params.ab.slot_b_data.is_some()
+}
+
+fn slot_data_spec(slot: Slot, params: &BootParams, config: &InitConfig) -> RootSpec {
+    let cmdline_spec = match slot {
+        Slot::A => params.ab.slot_a_data.as_ref(),
+        Slot::B => params.ab.slot_b_data.as_ref(),
+    };
+    if let Some(spec) = cmdline_spec {
+        return spec.clone();
+    }
+    let cfg_str = match slot {
+        Slot::A => config.ab.slot_a.data_device.as_deref(),
+        Slot::B => config.ab.slot_b.data_device.as_deref(),
+    };
+    if let Some(spec) = cfg_str.and_then(parse_root_spec) {
+        return spec;
+    }
+    RootSpec::PartLabel(format!("root_{}", slot.as_str()))
+}
+
+fn slot_root_hash(slot: Slot, params: &BootParams, config: &InitConfig) -> Option<String> {
+    if params.verity.enabled == Some(false) {
+        return None;
+    }
+    let cmdline_hash = match slot {
+        Slot::A => params.ab.slot_a_roothash.as_ref(),
+        Slot::B => params.ab.slot_b_roothash.as_ref(),
+    };
+    if let Some(h) = cmdline_hash {
+        return Some(h.clone());
+    }
+    let cfg_hash = match slot {
+        Slot::A => config.ab.slot_a.root_hash.as_ref(),
+        Slot::B => config.ab.slot_b.root_hash.as_ref(),
+    };
+    if let Some(h) = cfg_hash {
+        return Some(h.clone());
+    }
+    params
+        .verity
+        .root_hash
+        .clone()
+        .or_else(|| config.verity.root_hash.clone())
+}
+
+fn slot_hash_spec(
+    slot: Slot,
+    data_spec: &RootSpec,
+    has_hash_offset: bool,
+    params: &BootParams,
+    config: &InitConfig,
+) -> RootSpec {
+    let cmdline_spec = match slot {
+        Slot::A => params.ab.slot_a_hash.as_ref(),
+        Slot::B => params.ab.slot_b_hash.as_ref(),
+    };
+    if let Some(spec) = cmdline_spec {
+        return spec.clone();
+    }
+    let cfg_str = match slot {
+        Slot::A => config.ab.slot_a.hash_device.as_deref(),
+        Slot::B => config.ab.slot_b.hash_device.as_deref(),
+    };
+    if let Some(spec) = cfg_str.and_then(parse_root_spec) {
+        return spec;
+    }
+    if let Some(ref spec) = params.verity.hash_device {
+        return spec.clone();
+    }
+    if let Some(spec) = config
+        .verity
+        .hash_device
+        .as_deref()
+        .and_then(parse_root_spec)
+    {
+        return spec;
+    }
+    if has_hash_offset {
+        return data_spec.clone();
+    }
+    RootSpec::PartLabel(format!("verity_{}", slot.as_str()))
+}
+
+fn slot_hash_offset(slot: Slot, params: &BootParams, config: &InitConfig) -> Option<u64> {
+    let slot_cfg = match slot {
+        Slot::A => config.ab.slot_a.hash_offset,
+        Slot::B => config.ab.slot_b.hash_offset,
+    };
+    slot_cfg
+        .or(params.verity.hash_offset)
+        .or(config.verity.hash_offset)
+}
+
+fn read_ab_state_from_device(
+    spec: &RootSpec,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> Option<(PathBuf, AbState)> {
+    let probe = discover_block_device(spec, loader, listener, timeout, logger)?;
+    let mut file = match stdfs::File::open(&probe.dev_path) {
+        Ok(f) => f,
+        Err(e) => {
+            logger.warn(&format!(
+                "failed to open A/B state device {}: {e}",
+                probe.dev_path.display()
+            ));
+            return None;
+        }
+    };
+    let mut buf = [0u8; AB_STATE_SIZE];
+    if let Err(e) = file.read_exact(&mut buf) {
+        logger.warn(&format!(
+            "failed to read A/B state from {}: {e}",
+            probe.dev_path.display()
+        ));
+        return None;
+    }
+    match AbState::from_bytes(&buf) {
+        Ok(state) => Some((probe.dev_path, state)),
+        Err(e) => {
+            logger.warn(&format!(
+                "invalid A/B state on {}: {e}",
+                probe.dev_path.display()
+            ));
+            None
+        }
+    }
+}
+
+fn write_ab_state_to_device(path: &Path, state: &AbState, logger: &Logger) {
+    match OpenOptions::new().write(true).open(path) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(&state.to_bytes()).and_then(|()| f.sync_all()) {
+                logger.warn(&format!(
+                    "failed to update A/B state on {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) => {
+            logger.warn(&format!(
+                "failed to open A/B state {} for write: {e}",
+                path.display()
+            ));
+        }
+    }
+}
+
+fn mount_ab_root(
+    params: &BootParams,
+    config: &InitConfig,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<()> {
+    let fallback = params.ab.fallback.unwrap_or(config.ab.fallback);
+    let default_slot = Slot::parse(&config.ab.default_slot).unwrap_or(Slot::A);
+
+    let mut state_ctx: Option<(PathBuf, AbState)> = None;
+    let candidates = if let Some(explicit_slot) = params.ab.slot {
+        let mut list = vec![explicit_slot];
+        if fallback {
+            list.push(explicit_slot.other());
+        }
+        list
+    } else if let Some(state_spec) = params
+        .ab
+        .state_device
+        .clone()
+        .or_else(|| config.ab.state_device.as_deref().and_then(parse_root_spec))
+    {
+        if let Some((path, state)) =
+            read_ab_state_from_device(&state_spec, loader, listener, timeout, logger)
+        {
+            let mut list = state.candidate_order(fallback);
+            if list.is_empty() {
+                logger.warn("no bootable slots marked in A/B state; falling back to default slot");
+                list.push(default_slot);
+                if fallback {
+                    list.push(default_slot.other());
+                }
+            }
+            state_ctx = Some((path, state));
+            list
+        } else {
+            let mut list = vec![default_slot];
+            if fallback {
+                list.push(default_slot.other());
+            }
+            list
+        }
+    } else {
+        let mut list = vec![default_slot];
+        if fallback {
+            list.push(default_slot.other());
+        }
+        list
+    };
+
+    let base_verity_name = params.verity.name.as_deref().unwrap_or(&config.verity.name);
+    let verity_options = merge_verity_options(&config.verity.options, &params.verity.options);
+
+    let mut last_err: Option<io::Error> = None;
+    for slot in candidates {
+        logger.info(&format!("attempting A/B slot '{}'", slot.as_str()));
+
+        if let Some((ref state_path, ref mut state)) = state_ctx {
+            let prev_active = state.active_slot;
+            let consumed = state.consume_try(slot);
+            if consumed || prev_active != state.active_slot {
+                write_ab_state_to_device(state_path, state, logger);
+            }
+        }
+
+        let data_spec = slot_data_spec(slot, params, config);
+        if let Some(root_hash) = slot_root_hash(slot, params, config) {
+            let hash_offset_opt = slot_hash_offset(slot, params, config);
+            let hash_spec =
+                slot_hash_spec(slot, &data_spec, hash_offset_opt.is_some(), params, config);
+            let verity_name = format!("{base_verity_name}_{}", slot.as_str());
+
+            match activate_verity_and_mount(
+                &verity_name,
+                &data_spec,
+                &hash_spec,
+                &root_hash,
+                hash_offset_opt.unwrap_or(0),
+                &verity_options,
+                params,
+                loader,
+                listener,
+                timeout,
+                logger,
+            ) {
+                Ok(mapper_path) => {
+                    write_runtime_marker(Some(slot), Some(&mapper_path));
+                    logger.info(&format!(
+                        "selected A/B slot '{}' with dm-verity {}",
+                        slot.as_str(),
+                        mapper_path.display()
+                    ));
+                    return Ok(());
+                }
+                Err(e) => {
+                    logger.warn(&format!("A/B slot '{}' failed: {e}", slot.as_str()));
+                    last_err = Some(e);
+                }
+            }
+        } else {
+            let attempt = (|| -> io::Result<()> {
+                let probe = discover_block_device(&data_spec, loader, listener, timeout, logger)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "timed out waiting for slot '{}' root device ({data_spec:?})",
+                                slot.as_str()
+                            ),
+                        )
+                    })?;
+                mount_root(&probe, params, false, loader, logger)?;
+                verify_mounted_init(&params.init)?;
+                Ok(())
+            })();
+
+            match attempt {
+                Ok(()) => {
+                    write_runtime_marker(Some(slot), None);
+                    logger.info(&format!("selected A/B slot '{}'", slot.as_str()));
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = syscall::umount2("/newroot", libc::MNT_DETACH);
+                    logger.warn(&format!("A/B slot '{}' failed: {e}", slot.as_str()));
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "all A/B rootfs slots failed to mount",
+        )
+    }))
+}
+
+fn mount_single_verity_root(
+    root_hash: &str,
+    params: &BootParams,
+    config: &InitConfig,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<()> {
+    let verity_name = params.verity.name.as_deref().unwrap_or(&config.verity.name);
+
+    let data_spec = params
+        .verity
+        .data_device
+        .clone()
+        .or_else(|| {
+            config
+                .verity
+                .data_device
+                .as_deref()
+                .and_then(parse_root_spec)
+        })
+        .or_else(|| {
+            params.root.as_ref().and_then(|r| match r {
+                RootSpec::Path(p) if p == &format!("/dev/mapper/{verity_name}") => None,
+                other => Some(other.clone()),
+            })
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dm-verity root hash provided without verity data device (pass systemd.verity_root_data= or root=)",
+            )
+        })?;
+
+    let hash_offset_opt = params.verity.hash_offset.or(config.verity.hash_offset);
+    let hash_spec = params
+        .verity
+        .hash_device
+        .clone()
+        .or_else(|| {
+            config
+                .verity
+                .hash_device
+                .as_deref()
+                .and_then(parse_root_spec)
+        })
+        .or_else(|| hash_offset_opt.map(|_| data_spec.clone()))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dm-verity requires a hash device (pass systemd.verity_root_hash= or hash-offset=)",
+            )
+        })?;
+
+    let verity_options = merge_verity_options(&config.verity.options, &params.verity.options);
+    let mapper_path = activate_verity_and_mount(
+        verity_name,
+        &data_spec,
+        &hash_spec,
+        root_hash,
+        hash_offset_opt.unwrap_or(0),
+        &verity_options,
+        params,
+        loader,
+        listener,
+        timeout,
+        logger,
+    )?;
+
+    write_runtime_marker(None, Some(&mapper_path));
+    Ok(())
+}
+
 fn run() -> io::Result<()> {
     fs::mount_virtual_filesystems()?;
 
@@ -960,22 +1541,44 @@ fn run() -> io::Result<()> {
 
     unlock_res?;
 
-    let root_spec = params.root.clone().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no root= parameter provided on kernel command line",
-        )
-    })?;
-
-    let probe = discover_block_device(&root_spec, &mut loader, &listener, timeout, &logger)
-        .ok_or_else(|| {
+    if is_ab_mode_active(&params, &config) {
+        mount_ab_root(&params, &config, &mut loader, &listener, timeout, &logger)?;
+    } else if params.verity.enabled != Some(false)
+        && (params.verity.root_hash.is_some() || config.verity.root_hash.is_some())
+    {
+        let root_hash = params
+            .verity
+            .root_hash
+            .clone()
+            .or_else(|| config.verity.root_hash.clone())
+            .unwrap();
+        mount_single_verity_root(
+            &root_hash,
+            &params,
+            &config,
+            &mut loader,
+            &listener,
+            timeout,
+            &logger,
+        )?;
+    } else {
+        let root_spec = params.root.clone().ok_or_else(|| {
             io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("timed out waiting for root device ({root_spec:?})"),
+                io::ErrorKind::InvalidInput,
+                "no root= parameter provided on kernel command line",
             )
         })?;
 
-    mount_root(&probe, &params, &mut loader, &logger)?;
+        let probe = discover_block_device(&root_spec, &mut loader, &listener, timeout, &logger)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out waiting for root device ({root_spec:?})"),
+                )
+            })?;
+
+        mount_root(&probe, &params, false, &mut loader, &logger)?;
+    }
 
     let init_args = vec![params.init.clone()];
     logger.info(&format!("switching root to {}", params.init));

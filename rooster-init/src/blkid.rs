@@ -129,6 +129,20 @@ pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsI
                 label: None,
             }));
         }
+        // dm-verity superblock: "verity\0\0" at 0x00, version 1 (LE) at 0x08
+        if &sec0[0..8] == b"verity\0\0" && u32::from_le_bytes(sec0[8..12].try_into().unwrap()) == 1
+        {
+            let uuid: [u8; 16] = sec0[16..32].try_into().unwrap();
+            return Ok(Some(FsInfo {
+                fs_type: "DM_verity_hash",
+                uuid: if is_all_zero(&uuid) {
+                    None
+                } else {
+                    Some(format_uuid_be(&uuid))
+                },
+                label: None,
+            }));
+        }
     }
 
     // 2. Check offset 0x400 (ext2/3/4, F2FS, EROFS)
@@ -630,5 +644,24 @@ mod tests {
             &probe,
             &RootSpec::Uuid("AAAAAAAABBBB4CCC8DDDEEEEEEEEEEEE".into())
         ));
+    }
+
+    #[test]
+    fn probes_dm_verity_superblock() {
+        let mut verity = vec![0u8; 1024];
+        verity[0..8].copy_from_slice(b"verity\0\0");
+        verity[8..12].copy_from_slice(&1u32.to_le_bytes());
+        verity[16..32].copy_from_slice(&[
+            0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00,
+            0xaa, 0xbb,
+        ]);
+
+        let info = probe_filesystem(&mut Cursor::new(verity)).unwrap().unwrap();
+        assert_eq!(info.fs_type, "DM_verity_hash");
+        assert_eq!(
+            info.uuid.as_deref(),
+            Some("aabbccdd-1122-3344-5566-77889900aabb")
+        );
+        assert!(info.label.is_none());
     }
 }

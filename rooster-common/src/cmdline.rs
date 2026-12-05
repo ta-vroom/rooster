@@ -1,3 +1,4 @@
+use crate::ab::Slot;
 use crate::kmod::normalize_mod_name;
 use std::collections::{HashMap, HashSet};
 
@@ -36,6 +37,31 @@ pub enum IpConfig {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VerityParams {
+    pub enabled: Option<bool>,
+    pub name: Option<String>,
+    pub data_device: Option<RootSpec>,
+    pub hash_device: Option<RootSpec>,
+    pub root_hash: Option<String>,
+    pub hash_offset: Option<u64>,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AbParams {
+    pub enabled: Option<bool>,
+    pub slot: Option<Slot>,
+    pub fallback: Option<bool>,
+    pub state_device: Option<RootSpec>,
+    pub slot_a_data: Option<RootSpec>,
+    pub slot_b_data: Option<RootSpec>,
+    pub slot_a_hash: Option<RootSpec>,
+    pub slot_b_hash: Option<RootSpec>,
+    pub slot_a_roothash: Option<String>,
+    pub slot_b_roothash: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootParams {
     pub root: Option<RootSpec>,
@@ -54,6 +80,8 @@ pub struct BootParams {
     pub neednet: bool,
     pub ssh_enabled: Option<bool>,
     pub ssh_port: Option<u16>,
+    pub verity: VerityParams,
+    pub ab: AbParams,
 }
 
 impl Default for BootParams {
@@ -75,6 +103,8 @@ impl Default for BootParams {
             neednet: false,
             ssh_enabled: None,
             ssh_port: None,
+            verity: VerityParams::default(),
+            ab: AbParams::default(),
         }
     }
 }
@@ -115,7 +145,7 @@ fn split_cmdline_tokens(input: &str) -> Vec<String> {
     tokens
 }
 
-fn parse_root_spec(val: &str) -> Option<RootSpec> {
+pub fn parse_root_spec(val: &str) -> Option<RootSpec> {
     if val.is_empty() {
         return None;
     }
@@ -372,6 +402,31 @@ fn parse_ip_config(val: &str) -> Option<IpConfig> {
     })
 }
 
+fn apply_verity_options(verity: &mut VerityParams, opts: &str) {
+    for opt in opts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(off_str) = opt
+            .strip_prefix("hash-offset=")
+            .or_else(|| opt.strip_prefix("hash_offset="))
+        {
+            if let Ok(off) = off_str.parse::<u64>() {
+                verity.hash_offset = Some(off);
+            }
+            continue;
+        }
+        let normalized = match opt {
+            "ignore-corruption" => "ignore_corruption",
+            "restart-on-corruption" => "restart_on_corruption",
+            "panic-on-corruption" => "panic_on_corruption",
+            "ignore-zero-blocks" => "ignore_zero_blocks",
+            "check-at-most-once" => "check_at_most_once",
+            other => other,
+        };
+        if !verity.options.iter().any(|existing| existing == normalized) {
+            verity.options.push(normalized.to_string());
+        }
+    }
+}
+
 fn mapping_matches_uuid(mapping: &LuksMapping, uuid: &str) -> bool {
     let target = normalize_uuid(uuid);
     if target.is_empty() {
@@ -526,6 +581,75 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                     }
                 }
             }
+            "roothash" => {
+                if !val.is_empty() {
+                    params.verity.root_hash = Some(val.to_string());
+                }
+            }
+            "systemd.verity" | "rd.verity" | "rooster.verity" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.verity.enabled = Some(enabled);
+                }
+            }
+            "systemd.verity_root_data" | "verity.datadev" => {
+                params.verity.data_device = parse_root_spec(val);
+            }
+            "systemd.verity_root_hash" | "verity.hashdev" => {
+                params.verity.hash_device = parse_root_spec(val);
+            }
+            "systemd.verity_root_options" | "verity.options" => {
+                apply_verity_options(&mut params.verity, val);
+            }
+            "verity.name" | "rooster.verity.name" => {
+                if !val.is_empty() {
+                    params.verity.name = Some(val.to_string());
+                }
+            }
+            "verity.hashoffset" => {
+                if let Ok(off) = val.parse::<u64>() {
+                    params.verity.hash_offset = Some(off);
+                }
+            }
+            "rooster.ab" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.ab.enabled = Some(enabled);
+                }
+            }
+            "rooster.ab.fallback" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.ab.fallback = Some(enabled);
+                }
+            }
+            "rooster.ab.state" => {
+                params.ab.state_device = parse_root_spec(val);
+            }
+            "rooster.slot" | "rauc.slot" | "androidboot.slot_suffix" => {
+                if let Some(slot) = Slot::parse(val) {
+                    params.ab.slot = Some(slot);
+                }
+            }
+            "rooster.slot.a" => {
+                params.ab.slot_a_data = parse_root_spec(val);
+            }
+            "rooster.slot.b" => {
+                params.ab.slot_b_data = parse_root_spec(val);
+            }
+            "rooster.slot.a.hash" => {
+                params.ab.slot_a_hash = parse_root_spec(val);
+            }
+            "rooster.slot.b.hash" => {
+                params.ab.slot_b_hash = parse_root_spec(val);
+            }
+            "rooster.slot.a.roothash" => {
+                if !val.is_empty() {
+                    params.ab.slot_a_roothash = Some(val.to_string());
+                }
+            }
+            "rooster.slot.b.roothash" => {
+                if !val.is_empty() {
+                    params.ab.slot_b_roothash = Some(val.to_string());
+                }
+            }
             "cryptdevice" => {
                 let mut parts = val.splitn(3, ':');
                 let spec_str = parts.next().unwrap_or("");
@@ -549,10 +673,13 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             }
             other => {
                 if let Some((mod_name, param_name)) = other.split_once('.') {
-                    // Ignore rooster.* / rd.* / systemd.* namespace keys; treat kernel module params `<mod>.<param>=<val>`.
+                    // Ignore rooster.* / rd.* / systemd.* / verity.* / rauc.* / androidboot.* namespace keys; treat kernel module params `<mod>.<param>=<val>`.
                     if !mod_name.is_empty()
                         && !param_name.is_empty()
-                        && !matches!(mod_name, "rooster" | "rd" | "systemd")
+                        && !matches!(
+                            mod_name,
+                            "rooster" | "rd" | "systemd" | "verity" | "rauc" | "androidboot"
+                        )
                     {
                         let norm = normalize_mod_name(mod_name);
                         params
@@ -786,5 +913,62 @@ mod tests {
         let p3 = parse_cmdline("rd.ssh=1 rd.ssh=0 rd.neednet=1 rd.neednet=0");
         assert!(!p3.neednet);
         assert_eq!(p3.ssh_enabled, Some(false));
+    }
+
+    #[test]
+    fn parse_verity_and_ab_params() {
+        let cmd = "roothash=0123456789abcdef systemd.verity=1 systemd.verity_root_data=PARTLABEL=root_a systemd.verity_root_hash=PARTLABEL=verity_a systemd.verity_root_options=ignore-corruption,hash-offset=8192,check-at-most-once verity.name=verityroot";
+        let p = parse_cmdline(cmd);
+        assert_eq!(p.verity.enabled, Some(true));
+        assert_eq!(p.verity.root_hash.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            p.verity.data_device,
+            Some(RootSpec::PartLabel("root_a".to_string()))
+        );
+        assert_eq!(
+            p.verity.hash_device,
+            Some(RootSpec::PartLabel("verity_a".to_string()))
+        );
+        assert_eq!(p.verity.hash_offset, Some(8192));
+        assert_eq!(p.verity.name.as_deref(), Some("verityroot"));
+        assert_eq!(
+            p.verity.options,
+            vec!["ignore_corruption", "check_at_most_once"]
+        );
+        assert!(p.module_params.is_empty());
+
+        let ab_cmd = "rooster.ab=1 rooster.ab.fallback=0 rooster.ab.state=PARTLABEL=ab_state androidboot.slot_suffix=_b rooster.slot.a=PARTLABEL=root_a rooster.slot.b=PARTLABEL=root_b rooster.slot.a.hash=PARTLABEL=verity_a rooster.slot.b.hash=PARTLABEL=verity_b rooster.slot.a.roothash=aaaa rooster.slot.b.roothash=bbbb";
+        let p2 = parse_cmdline(ab_cmd);
+        assert_eq!(p2.ab.enabled, Some(true));
+        assert_eq!(p2.ab.fallback, Some(false));
+        assert_eq!(
+            p2.ab.state_device,
+            Some(RootSpec::PartLabel("ab_state".to_string()))
+        );
+        assert_eq!(p2.ab.slot, Some(Slot::B));
+        assert_eq!(
+            p2.ab.slot_a_data,
+            Some(RootSpec::PartLabel("root_a".to_string()))
+        );
+        assert_eq!(
+            p2.ab.slot_b_data,
+            Some(RootSpec::PartLabel("root_b".to_string()))
+        );
+        assert_eq!(
+            p2.ab.slot_a_hash,
+            Some(RootSpec::PartLabel("verity_a".to_string()))
+        );
+        assert_eq!(
+            p2.ab.slot_b_hash,
+            Some(RootSpec::PartLabel("verity_b".to_string()))
+        );
+        assert_eq!(p2.ab.slot_a_roothash.as_deref(), Some("aaaa"));
+        assert_eq!(p2.ab.slot_b_roothash.as_deref(), Some("bbbb"));
+        assert!(p2.module_params.is_empty());
+
+        let p3 = parse_cmdline("rauc.slot=a verity.hashoffset=4096 rd.verity=0");
+        assert_eq!(p3.ab.slot, Some(Slot::A));
+        assert_eq!(p3.verity.hash_offset, Some(4096));
+        assert_eq!(p3.verity.enabled, Some(false));
     }
 }
