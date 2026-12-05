@@ -3,7 +3,6 @@ use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 use rooster_common::cmdline::BootParams;
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
@@ -16,51 +15,7 @@ use std::time::{Duration, Instant};
 const MD_SB_MAGIC: u32 = 0xa92b_4efc;
 const MD_SB_MAX_DEV: usize = 1920;
 
-const SET_ARRAY_INFO: u64 = 0x4048_0923;
-const ADD_NEW_DISK: u64 = 0x4014_0921;
-const RUN_ARRAY: u64 = 0x400c_0930;
 const BLKRRPART: u64 = 0x125f;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct MduArrayInfo {
-    pub major_version: i32,
-    pub minor_version: i32,
-    pub patch_version: i32,
-    pub ctime: u32,
-    pub level: i32,
-    pub size: i32,
-    pub nr_disks: i32,
-    pub raid_disks: i32,
-    pub md_minor: i32,
-    pub not_persistent: i32,
-    pub utime: u32,
-    pub state: i32,
-    pub active_disks: i32,
-    pub working_disks: i32,
-    pub failed_disks: i32,
-    pub spare_disks: i32,
-    pub layout: i32,
-    pub chunk_size: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct MduDiskInfo {
-    pub number: i32,
-    pub major: i32,
-    pub minor: i32,
-    pub raid_disk: i32,
-    pub state: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct MduParam {
-    pub personality: i32,
-    pub chunk_size: i32,
-    pub max_fault: i32,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdSuperblock {
@@ -260,36 +215,45 @@ fn collect_active_md_uuids_and_slaves() -> (HashSet<String>, HashSet<String>) {
     (active_uuids, active_slaves)
 }
 
-fn allocate_md_device() -> io::Result<(u32, PathBuf)> {
+fn format_metadata_version(minor_version: u32) -> String {
+    format!("1.{minor_version}")
+}
+
+fn format_maj_min(maj_min: (u32, u32)) -> String {
+    format!("{}:{}", maj_min.0, maj_min.1)
+}
+
+fn allocate_md_sysfs_array() -> io::Result<(String, PathBuf, PathBuf)> {
+    let new_array_param = Path::new("/sys/module/md_mod/parameters/new_array");
+    if !new_array_param.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "/sys/module/md_mod/parameters/new_array not found",
+        ));
+    }
+
     for n in 0..128u32 {
         let md_name = format!("md{n}");
+        let sys_md_dir = PathBuf::from(format!("/sys/block/{md_name}/md"));
         if Path::new("/sys/block").join(&md_name).exists() {
             continue;
         }
+        fs::write(new_array_param, &md_name)?;
+
+        let array_state_path = sys_md_dir.join("array_state");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !array_state_path.exists() {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out waiting for {}", array_state_path.display()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
         let dev_path = PathBuf::from(format!("/dev/{md_name}"));
-        let new_array_param = Path::new("/sys/module/md_mod/parameters/new_array");
-        if new_array_param.exists() {
-            fs::write(new_array_param, &md_name)?;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !dev_path.exists() {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            if dev_path.exists() {
-                return Ok((n, dev_path));
-            }
-        }
-        if !dev_path.exists()
-            && let Ok(c_path) = CString::new(dev_path.to_string_lossy().as_bytes())
-        {
-            let dev_t = libc::makedev(9, n);
-            let rc = unsafe { libc::mknod(c_path.as_ptr(), libc::S_IFBLK | 0o600, dev_t) };
-            if rc == 0 {
-                return Ok((n, dev_path));
-            }
-        }
+        return Ok((md_name, sys_md_dir, dev_path));
     }
 
     Err(io::Error::new(
@@ -304,77 +268,65 @@ fn assemble_single_array(members: &[MdMember], logger: &Logger) -> io::Result<()
         .max_by_key(|m| m.sb.events)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty MD member list"))?;
 
-    let (md_minor, md_path) = allocate_md_device()?;
-    let md_file = OpenOptions::new().read(true).write(true).open(&md_path)?;
-    let fd = md_file.as_raw_fd();
+    let (_md_name, sys_md_dir, md_path) = allocate_md_sysfs_array()?;
+    let array_state_path = sys_md_dir.join("array_state");
 
-    let mut info = MduArrayInfo {
-        major_version: 1,
-        minor_version: newest.sb.minor_version as i32,
-        patch_version: 0,
-        ctime: (newest.sb.ctime & 0xffff_ffff) as u32,
-        level: newest.sb.level,
-        size: (newest.sb.size / 2).min(i32::MAX as u64) as i32,
-        nr_disks: members.len() as i32,
-        raid_disks: newest.sb.raid_disks as i32,
-        md_minor: md_minor as i32,
-        not_persistent: 0,
-        utime: 0,
-        state: 0,
-        active_disks: 0,
-        working_disks: 0,
-        failed_disks: 0,
-        spare_disks: 0,
-        layout: newest.sb.layout,
-        chunk_size: (newest.sb.chunksize * 512) as i32,
-    };
+    let res = (|| -> io::Result<()> {
+        let meta_ver = format_metadata_version(newest.sb.minor_version);
+        fs::write(sys_md_dir.join("metadata_version"), &meta_ver)?;
 
-    let rc = unsafe { libc::ioctl(fd, SET_ARRAY_INFO as _, &mut info as *mut MduArrayInfo) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
+        // Add freshest members first; kernel reads and validates on-disk superblocks.
+        let mut ordered: Vec<&MdMember> = members.iter().collect();
+        ordered.sort_by(|a, b| {
+            b.sb.events
+                .cmp(&a.sb.events)
+                .then_with(|| a.sb.dev_number.cmp(&b.sb.dev_number))
+        });
 
-    // Add freshest members first; kernel reads and validates on-disk superblocks.
-    let mut ordered: Vec<&MdMember> = members.iter().collect();
-    ordered.sort_by(|a, b| {
-        b.sb.events
-            .cmp(&a.sb.events)
-            .then_with(|| a.sb.dev_number.cmp(&b.sb.dev_number))
-    });
-
-    for member in ordered {
-        let mut disk = MduDiskInfo {
-            number: member.sb.dev_number as i32,
-            major: member.major_minor.0 as i32,
-            minor: member.major_minor.1 as i32,
-            raid_disk: member
-                .sb
-                .dev_roles
-                .get(member.sb.dev_number as usize)
-                .copied()
-                .unwrap_or(0) as i32,
-            state: 0,
-        };
-        let rc = unsafe { libc::ioctl(fd, ADD_NEW_DISK as _, &mut disk as *mut MduDiskInfo) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            logger.warn(&format!(
-                "ADD_NEW_DISK {} ({}:{}) to {} failed: {err}",
-                member.dev_path.display(),
-                member.major_minor.0,
-                member.major_minor.1,
-                md_path.display()
+        let new_dev_path = sys_md_dir.join("new_dev");
+        let mut bound_count = 0usize;
+        for member in ordered {
+            let dev_str = format_maj_min(member.major_minor);
+            match fs::write(&new_dev_path, &dev_str) {
+                Ok(()) => bound_count += 1,
+                Err(e) => {
+                    logger.warn(&format!(
+                        "md new_dev {} ({dev_str}) to {} failed: {e}",
+                        member.dev_path.display(),
+                        md_path.display()
+                    ));
+                }
+            }
+        }
+        if bound_count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "no MD member devices could be bound to {}",
+                    md_path.display()
+                ),
             ));
         }
+
+        fs::write(&array_state_path, "active")?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        let _ = fs::write(&array_state_path, "clear");
+        return Err(e);
     }
 
-    let mut param = MduParam::default();
-    let rc = unsafe { libc::ioctl(fd, RUN_ARRAY as _, &mut param as *mut MduParam) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !md_path.exists() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
     }
-
-    let _ = unsafe { libc::ioctl(fd, BLKRRPART as _) };
+    if let Ok(md_file) = OpenOptions::new().read(true).write(true).open(&md_path) {
+        let _ = unsafe { libc::ioctl(md_file.as_raw_fd(), BLKRRPART as _) };
+    }
 
     if let Some(clean_name) = clean_md_set_name(&newest.sb.set_name)
         && fs::create_dir_all("/dev/md").is_ok()
@@ -558,10 +510,11 @@ mod tests {
     }
 
     #[test]
-    fn md_uapi_struct_sizes_match_kernel_abi() {
-        assert_eq!(std::mem::size_of::<MduArrayInfo>(), 72);
-        assert_eq!(std::mem::size_of::<MduDiskInfo>(), 20);
-        assert_eq!(std::mem::size_of::<MduParam>(), 12);
+    fn formats_sysfs_md_parameters() {
+        assert_eq!(format_metadata_version(0), "1.0");
+        assert_eq!(format_metadata_version(1), "1.1");
+        assert_eq!(format_metadata_version(2), "1.2");
+        assert_eq!(format_maj_min((254, 0)), "254:0");
     }
 
     #[test]
