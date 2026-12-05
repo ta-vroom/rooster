@@ -190,10 +190,10 @@ impl Fe {
     /// Because `P[0] == u64::MAX`, `-p^-1 mod 2^64 == 1`, so `m = t[0]`.
     fn mul(&self, rhs: &Self) -> Self {
         let mut t = [0u64; 5];
-        for i in 0..4 {
+        self.0.iter().for_each(|&a| {
             let mut c = 0u128;
             for (j, slot) in t.iter_mut().take(4).enumerate() {
-                let prod = (self.0[i] as u128) * (rhs.0[j] as u128) + (*slot as u128) + c;
+                let prod = (a as u128) * (rhs.0[j] as u128) + (*slot as u128) + c;
                 *slot = prod as u64;
                 c = prod >> 64;
             }
@@ -211,7 +211,7 @@ impl Fe {
             let sum = (t[4] as u128) + c;
             t[3] = sum as u64;
             t[4] = carry2 + ((sum >> 64) as u64);
-        }
+        });
 
         Self(reduce_p([t[0], t[1], t[2], t[3]], t[4]))
     }
