@@ -107,6 +107,9 @@ rooster inspect /boot/initramfs-rooster.img --list
 | `cryptdevice=<spec>:<name>[:<opts>]` | Unlock LUKS2 device as `/dev/mapper/<name>` with optional comma-separated dm-crypt options |
 | `rd.luks.tpm2=0\|1` | Enable (default `1`) or disable (`0`) TPM2 auto-unlock for LUKS2 `systemd-tpm2` tokens |
 | `rd.luks.fido2=0\|1` | Enable (default `1`) or disable (`0`) FIDO2 unlock for LUKS2 `systemd-fido2` tokens |
+| `selinux=0\|1` | Enable (default `1`) or disable (`0`) SELinux first-boot relabeling check |
+| `autorelabel` / `autorelabel=0\|1` | Force or suppress first-boot SELinux `setfiles` relabeling regardless of `/.autorelabel` |
+| `rd.selinux.relabel=0\|1` / `rooster.selinux.relabel=0\|1` | Alias for `autorelabel` to force or suppress first-boot SELinux relabeling |
 
 ## Testing & CI
 
@@ -118,7 +121,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, and a readable kernel image in `/boot/vmlinuz-*`):
+Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `policycoreutils` (`setfiles`) for SELinux, and a readable kernel image in `/boot/vmlinuz-*`):
 
 ```sh
 cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
@@ -126,6 +129,7 @@ cargo build --release -p rooster-gen
 ./tests/qemu-boot.sh
 ./tests/qemu-luks2.sh
 ./tests/qemu-tpm2.sh
+./tests/qemu-selinux.sh
 ```
 
 GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
@@ -137,5 +141,5 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**FIDO2 hardware key unlock**~~ *(implemented)*: Pure-Rust P-256 ECDH + CTAP2/CTAPHID `hmac-secret` unlocking for LUKS2 `systemd-fido2` tokens over `/dev/hidraw*` with PIN, touch prompt, and passphrase fallback.
 - **Network bring-up & remote SSH unlock**: Early NIC link-up, DHCP, and remote SSH unlocking of encrypted volumes (e.g., `ssh-var-luks`).
 - **`dm-verity` / A/B verified rootfs**: Verified read-only rootfs mounting and A/B slot selection.
-- **First-boot SELinux relabeling**: Running `setfiles` on first boot when needed.
+- ~~**First-boot SELinux relabeling**~~ *(implemented)*: Running `setfiles` on first boot when `/.autorelabel` or `autorelabel` is active, remounting `ro` rootfs temporarily `rw` and removing `/.autorelabel` on success.
 - **Additional storage, firmware & module formats**: Firmware bundling (`/lib/firmware`), `.ko.xz` module decompression, and LVM / software RAID (`mdadm`) assembly.
