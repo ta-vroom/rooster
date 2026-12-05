@@ -274,10 +274,6 @@ while time.monotonic() < deadline:
         if not chunk:
             break
         buf.extend(chunk)
-        if b"ROOSTER_BOOT_OK" in buf:
-            # Give init a moment to emit trailing lines & power off
-            if b"ROOSTER_ROOT_RO=" in buf:
-                break
         if expect_mode == "fail" and b"boot failed:" in buf:
             proc.terminate()
             break
