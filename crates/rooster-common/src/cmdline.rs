@@ -11,6 +11,7 @@ pub enum RootSpec {
     PartLabel(String),
     MajorMinor(u32, u32),
     Zfs(String),
+    GptAuto,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +96,10 @@ pub struct BootParams {
     pub md_uuids: Vec<String>,
     pub zfs_enabled: bool,
     pub zfs_force: bool,
+    pub gpt_auto: bool,
+    pub resume: Option<RootSpec>,
+    pub resume_offset: Option<u64>,
+    pub noresume: bool,
 }
 
 impl Default for BootParams {
@@ -127,6 +132,10 @@ impl Default for BootParams {
             md_uuids: Vec::new(),
             zfs_enabled: true,
             zfs_force: false,
+            gpt_auto: true,
+            resume: None,
+            resume_offset: None,
+            noresume: false,
         }
     }
 }
@@ -191,6 +200,9 @@ pub fn parse_root_spec(val: &str) -> Option<RootSpec> {
             return None;
         }
         return Some(RootSpec::Zfs(ds.to_string()));
+    }
+    if val.eq_ignore_ascii_case("gpt-auto") {
+        return Some(RootSpec::GptAuto);
     }
     if !val.starts_with('/') {
         if let Some((maj, min)) = val.split_once(':')
@@ -520,6 +532,10 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             params.zfs_force = true;
             continue;
         }
+        if token == "noresume" {
+            params.noresume = true;
+            continue;
+        }
 
         let Some((key, val)) = token.split_once('=') else {
             continue;
@@ -766,6 +782,19 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "zfs_force" | "rd.zfs.force" => {
                 if let Some(enabled) = parse_bool_flag(val) {
                     params.zfs_force = enabled;
+                }
+            }
+            "resume" => {
+                params.resume = parse_root_spec(val);
+            }
+            "resume_offset" => {
+                if let Ok(off) = val.parse::<u64>() {
+                    params.resume_offset = Some(off);
+                }
+            }
+            "rd.gpt.auto" | "systemd.gpt_auto" | "rooster.gpt_auto" => {
+                if let Some(b) = parse_bool_flag(val) {
+                    params.gpt_auto = b;
                 }
             }
             "cryptdevice" => {
@@ -1199,6 +1228,35 @@ mod tests {
         let p2 = parse_cmdline("root=zfs:AUTO zfs_force rd.zfs.force=0 rd.zfs.force=1");
         assert_eq!(p2.root, Some(RootSpec::Zfs("AUTO".to_string())));
         assert!(p2.zfs_force);
+        assert!(p2.module_params.is_empty());
+    }
+
+    #[test]
+    fn parse_resume_and_gpt_auto_params() {
+        let def = parse_cmdline("root=/dev/vda1");
+        assert!(def.gpt_auto);
+        assert_eq!(def.resume, None);
+        assert_eq!(def.resume_offset, None);
+        assert!(!def.noresume);
+
+        let p1 = parse_cmdline(
+            "root=gpt-auto resume=UUID=11112222-3333-4444-5555-666677778888 resume_offset=12345 rd.gpt.auto=0",
+        );
+        assert_eq!(p1.root, Some(RootSpec::GptAuto));
+        assert_eq!(
+            p1.resume,
+            Some(RootSpec::Uuid(
+                "11112222-3333-4444-5555-666677778888".to_string()
+            ))
+        );
+        assert_eq!(p1.resume_offset, Some(12345));
+        assert!(!p1.gpt_auto);
+        assert!(!p1.noresume);
+        assert!(p1.module_params.is_empty());
+
+        let p2 = parse_cmdline("noresume systemd.gpt_auto=1 rooster.gpt_auto=0 systemd.gpt_auto=1");
+        assert!(p2.noresume);
+        assert!(p2.gpt_auto);
         assert!(p2.module_params.is_empty());
     }
 }

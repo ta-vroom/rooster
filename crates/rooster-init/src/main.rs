@@ -18,6 +18,8 @@ mod modules;
 mod net;
 #[cfg(any(feature = "fido2", feature = "ssh"))]
 mod p256;
+#[cfg(feature = "luks2")]
+mod prompt;
 #[cfg(feature = "selinux")]
 mod selinux;
 #[cfg(feature = "ssh")]
@@ -38,14 +40,8 @@ use crate::blkid::{DeviceProbe, ProbeOpts, matches_root_spec, probe_block_device
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 #[cfg(feature = "ssh")]
-use crate::ssh::{
-    HostKey, SshUnlockServer, UnlockOutcome, parse_authorized_keys, parse_openssh_private_key,
-};
+use crate::ssh::{HostKey, SshUnlockServer, parse_authorized_keys, parse_openssh_private_key};
 use crate::uevent::UeventListener;
-#[cfg(any(feature = "tpm2", feature = "fido2"))]
-use base64::Engine;
-#[cfg(any(feature = "tpm2", feature = "fido2"))]
-use base64::engine::general_purpose::STANDARD as BASE64;
 #[cfg(feature = "ab")]
 use rooster_common::ab::{AB_STATE_SIZE, AbState, Slot};
 #[cfg(feature = "luks2")]
@@ -58,22 +54,18 @@ use rooster_common::cmdline::{parse_ipv4, parse_ipv4_cidr};
 use rooster_common::config::InitConfig;
 use rooster_common::features::{INIT_FEATURES_PREFIX, INIT_FEATURES_SUFFIX};
 use std::fs as stdfs;
-#[cfg(any(feature = "luks2", feature = "ab"))]
+#[cfg(feature = "ab")]
 use std::fs::OpenOptions;
 use std::io;
-#[cfg(any(feature = "luks2", feature = "verity", feature = "ab"))]
+#[cfg(any(feature = "verity", feature = "ab"))]
 use std::io::Read;
-#[cfg(any(feature = "luks2", feature = "ab"))]
+#[cfg(feature = "ab")]
 use std::io::Write;
 #[cfg(feature = "ssh")]
 use std::net::SocketAddr;
-#[cfg(feature = "luks2")]
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-#[cfg(feature = "luks2")]
-use zeroize::Zeroizing;
 
 const ENABLED_FEATURES: &[&str] = &[
     #[cfg(feature = "ab")]
@@ -423,88 +415,6 @@ fn mount_root(
 }
 
 #[cfg(feature = "luks2")]
-struct TermiosGuard {
-    fd: i32,
-    orig: libc::termios,
-}
-
-#[cfg(feature = "luks2")]
-impl TermiosGuard {
-    fn disable_echo(fd: i32) -> Option<Self> {
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
-            return None;
-        }
-        let mut raw = orig;
-        raw.c_lflag &= !(libc::ECHO as libc::tcflag_t);
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            return None;
-        }
-        Some(Self { fd, orig })
-    }
-}
-
-#[cfg(feature = "luks2")]
-impl Drop for TermiosGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
-        }
-    }
-}
-
-#[cfg(feature = "luks2")]
-fn read_line_unbuffered<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> {
-    let mut buf = Zeroizing::new(Vec::new());
-    let mut byte = [0u8; 1];
-    loop {
-        match reader.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                if byte[0] != b'\r' {
-                    buf.push(byte[0]);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let s = String::from_utf8_lossy(&buf).into_owned();
-    Ok(Zeroizing::new(s))
-}
-
-#[cfg(feature = "luks2")]
-fn read_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
-    if let Ok(mut console) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/console")
-    {
-        let _guard = TermiosGuard::disable_echo(console.as_raw_fd());
-        console.write_all(prompt.as_bytes())?;
-        console.flush()?;
-        let line = read_line_unbuffered(&mut console)?;
-        let _ = console.write_all(b"\n");
-        let _ = console.flush();
-        return Ok(line);
-    }
-
-    let mut stdout = io::stdout();
-    stdout.write_all(prompt.as_bytes())?;
-    stdout.flush()?;
-    let stdin = io::stdin();
-    let _guard = TermiosGuard::disable_echo(stdin.as_raw_fd());
-    let mut lock = stdin.lock();
-    let line = read_line_unbuffered(&mut lock)?;
-    let _ = stdout.write_all(b"\n");
-    let _ = stdout.flush();
-    Ok(line)
-}
-
-#[cfg(feature = "luks2")]
 fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
     for mod_name in ["dm_mod", "dm_crypt"] {
         if let Err(e) = loader.load_module(mod_name, Some(logger)) {
@@ -578,360 +488,6 @@ fn load_dm_verity_modules(
         let _ = loader.load_module(mod_name, Some(logger));
     }
 }
-#[cfg(any(feature = "fido2", feature = "ssh"))]
-fn write_console_message(msg: &str) {
-    if let Ok(mut console) = OpenOptions::new().write(true).open("/dev/console") {
-        let _ = console.write_all(msg.as_bytes());
-        let _ = console.flush();
-        return;
-    }
-    let mut stdout = io::stdout();
-    let _ = stdout.write_all(msg.as_bytes());
-    let _ = stdout.flush();
-}
-
-#[cfg(feature = "tpm2")]
-fn load_tpm2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
-    for mod_name in ["tpm", "tpm_tis_core", "tpm_tis", "tpm_crb"] {
-        if let Err(e) = loader.load_module(mod_name, Some(logger)) {
-            logger.debug(&format!(
-                "module '{mod_name}' not loaded (may be built-in or absent): {e}"
-            ));
-        }
-    }
-}
-
-#[cfg(feature = "fido2")]
-fn load_fido2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
-    for mod_name in [
-        "hid",
-        "usbhid",
-        "hid_generic",
-        "uhid",
-        "xhci_pci",
-        "xhci_hcd",
-        "ehci_pci",
-        "ehci_hcd",
-        "ohci_pci",
-        "uhci_hcd",
-    ] {
-        if let Err(e) = loader.load_module(mod_name, Some(logger)) {
-            logger.debug(&format!(
-                "module '{mod_name}' not loaded (may be built-in or absent): {e}"
-            ));
-        }
-    }
-}
-
-#[cfg(feature = "tpm2")]
-fn find_tpm2_device(timeout: Duration) -> Option<PathBuf> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        for dev in ["/dev/tpmrm0", "/dev/tpm0"] {
-            let p = Path::new(dev);
-            if p.exists() {
-                return Some(p.to_path_buf());
-            }
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-#[cfg(any(feature = "tpm2", feature = "fido2"))]
-fn try_unlock_with_secret(
-    dev_file: &mut stdfs::File,
-    header: &luks2::Luks2Header,
-    mapping_name: &str,
-    token_desc: &str,
-    token_keyslots: &[String],
-    secret: &[u8],
-    logger: &Logger,
-) -> Option<luks2::UnlockedVolume> {
-    let b64_pass = Zeroizing::new(BASE64.encode(secret));
-    let keyslots = if token_keyslots.is_empty() {
-        None
-    } else {
-        Some(token_keyslots)
-    };
-
-    match luks2::unlock_luks2_with_keyslots(dev_file, header, b64_pass.as_bytes(), keyslots) {
-        Ok(Some(vol)) => {
-            logger.info(&format!(
-                "unlocked LUKS2 volume {mapping_name} via {token_desc}"
-            ));
-            return Some(vol);
-        }
-        Ok(None) => {
-            if let Ok(Some(vol)) =
-                luks2::unlock_luks2_with_keyslots(dev_file, header, secret, keyslots)
-            {
-                logger.info(&format!(
-                    "unlocked LUKS2 volume {mapping_name} via {token_desc}"
-                ));
-                return Some(vol);
-            }
-            logger.warn(&format!(
-                "{token_desc} secret did not match LUKS2 keyslots for {mapping_name}"
-            ));
-        }
-        Err(e) => {
-            logger.warn(&format!(
-                "{token_desc} keyslot unlock error for {mapping_name}: {e}"
-            ));
-        }
-    }
-
-    None
-}
-
-#[cfg(feature = "tpm2")]
-fn try_tpm2_unlock(
-    dev_file: &mut stdfs::File,
-    header: &luks2::Luks2Header,
-    mapping: &LuksMapping,
-    loader: &mut ModuleLoader<KernelBackend>,
-    logger: &Logger,
-) -> Option<luks2::UnlockedVolume> {
-    let tokens = header.tpm2_tokens();
-    if tokens.is_empty() {
-        return None;
-    }
-
-    load_tpm2_modules(loader, logger);
-    let Some(tpm_dev) = find_tpm2_device(Duration::from_secs(2)) else {
-        logger.warn(&format!(
-            "TPM2 token present for {} but no /dev/tpmrm0 or /dev/tpm0 device found",
-            mapping.name
-        ));
-        return None;
-    };
-
-    for token in &tokens {
-        let pin = if token.pin {
-            match read_passphrase(&format!("Enter TPM2 PIN for {}: ", mapping.name)) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    logger.warn(&format!("failed to read TPM2 PIN: {e}"));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-
-        let secret = match tpm2::unseal_token(&tpm_dev, token, pin.as_ref().map(|p| p.as_bytes())) {
-            Ok(s) => s,
-            Err(e) => {
-                logger.warn(&format!(
-                    "TPM2 unseal for {} (token {}) failed: {e}",
-                    mapping.name, token.id
-                ));
-                continue;
-            }
-        };
-
-        let token_desc = format!("TPM2 token {}", token.id);
-        if let Some(vol) = try_unlock_with_secret(
-            dev_file,
-            header,
-            &mapping.name,
-            &token_desc,
-            &token.keyslots,
-            secret.as_slice(),
-            logger,
-        ) {
-            return Some(vol);
-        }
-    }
-
-    None
-}
-
-#[cfg(feature = "fido2")]
-fn try_fido2_unlock(
-    dev_file: &mut stdfs::File,
-    header: &luks2::Luks2Header,
-    mapping: &LuksMapping,
-    loader: &mut ModuleLoader<KernelBackend>,
-    logger: &Logger,
-) -> Option<luks2::UnlockedVolume> {
-    let tokens = header.fido2_tokens();
-    if tokens.is_empty() {
-        return None;
-    }
-
-    load_fido2_modules(loader, logger);
-    let devices = fido2::find_fido2_devices(Duration::from_secs(2));
-    if devices.is_empty() {
-        logger.warn(&format!(
-            "FIDO2 token present for {} but no FIDO2 hidraw device found",
-            mapping.name
-        ));
-        return None;
-    }
-
-    for dev_path in &devices {
-        for token in &tokens {
-            let mut pin_cb = || read_passphrase(&format!("Enter FIDO2 PIN for {}: ", mapping.name));
-            let mut touch_prompted = false;
-            let mut touch_cb = || {
-                if !touch_prompted {
-                    touch_prompted = true;
-                    write_console_message(&format!(
-                        "Touch FIDO2 security key for {}...\n",
-                        mapping.name
-                    ));
-                }
-            };
-
-            let secret = match fido2::unlock_token(dev_path, token, &mut pin_cb, &mut touch_cb) {
-                Ok(s) => s,
-                Err(e) => {
-                    logger.warn(&format!(
-                        "FIDO2 unlock for {} on {} (token {}) failed: {e}",
-                        mapping.name,
-                        dev_path.display(),
-                        token.id
-                    ));
-                    continue;
-                }
-            };
-
-            let token_desc = format!("FIDO2 token {}", token.id);
-            if let Some(vol) = try_unlock_with_secret(
-                dev_file,
-                header,
-                &mapping.name,
-                &token_desc,
-                &token.keyslots,
-                secret.as_slice(),
-                logger,
-            ) {
-                return Some(vol);
-            }
-        }
-    }
-
-    None
-}
-
-#[cfg(feature = "ssh")]
-fn unlock_passphrase_with_ssh(
-    dev_file: &mut stdfs::File,
-    header: &luks2::Luks2Header,
-    mapping: &LuksMapping,
-    vol_idx: usize,
-    prompt: &str,
-    ssh_server: &SshUnlockServer,
-    logger: &Logger,
-) -> io::Result<Option<luks2::UnlockedVolume>> {
-    ssh_server.set_active_volume(vol_idx, prompt.to_string());
-
-    let mut console = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/console")
-        .ok();
-    let _guard = console
-        .as_ref()
-        .and_then(|c| TermiosGuard::disable_echo(c.as_raw_fd()));
-    if let Some(ref mut c) = console {
-        let _ = c.write_all(prompt.as_bytes());
-        let _ = c.flush();
-    }
-
-    let mut console_buf = Zeroizing::new(Vec::<u8>::new());
-    let mut attempts = 0usize;
-    let max_attempts = 5usize;
-
-    let result = loop {
-        if attempts >= max_attempts {
-            break None;
-        }
-
-        if let Some(attempt) = ssh_server.recv_attempt_timeout(Duration::from_millis(50)) {
-            if attempt.volume_index != vol_idx {
-                let _ = attempt.responder.send(UnlockOutcome::Done);
-                continue;
-            }
-            attempts += 1;
-            match luks2::unlock_luks2(dev_file, header, attempt.passphrase.as_bytes())? {
-                Some(vol) => {
-                    let _ = attempt.responder.send(UnlockOutcome::Unlocked);
-                    if console.is_some() {
-                        write_console_message("\n");
-                    }
-                    break Some(vol);
-                }
-                None => {
-                    let _ = attempt.responder.send(UnlockOutcome::Incorrect);
-                    logger.warn(&format!(
-                        "incorrect SSH passphrase for {} (attempt {attempts}/{max_attempts})",
-                        mapping.name
-                    ));
-                }
-            }
-            continue;
-        }
-
-        if let Some(ref mut c) = console {
-            let mut pfd = libc::pollfd {
-                fd: c.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
-            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                let mut byte = [0u8; 1];
-                match c.read(&mut byte) {
-                    Ok(1) => match byte[0] {
-                        b'\n' | b'\r' => {
-                            let _ = c.write_all(b"\n");
-                            let _ = c.flush();
-                            let pass =
-                                Zeroizing::new(String::from_utf8_lossy(&console_buf).into_owned());
-                            console_buf.clear();
-                            attempts += 1;
-                            match luks2::unlock_luks2(dev_file, header, pass.as_bytes())? {
-                                Some(vol) => break Some(vol),
-                                None => {
-                                    logger.warn(&format!(
-                                        "incorrect passphrase for {} (attempt {attempts}/{max_attempts})",
-                                        mapping.name
-                                    ));
-                                    if attempts < max_attempts {
-                                        let _ = c.write_all(prompt.as_bytes());
-                                        let _ = c.flush();
-                                    }
-                                }
-                            }
-                        }
-                        0x08 | 0x7f => {
-                            console_buf.pop();
-                        }
-                        b => {
-                            if console_buf.len() < 1024 {
-                                console_buf.push(b);
-                            }
-                        }
-                    },
-                    Ok(0) => {
-                        console = None;
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            thread::sleep(Duration::from_millis(50));
-        }
-    };
-
-    ssh_server.clear_active_volume();
-    Ok(result)
-}
 
 #[cfg(feature = "luks2")]
 #[allow(clippy::too_many_arguments)]
@@ -947,17 +503,12 @@ fn unlock_luks_mappings(
     timeout: Duration,
     logger: &Logger,
 ) -> io::Result<()> {
-    #[cfg(not(feature = "tpm2"))]
-    let _ = enable_tpm2;
-    #[cfg(not(feature = "fido2"))]
-    let _ = enable_fido2;
-
     #[cfg(feature = "ssh")]
     let mappings_iter = mappings.iter().enumerate();
     #[cfg(not(feature = "ssh"))]
     let mappings_iter = mappings.iter().map(|m| (0usize, m));
 
-    for (_vol_idx, mapping) in mappings_iter {
+    for (vol_idx, mapping) in mappings_iter {
         logger.info(&format!(
             "waiting for encrypted device {:?} -> {}",
             mapping.device, mapping.name
@@ -996,64 +547,20 @@ fn unlock_luks_mappings(
             header.uuid,
             header.label
         ));
+        drop(dev_file);
 
-        #[cfg(feature = "tpm2")]
-        let mut unlocked = if enable_tpm2 {
-            try_tpm2_unlock(&mut dev_file, &header, mapping, loader, logger)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "tpm2"))]
-        let mut unlocked = None;
-
-        #[cfg(feature = "fido2")]
-        if unlocked.is_none() && enable_fido2 {
-            unlocked = try_fido2_unlock(&mut dev_file, &header, mapping, loader, logger);
-        }
-
-        if unlocked.is_none() {
-            let prompt = format!(
-                "Enter passphrase for {} ({}): ",
-                mapping.name,
-                probe.dev_path.display()
-            );
+        let unlocked = prompt::coordinate_luks_unlock(
+            &probe.dev_path,
+            &header,
+            mapping,
+            vol_idx,
+            enable_tpm2,
+            enable_fido2,
             #[cfg(feature = "ssh")]
-            if let Some(srv) = ssh_server {
-                unlocked = unlock_passphrase_with_ssh(
-                    &mut dev_file,
-                    &header,
-                    mapping,
-                    _vol_idx,
-                    &prompt,
-                    srv,
-                    logger,
-                )?;
-            }
-            if unlocked.is_none() {
-                #[cfg(feature = "ssh")]
-                let need_local_prompt = ssh_server.is_none();
-                #[cfg(not(feature = "ssh"))]
-                let need_local_prompt = true;
-
-                if need_local_prompt {
-                    for attempt in 1..=3 {
-                        let passphrase = read_passphrase(&prompt)?;
-                        match luks2::unlock_luks2(&mut dev_file, &header, passphrase.as_bytes())? {
-                            Some(vol) => {
-                                unlocked = Some(vol);
-                                break;
-                            }
-                            None => {
-                                logger.warn(&format!(
-                                    "incorrect passphrase for {} (attempt {attempt}/3)",
-                                    mapping.name
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+            ssh_server,
+            loader,
+            logger,
+        )?;
 
         let vol = unlocked.ok_or_else(|| {
             io::Error::new(
@@ -1079,9 +586,10 @@ fn unlock_luks_mappings(
 fn resolve_effective_ssh(
     params: &BootParams,
     config: &InitConfig,
+    has_luks_mappings: bool,
 ) -> Option<(u16, String, Option<String>)> {
     let enabled = params.ssh_enabled.unwrap_or(config.ssh.enable);
-    if !enabled || params.luks_mappings.is_empty() {
+    if !enabled || !has_luks_mappings {
         return None;
     }
     let port = params.ssh_port.unwrap_or(config.ssh.port);
@@ -1357,6 +865,8 @@ fn activate_verity_and_mount(
             fs: None,
             part_uuid: None,
             part_label: None,
+            part_type_guid: None,
+            gpt_flags: 0,
             major_minor: None,
         });
         verity_probe.dev_path = mapper_path.clone();
@@ -1822,6 +1332,95 @@ fn mount_single_verity_root(
     Ok(flags)
 }
 
+fn trigger_hibernation_resume_to(
+    maj_min: (u32, u32),
+    offset: Option<u64>,
+    sys_power_dir: &Path,
+    logger: &Logger,
+) -> io::Result<()> {
+    if let Some(off) = offset {
+        let offset_path = sys_power_dir.join("resume_offset");
+        if offset_path.exists() {
+            stdfs::write(&offset_path, format!("{off}"))?;
+            logger.debug(&format!(
+                "wrote hibernation resume_offset={off} to {}",
+                offset_path.display()
+            ));
+        } else {
+            logger.warn(&format!(
+                "resume_offset={off} specified but {} does not exist",
+                offset_path.display()
+            ));
+        }
+    }
+
+    let resume_path = sys_power_dir.join("resume");
+    let dev_str = format!("{}:{}", maj_min.0, maj_min.1);
+    logger.info(&format!(
+        "attempting hibernation resume from {dev_str} via {}",
+        resume_path.display()
+    ));
+    stdfs::write(&resume_path, dev_str)?;
+    Ok(())
+}
+
+fn maybe_resume_from_hibernation(
+    params: &BootParams,
+    probe_opts: ProbeOpts,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) {
+    if params.noresume {
+        logger.debug("hibernation resume disabled via noresume");
+        return;
+    }
+    let Some(ref resume_spec) = params.resume else {
+        return;
+    };
+
+    logger.info(&format!(
+        "probing hibernation resume device ({resume_spec:?})"
+    ));
+    let Some(probe) = discover_block_device(
+        resume_spec,
+        probe_opts,
+        params,
+        loader,
+        listener,
+        timeout,
+        logger,
+    ) else {
+        logger.warn(&format!(
+            "hibernation resume device ({resume_spec:?}) not found; continuing normal boot"
+        ));
+        return;
+    };
+
+    let Some(maj_min) = probe.major_minor else {
+        logger.warn(&format!(
+            "hibernation resume device {} has no major:minor; continuing normal boot",
+            probe.dev_path.display()
+        ));
+        return;
+    };
+
+    if let Err(e) = trigger_hibernation_resume_to(
+        maj_min,
+        params.resume_offset,
+        Path::new("/sys/power"),
+        logger,
+    ) {
+        logger.warn(&format!(
+            "hibernation resume from {} ({}:{}) failed ({e}); continuing normal boot",
+            probe.dev_path.display(),
+            maj_min.0,
+            maj_min.1
+        ));
+    }
+}
+
 fn run() -> io::Result<()> {
     fs::mount_virtual_filesystems()?;
 
@@ -1871,8 +1470,93 @@ fn run() -> io::Result<()> {
 
     let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));
 
+    #[cfg(not(feature = "ab"))]
+    if is_ab_mode_active(&params, &config) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "A/B slot selection requested, but rooster-init was built without the 'ab' feature",
+        ));
+    }
+
+    let single_verity_hash = if params.verity.enabled != Some(false) {
+        params
+            .verity
+            .root_hash
+            .clone()
+            .or_else(|| config.verity.root_hash.clone())
+    } else {
+        None
+    };
+
+    #[cfg(feature = "ab")]
+    let ab_active = is_ab_mode_active(&params, &config);
+    #[cfg(not(feature = "ab"))]
+    let ab_active = false;
+
+    let zfs_active = params.zfs_enabled
+        && (matches!(params.root, Some(RootSpec::Zfs(_)))
+            || params.rootfstype.as_deref() == Some("zfs")
+            || config.zfs.enable);
+
+    let gpt_auto_needed = !ab_active
+        && single_verity_hash.is_none()
+        && !zfs_active
+        && (matches!(params.root, Some(RootSpec::GptAuto))
+            || (params.root.is_none() && params.gpt_auto));
+
+    let gpt_auto_probe = if gpt_auto_needed {
+        logger.info("probing GPT discoverable root partition");
+        let probe = discover_block_device(
+            &RootSpec::GptAuto,
+            probe_opts,
+            &params,
+            &mut loader,
+            &listener,
+            timeout,
+            &logger,
+        )
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for GPT autodiscovered root device (or pass root=)",
+            )
+        })?;
+        logger.info(&format!(
+            "discovered GPT root partition {}",
+            probe.dev_path.display()
+        ));
+        Some(probe)
+    } else {
+        None
+    };
+
+    let gpt_root_force_ro = gpt_auto_probe
+        .as_ref()
+        .is_some_and(|p| (p.gpt_flags & blkid::GPT_FLAG_READ_ONLY) != 0);
+    let gpt_auto_is_luks = params.luks_mappings.is_empty()
+        && gpt_auto_probe
+            .as_ref()
+            .and_then(|p| p.fs.as_ref())
+            .is_some_and(|f| f.fs_type == "crypto_LUKS");
+
+    #[cfg(feature = "luks2")]
+    let effective_luks_mappings = {
+        let mut list = params.luks_mappings.clone();
+        if gpt_auto_is_luks && let Some(ref p) = gpt_auto_probe {
+            list.push(LuksMapping {
+                device: RootSpec::Path(p.dev_path.to_string_lossy().into_owned()),
+                name: "root".to_string(),
+                allow_discards: false,
+                no_read_workqueue: false,
+                no_write_workqueue: false,
+            });
+        }
+        list
+    };
+    let has_luks_mappings = !params.luks_mappings.is_empty() || gpt_auto_is_luks;
+
     #[cfg(feature = "ssh")]
-    let ssh_cfg = resolve_effective_ssh(&params, &config);
+    let ssh_cfg = resolve_effective_ssh(&params, &config, has_luks_mappings);
     #[cfg(not(feature = "ssh"))]
     if params.ssh_enabled.unwrap_or(config.ssh.enable) {
         logger.warn("SSH unlock requested, but rooster-init was built without the 'ssh' feature");
@@ -1925,7 +1609,7 @@ fn run() -> io::Result<()> {
 
     #[cfg(feature = "luks2")]
     let unlock_res = unlock_luks_mappings(
-        &params.luks_mappings,
+        &effective_luks_mappings,
         probe_opts,
         &params,
         params.luks_tpm2,
@@ -1938,7 +1622,7 @@ fn run() -> io::Result<()> {
         &logger,
     );
     #[cfg(not(feature = "luks2"))]
-    let unlock_res: io::Result<()> = if !params.luks_mappings.is_empty() {
+    let unlock_res: io::Result<()> = if has_luks_mappings {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "LUKS2 unlock requested, but rooster-init was built without the 'luks2' feature",
@@ -1958,32 +1642,18 @@ fn run() -> io::Result<()> {
 
     unlock_res?;
 
-    if !params.luks_mappings.is_empty() {
+    if has_luks_mappings {
         assemble_storage(&params, &mut loader, &logger);
     }
 
-    #[cfg(not(feature = "ab"))]
-    if is_ab_mode_active(&params, &config) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "A/B slot selection requested, but rooster-init was built without the 'ab' feature",
-        ));
-    }
-
-    let single_verity_hash = if params.verity.enabled != Some(false) {
-        params
-            .verity
-            .root_hash
-            .clone()
-            .or_else(|| config.verity.root_hash.clone())
-    } else {
-        None
-    };
-
-    #[cfg(feature = "ab")]
-    let ab_active = is_ab_mode_active(&params, &config);
-    #[cfg(not(feature = "ab"))]
-    let ab_active = false;
+    maybe_resume_from_hibernation(
+        &params,
+        probe_opts,
+        &mut loader,
+        &listener,
+        timeout,
+        &logger,
+    );
 
     let root_mount_flags = if ab_active {
         #[cfg(feature = "ab")]
@@ -2026,11 +1696,7 @@ fn run() -> io::Result<()> {
         }
     } else {
         #[cfg(not(feature = "zfs"))]
-        if params.zfs_enabled
-            && (matches!(params.root, Some(RootSpec::Zfs(_)))
-                || params.rootfstype.as_deref() == Some("zfs")
-                || config.zfs.enable)
-        {
+        if zfs_active {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ZFS root requested, but rooster-init was built without the 'zfs' feature",
@@ -2055,6 +1721,34 @@ fn run() -> io::Result<()> {
 
         if let Some(flags) = mounted_zfs {
             flags
+        } else if let Some(ref probe) = gpt_auto_probe {
+            if gpt_auto_is_luks {
+                let mapped_spec = RootSpec::Path("/dev/mapper/root".to_string());
+                let mapped_probe = discover_block_device(
+                    &mapped_spec,
+                    probe_opts,
+                    &params,
+                    &mut loader,
+                    &listener,
+                    timeout,
+                    &logger,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for unlocked GPT root /dev/mapper/root",
+                    )
+                })?;
+                mount_root(
+                    &mapped_probe,
+                    &params,
+                    gpt_root_force_ro,
+                    &mut loader,
+                    &logger,
+                )?
+            } else {
+                mount_root(probe, &params, gpt_root_force_ro, &mut loader, &logger)?
+            }
         } else {
             let root_spec = params.root.clone().ok_or_else(|| {
                 io::Error::new(
@@ -2146,5 +1840,24 @@ mod tests {
                 .collect()
         };
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn hibernation_resume_writes_offset_and_major_minor() {
+        let dir = std::env::temp_dir().join(format!("rooster_resume_test_{}", std::process::id()));
+        let _ = stdfs::remove_dir_all(&dir);
+        stdfs::create_dir_all(&dir).unwrap();
+        stdfs::write(dir.join("resume"), "").unwrap();
+        stdfs::write(dir.join("resume_offset"), "").unwrap();
+
+        let logger = Logger::new(false);
+        trigger_hibernation_resume_to((8, 2), Some(34816), &dir, &logger).unwrap();
+
+        assert_eq!(
+            stdfs::read_to_string(dir.join("resume_offset")).unwrap(),
+            "34816"
+        );
+        assert_eq!(stdfs::read_to_string(dir.join("resume")).unwrap(), "8:2");
+        let _ = stdfs::remove_dir_all(&dir);
     }
 }

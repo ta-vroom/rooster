@@ -19,9 +19,9 @@ The workspace consists of three crates:
   - Reads `/etc/rooster.init.json` and `/proc/cmdline`.
   - Force-loads configured modules, scans `/sys/devices/**/modalias`, opens a `NETLINK_KOBJECT_UEVENT` socket, and triggers kernel coldplug uevents.
   - Resolves `modules.dep` hard dependencies and `modules.softdep` pre/post dependencies, loading uncompressed `.ko` modules via `finit_module(2)`.
-  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `crypto_LUKS` LUKS2, `LVM2_member`, `linux_raid_member`, `zfs_member`, plus GPT & MBR partition tables) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, or `ZFS=`.
+  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `swap`/`swsuspend`, `crypto_LUKS` LUKS2, `LVM2_member`, `linux_raid_member`, `zfs_member`, plus GPT & MBR partition tables and Discoverable Partitions Spec GPT root autodiscovery) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, `gpt-auto`, or `ZFS=`, and triggers hibernation resume via `resume=` / `resume_offset=`.
   - Assembles software RAID arrays (`md` v1.x via kernel `md` ioctls) and LVM2 volume groups/logical volumes (`linear` and `striped` targets via `/dev/mapper/control`), and imports/mounts ZFS pools and datasets (`zpool`/`zfs`).
-  - Unlocks LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) with optional PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*`, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
+  - Unlocks LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) with coordinated, cancellable prompts across PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*` (with silent credential pre-checking before prompting for PIN/touch and `CTAPHID_CANCEL` support), local console passphrase, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
   - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`), including signed root hashes (`dm-verity-sig` / `root_hash_sig_key_desc` loaded into the kernel keyring via `add_key`), and supports A/B slot selection (`PARTLABEL=root_a`/`root_b`, `verity_a`/`verity_b`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
 - **`rooster-gen`**: Host CLI (`rooster`) to build and inspect initramfs images:
@@ -202,7 +202,11 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 
 | Parameter | Description |
 | --- | --- |
-| `root=<spec>` | Device path (`/dev/nvme0n1p2`), `UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, `maj:min`, 4-hex `MMmm`, or `ZFS=<pool>/<dataset>` (`zfs:AUTO`) |
+| `root=<spec>` | Device path (`/dev/nvme0n1p2`), `UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, `maj:min`, 4-hex `MMmm`, `gpt-auto` (or omitted when GPT autodiscovery is enabled), or `ZFS=<pool>/<dataset>` (`zfs:AUTO`) |
+| `rd.gpt.auto=0\|1` / `systemd.gpt_auto=0\|1` / `rooster.gpt_auto=0\|1` | Enable (default `1`) or disable (`0`) Discoverable Partitions Spec GPT root autodiscovery when `root=` is omitted |
+| `resume=<spec>` | Hibernation resume swap/suspend device (`UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, path, or `maj:min`) |
+| `resume_offset=<sectors>` | Physical swapfile offset in pages/sectors for `/sys/power/resume_offset` |
+| `noresume` | Disable hibernation resume even when `resume=` is set |
 | `rootfstype=<fs>` | Override probed root filesystem type (e.g. `ext4`, `btrfs`, `xfs`) |
 | `rootflags=<opts>` | Comma-separated mount flags/options |
 | `ro` / `rw` | Mount root read-only (default) or read-write; last flag wins |
@@ -285,3 +289,7 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**`dm-verity` / A/B verified rootfs**~~ *(implemented)*: Verified read-only `dm-verity` rootfs mounting (superblock parsing, `DM_READONLY_FLAG`, `roothash=` / `systemd.verity*`) and A/B slot selection (`rooster.ab=`, `rooster.slot=`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
 - ~~**First-boot SELinux relabeling**~~ *(implemented)*: Running `setfiles` on first boot when `/.autorelabel` or `autorelabel` is active, remounting `ro` rootfs temporarily `rw` and removing `/.autorelabel` on success.
 - ~~**Additional storage, firmware & module formats**~~ *(implemented)*: Firmware bundling (`/lib/firmware` from `.modinfo` and explicit/glob configs), `.ko.xz` module decompression, pure-Rust LVM2 & software RAID (`md`) assembly, and ZFS pool import/root mounting (`root=ZFS=...`).
+- ~~**Coordinated prompts, smoother FIDO2 boot, GPT autodiscovery & hibernation resume**~~ *(implemented)*: Silent CTAP2 FIDO2 credential pre-checking before PIN/touch prompts, concurrent cancellable unlock prompts across TPM2/FIDO2/console/SSH (including `CTAPHID_CANCEL`), Discoverable Partitions Spec GPT root autodiscovery (`root=gpt-auto`), and hibernation resume (`resume=`, `resume_offset=`, `noresume`).
+- **LUKS1, keyfiles, detached headers & Clevis bindings**: Support legacy LUKS1 volumes, keyfile-based unlocking (`rd.luks.key=`), detached LUKS headers, and Clevis-style (e.g., Tang/NBDE) automatic unlock bindings.
+- **Remote SSH unlock for native encrypted ZFS roots**: Wire the initramfs SSH-2.0 unlock server into `zfs load-key` so encrypted ZFS root datasets can be unlocked remotely over SSH in addition to local passphrases and bundled keyfiles.
+- **Image file reading & unpacking commands**: Extend the `rooster` CLI beyond `inspect` / `--list` with built-in subcommands to read (`cat`) individual files from and unpack/extract initramfs images.
