@@ -4,6 +4,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use rooster_common::config::{Compression, GeneratorConfig, InitConfig};
 use rooster_common::cpio::{CpioEntry, CpioWriter, read_cpio_entries};
+use rooster_common::features::parse_init_features_from_binary;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -36,6 +37,59 @@ pub struct InspectReport {
     pub cpio_bytes: usize,
     pub entries: Vec<CpioEntry>,
     pub init_config: Option<InitConfig>,
+    pub init_features: Option<Vec<String>>,
+}
+
+fn validate_init_features(
+    init_bin: &Path,
+    init_data: &[u8],
+    config: &GeneratorConfig,
+    network_enabled: bool,
+) -> io::Result<()> {
+    let Some(features) = parse_init_features_from_binary(init_data) else {
+        return Ok(());
+    };
+
+    let mut required = Vec::new();
+    if config.ssh.enable {
+        required.push("ssh");
+    }
+    if network_enabled {
+        required.push("net");
+    }
+    if config.ab.enable {
+        required.push("ab");
+    }
+    if config.verity.enable
+        || config.verity.root_hash.is_some()
+        || config.ab.slot_a.root_hash.is_some()
+        || config.ab.slot_b.root_hash.is_some()
+    {
+        required.push("verity");
+    }
+
+    let missing: Vec<&str> = required
+        .into_iter()
+        .filter(|req| !features.iter().any(|f| f == req))
+        .collect();
+    if !missing.is_empty() {
+        let compiled = if features.is_empty() {
+            "none".to_string()
+        } else {
+            features.join(", ")
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "init binary {} is missing required feature(s) [{}] for this configuration (compiled features: [{}])",
+                init_bin.display(),
+                missing.join(", "),
+                compiled
+            ),
+        ));
+    }
+
+    Ok(())
 }
 
 fn ensure_cpio_parent_dirs<W: Write>(
@@ -112,6 +166,8 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
 
     let network_enabled = opts.config.network.enable || opts.config.ssh.enable;
     let verity_enabled = opts.config.verity.enable || opts.config.ab.enable;
+
+    validate_init_features(&opts.init_bin, &init_data, &opts.config, network_enabled)?;
 
     let host = detect_host_info();
     let selection = select_modules(
@@ -302,6 +358,10 @@ pub fn inspect_image(path: &Path) -> io::Result<InspectReport> {
         .iter()
         .find(|e| e.name == "etc/rooster.init.json")
         .and_then(|e| serde_json::from_slice::<InitConfig>(&e.data).ok());
+    let init_features = entries
+        .iter()
+        .find(|e| e.name == "init")
+        .and_then(|e| parse_init_features_from_binary(&e.data));
 
     Ok(InspectReport {
         compression,
@@ -309,6 +369,7 @@ pub fn inspect_image(path: &Path) -> io::Result<InspectReport> {
         cpio_bytes,
         entries,
         init_config,
+        init_features,
     })
 }
 
@@ -380,6 +441,7 @@ kernel/drivers/nvme/host/nvme.ko.zst:
                 config: GeneratorConfig {
                     compression: comp,
                     universal: true,
+                    init_bin: None,
                     modules: vec![],
                     modules_force_load: vec!["nvme".into()],
                     mount_timeout_secs: 15,
@@ -618,6 +680,183 @@ kernel/crypto/sha256_generic.ko:
         assert!(names.contains(&"usr/lib/modules/kernel/drivers/md/dm-mod.ko"));
         assert!(names.contains(&"usr/lib/modules/kernel/drivers/md/dm-bufio.ko"));
         assert!(names.contains(&"usr/lib/modules/kernel/crypto/sha256_generic.ko"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_validates_embedded_init_features() {
+        use rooster_common::config::{
+            AbConfig, AbSlotConfig, NetworkConfig, SshConfig, VerityConfig,
+        };
+
+        let dir = make_temp_dir("feature_validation");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::write(mod_dir.join("modules.dep"), "").unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let minimal_init = dir.join("rooster-init-minimal");
+        fs::write(&minimal_init, b"ELF\0ROOSTER_INIT_FEATURES:;\0").unwrap();
+
+        let basic_out = dir.join("basic.img");
+        build_image(&BuildOptions {
+            output: basic_out.clone(),
+            init_bin: minimal_init.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+        let basic_report = inspect_image(&basic_out).unwrap();
+        assert_eq!(basic_report.init_features, Some(Vec::new()));
+
+        let err_net = build_image(&BuildOptions {
+            output: dir.join("fail_net.img"),
+            init_bin: minimal_init.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                network: NetworkConfig {
+                    enable: true,
+                    ..NetworkConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err_net.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_net.to_string().contains("net"));
+
+        let auth_keys = dir.join("authorized_keys");
+        fs::write(&auth_keys, b"ssh-ed25519 AAAATest test@host\n").unwrap();
+        let err_ssh = build_image(&BuildOptions {
+            output: dir.join("fail_ssh.img"),
+            init_bin: minimal_init.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                ssh: SshConfig {
+                    enable: true,
+                    authorized_keys: Some(auth_keys.to_string_lossy().into_owned()),
+                    ..SshConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err_ssh.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_ssh.to_string().contains("ssh"));
+
+        let err_verity = build_image(&BuildOptions {
+            output: dir.join("fail_verity.img"),
+            init_bin: minimal_init.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                verity: VerityConfig {
+                    enable: true,
+                    ..VerityConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err_verity.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_verity.to_string().contains("verity"));
+
+        let err_ab = build_image(&BuildOptions {
+            output: dir.join("fail_ab.img"),
+            init_bin: minimal_init,
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                ab: AbConfig {
+                    enable: true,
+                    ..AbConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err_ab.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_ab.to_string().contains("ab"));
+
+        let ab_only_init = dir.join("rooster-init-ab");
+        fs::write(&ab_only_init, b"ELF\0ROOSTER_INIT_FEATURES:ab;\0").unwrap();
+        let err_ab_verity = build_image(&BuildOptions {
+            output: dir.join("fail_ab_verity.img"),
+            init_bin: ab_only_init,
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                ab: AbConfig {
+                    enable: true,
+                    slot_a: AbSlotConfig {
+                        root_hash: Some("deadbeef".to_string()),
+                        ..AbSlotConfig::default()
+                    },
+                    ..AbConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err_ab_verity.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_ab_verity.to_string().contains("verity"));
+
+        let full_init = dir.join("rooster-init-full");
+        fs::write(
+            &full_init,
+            b"ELF\0ROOSTER_INIT_FEATURES:ab,luks2,net,ssh,verity;\0",
+        )
+        .unwrap();
+        let full_out = dir.join("full.img");
+        build_image(&BuildOptions {
+            output: full_out.clone(),
+            init_bin: full_init,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                ssh: SshConfig {
+                    enable: true,
+                    authorized_keys: Some(auth_keys.to_string_lossy().into_owned()),
+                    ..SshConfig::default()
+                },
+                verity: VerityConfig {
+                    enable: true,
+                    ..VerityConfig::default()
+                },
+                ab: AbConfig {
+                    enable: true,
+                    ..AbConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+        let full_report = inspect_image(&full_out).unwrap();
+        assert_eq!(
+            full_report.init_features,
+            Some(vec![
+                "ab".to_string(),
+                "luks2".to_string(),
+                "net".to_string(),
+                "ssh".to_string(),
+                "verity".to_string(),
+            ])
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -136,9 +136,12 @@ enum AbCommands {
     },
 }
 
-fn resolve_init_bin(explicit: Option<PathBuf>) -> PathBuf {
+fn resolve_init_bin(explicit: Option<PathBuf>, config_init_bin: Option<&str>) -> PathBuf {
     if let Some(p) = explicit {
         return p;
+    }
+    if let Some(p) = config_init_bin {
+        return PathBuf::from(p);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
@@ -229,9 +232,10 @@ fn main() {
             gen_cfg.modules_force_load.extend(force_load);
             gen_cfg.extra_files.extend(extra_files);
 
+            let resolved_init_bin = resolve_init_bin(init_bin, gen_cfg.init_bin.as_deref());
             let opts = BuildOptions {
                 output,
-                init_bin: resolve_init_bin(init_bin),
+                init_bin: resolved_init_bin,
                 kernel,
                 modules_dir,
                 config: gen_cfg,
@@ -271,6 +275,14 @@ fn main() {
                     report.entries.len(),
                     mod_count
                 );
+                if let Some(feats) = report.init_features {
+                    let display = if feats.is_empty() {
+                        "none".to_string()
+                    } else {
+                        feats.join(", ")
+                    };
+                    println!("init features: {display}");
+                }
                 if let Some(cfg) = report.init_config {
                     println!(
                         "init config: timeout={}s, debug={}, force_load={:?}, builtins={}",

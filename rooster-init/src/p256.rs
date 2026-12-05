@@ -1,4 +1,6 @@
+#[cfg(any(feature = "ssh", test))]
 use hmac::{Hmac, KeyInit, Mac};
+#[cfg(any(feature = "ssh", test))]
 use sha2::Sha256;
 use std::fs::File;
 use std::io::{self, Read};
@@ -430,16 +432,19 @@ impl SecretKey {
     }
 }
 
+#[cfg(any(feature = "ssh", test))]
 fn reduce_n(a: [u64; 4], carry: u64) -> [u64; 4] {
     let (subbed, borrow) = sub_limbs(&a, &N);
     if carry != 0 || borrow == 0 { subbed } else { a }
 }
 
+#[cfg(any(feature = "ssh", test))]
 fn add_mod_n(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     let (sum, carry) = add_limbs(a, b);
     reduce_n(sum, carry)
 }
 
+#[cfg(any(feature = "ssh", test))]
 fn mul_mod_n(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     let mut acc = [0u64; 4];
     for limb in b.iter().rev() {
@@ -453,6 +458,7 @@ fn mul_mod_n(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     acc
 }
 
+#[cfg(any(feature = "ssh", test))]
 fn inv_mod_n(a: &[u64; 4]) -> [u64; 4] {
     let (n_minus_2, _) = sub_limbs(&N, &[2, 0, 0, 0]);
     let mut res = [1u64, 0, 0, 0];
@@ -468,6 +474,7 @@ fn inv_mod_n(a: &[u64; 4]) -> [u64; 4] {
     res
 }
 
+#[cfg(any(feature = "ssh", test))]
 fn reduce_be_32_mod_n(bytes: &[u8; 32]) -> [u64; 4] {
     let limbs = limbs_from_be_bytes(bytes);
     if gte_limbs(&limbs, &N) {
@@ -477,6 +484,7 @@ fn reduce_be_32_mod_n(bytes: &[u8; 32]) -> [u64; 4] {
     }
 }
 
+#[cfg(any(feature = "ssh", test))]
 fn hmac_sha256_chunks(key: &[u8], chunks: &[&[u8]]) -> [u8; 32] {
     let mut mac =
         <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key size");
@@ -488,6 +496,7 @@ fn hmac_sha256_chunks(key: &[u8], chunks: &[&[u8]]) -> [u8; 32] {
 
 /// Deterministic RFC 6979 ECDSA-P256 signing over a 32-byte SHA-256 digest.
 /// Returns `(r, s)` as 32-byte big-endian integers.
+#[cfg(any(feature = "ssh", test))]
 pub fn ecdsa_sign(priv_key: &[u8; 32], msg_hash: &[u8; 32]) -> io::Result<([u8; 32], [u8; 32])> {
     let d_sk = SecretKey::from_bytes(priv_key)?;
     let z = reduce_be_32_mod_n(msg_hash);
@@ -530,6 +539,7 @@ pub fn ecdsa_sign(priv_key: &[u8; 32], msg_hash: &[u8; 32]) -> io::Result<([u8; 
 }
 
 /// Verifies an ECDSA-P256 signature `(r, s)` over a 32-byte digest against a 65-byte uncompressed point (`0x04 || x || y`).
+#[cfg(any(feature = "ssh", test))]
 pub fn ecdsa_verify(
     pub_uncompressed_65: &[u8],
     msg_hash: &[u8; 32],

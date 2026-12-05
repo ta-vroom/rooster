@@ -202,6 +202,7 @@ impl Default for InitConfig {
 pub struct GeneratorConfig {
     pub compression: Compression,
     pub universal: bool,
+    pub init_bin: Option<String>,
     pub modules: Vec<String>,
     pub modules_force_load: Vec<String>,
     pub mount_timeout_secs: u64,
@@ -218,6 +219,7 @@ impl Default for GeneratorConfig {
         Self {
             compression: Compression::Zstd,
             universal: false,
+            init_bin: None,
             modules: Vec::new(),
             modules_force_load: Vec::new(),
             mount_timeout_secs: default_mount_timeout_secs(),
@@ -320,6 +322,20 @@ mod tests {
                 authorized_keys: Some("/etc/rooster/authorized_keys".to_string()),
                 host_key: Some("/etc/rooster/ssh_host_key".to_string()),
             },
+            ..GeneratorConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn generator_config_init_bin_roundtrip_and_default() {
+        let defaults: GeneratorConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.init_bin, None);
+
+        let cfg = GeneratorConfig {
+            init_bin: Some("/usr/local/lib/rooster/rooster-init-minimal".to_string()),
             ..GeneratorConfig::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();

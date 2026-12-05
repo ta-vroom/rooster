@@ -35,8 +35,28 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run clippy across rooster-init feature combinations
+        run: |
+          cargo clippy -p rooster-init --all-targets --no-default-features -- -D warnings
+          for features in \
+            luks2 \
+            luks2,tpm2 \
+            luks2,fido2 \
+            net \
+            ssh \
+            verity \
+            ab \
+            verity,ab \
+            selinux
+          do
+            cargo clippy -p rooster-init --all-targets --no-default-features --features "$features" -- -D warnings
+          done
+
       - name: Run unit & integration tests
         run: cargo test --workspace
+
+      - name: Run minimal rooster-init tests
+        run: cargo test -p rooster-init --no-default-features
 
   musl-build:
     name: Static musl Release Build

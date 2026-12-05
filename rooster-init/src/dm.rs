@@ -1,13 +1,21 @@
+#[cfg(feature = "luks2")]
 use crate::luks2::UnlockedVolume;
+#[cfg(feature = "verity")]
 use crate::verity::VeritySuperblock;
+#[cfg(feature = "luks2")]
 use rooster_common::cmdline::LuksMapping;
-use std::fs::{self, File, OpenOptions};
+#[cfg(feature = "luks2")]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "luks2")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(feature = "luks2")]
 use zeroize::Zeroizing;
 
 const DM_VERSION_MAJOR: u32 = 4;
@@ -18,7 +26,9 @@ const DM_DEV_CREATE: u64 = 0xC138_FD03;
 const DM_DEV_REMOVE: u64 = 0xC138_FD04;
 const DM_DEV_SUSPEND: u64 = 0xC138_FD06;
 const DM_TABLE_LOAD: u64 = 0xC138_FD09;
+#[cfg(feature = "verity")]
 const DM_READONLY_FLAG: u32 = 1 << 0;
+#[cfg(feature = "luks2")]
 const BLKGETSIZE64: u64 = 0x8008_1272;
 
 #[repr(C)]
@@ -89,6 +99,7 @@ fn dm_ioctl_call(fd: i32, req: u64, buf: &mut [u8]) -> io::Result<()> {
     }
 }
 
+#[cfg(feature = "luks2")]
 fn query_block_size_bytes(dev_path: &Path) -> io::Result<u64> {
     let file = File::open(dev_path)?;
     let mut size_bytes: u64 = 0;
@@ -105,9 +116,9 @@ fn query_block_size_bytes(dev_path: &Path) -> io::Result<u64> {
     Ok(size_bytes)
 }
 
-fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
+fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
@@ -115,12 +126,13 @@ fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
     out
 }
 
+#[cfg(feature = "luks2")]
 pub fn format_dm_crypt_params(
     mapping: &LuksMapping,
     backing_maj_min: (u32, u32),
     vol: &UnlockedVolume,
 ) -> Zeroizing<String> {
-    let key_hex = encode_hex(&vol.volume_key);
+    let key_hex = Zeroizing::new(encode_hex(&vol.volume_key));
     let offset_sectors = vol.data_offset_bytes / 512;
 
     let mut opts = Vec::new();
@@ -169,6 +181,7 @@ fn dm_dev_remove(ctrl_fd: i32, name: &str) {
     let _ = dm_ioctl_call(ctrl_fd, DM_DEV_REMOVE, &mut buf);
 }
 
+#[cfg(feature = "luks2")]
 pub fn activate_crypt_device(
     mapping: &LuksMapping,
     backing_dev: &Path,
@@ -325,6 +338,7 @@ pub fn activate_crypt_device(
     Ok(mapper_path)
 }
 
+#[cfg(feature = "verity")]
 pub fn format_dm_verity_params(
     data_maj_min: (u32, u32),
     hash_maj_min: (u32, u32),
@@ -336,7 +350,7 @@ pub fn format_dm_verity_params(
     let salt_hex = if sb.salt.is_empty() {
         "-".to_string()
     } else {
-        encode_hex(&sb.salt).to_string()
+        encode_hex(&sb.salt)
     };
 
     let mut params = format!(
@@ -361,6 +375,7 @@ pub fn format_dm_verity_params(
     params
 }
 
+#[cfg(feature = "verity")]
 pub fn activate_verity_device(
     name: &str,
     data_maj_min: (u32, u32),
@@ -511,6 +526,7 @@ pub fn activate_verity_device(
     Ok((mapper_path, dm_node_name))
 }
 
+#[cfg(feature = "verity")]
 pub fn remove_dm_device(name: &str) {
     if let Ok(ctrl) = OpenOptions::new()
         .read(true)
@@ -535,6 +551,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<DmTargetSpec>(), 40);
     }
 
+    #[cfg(feature = "luks2")]
     #[test]
     fn formats_dm_crypt_table_params() {
         let vol = UnlockedVolume {
@@ -574,6 +591,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "verity")]
     #[test]
     fn formats_dm_verity_table_params() {
         let sb = VeritySuperblock {

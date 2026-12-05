@@ -1,4 +1,5 @@
 # Rooster - A fast Linux initramfs generator and init 
+![Rooster initramfs generator](docs/rooster.png)
 
 A fast, udev-less Linux initramfs generator and PID 1 `init` binary written in Rust, modeled after [booster](https://github.com/anatol/booster).
 
@@ -42,6 +43,34 @@ cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
 
 The resulting binaries are in `target/release/rooster` and `target/<triple>/release/rooster-init`.
 
+### Customizing `rooster-init` Features
+
+By default, `rooster-init` compiles with all optional subsystems enabled. You can build a smaller or more restricted `rooster-init` binary using Cargo feature flags (`--no-default-features` plus only the features you need):
+
+| Feature | Implies | Description |
+| --- | --- | --- |
+| `luks2` | — | LUKS2 / `dm-crypt` volume unlocking (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`) |
+| `tpm2` | `luks2` | TPM2.0 (`systemd-tpm2`) auto-unlock over `/dev/tpmrm0` |
+| `fido2` | `luks2` | FIDO2 (`systemd-fido2`) CTAP2/CTAPHID unlock over `/dev/hidraw*` |
+| `net` | — | Early IPv4 / DHCPv4 network bring-up (`ip=`, `rd.neednet=`) |
+| `ssh` | `net`, `luks2` | Initramfs SSH-2.0 server for remote LUKS2 passphrase unlock |
+| `verity` | — | `dm-verity` verified read-only rootfs mounting |
+| `ab` | — | A/B slot selection (`ab_state` partition and slot fallback) |
+| `selinux` | — | First-boot SELinux `setfiles` relabeling (`/.autorelabel`) |
+
+Example minimal build (plain block/filesystem root only) or tailored LUKS2 + TPM2 build:
+
+```sh
+# Bare-bones init (no crypto, network, verity, A/B, or SELinux)
+cargo build --release --target x86_64-unknown-linux-musl -p rooster-init --no-default-features
+
+# LUKS2 + TPM2 only
+cargo build --release --target x86_64-unknown-linux-musl -p rooster-init \
+  --no-default-features --features luks2,tpm2
+```
+
+Each `rooster-init` binary embeds its compiled-in feature list. You can inspect it directly on the host (`rooster-init --features`) or inside an image (`rooster inspect`), and `rooster build` checks that the selected `init_bin` has all features required by your generator configuration.
+
 ## Usage
 
 ### Build an initramfs image
@@ -77,6 +106,7 @@ Using a TOML configuration file (`rooster.toml`):
 ```toml
 compression = "zstd"
 universal = false
+# init_bin = "/usr/local/lib/rooster/rooster-init-minimal"
 modules = ["nvme", "ext4", "-nouveau"]
 modules_force_load = ["ahci"]
 mount_timeout_secs = 10

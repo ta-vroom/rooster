@@ -34,9 +34,11 @@ pub struct Luks2Metadata {
     #[serde(default)]
     pub digests: BTreeMap<String, DigestEntry>,
     #[serde(default)]
+    #[cfg_attr(not(any(feature = "tpm2", feature = "fido2", test)), allow(dead_code))]
     pub tokens: BTreeMap<String, serde_json::Value>,
 }
 
+#[cfg(any(feature = "tpm2", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tpm2Token {
     pub id: String,
@@ -49,6 +51,7 @@ pub struct Tpm2Token {
     pub pin: bool,
 }
 
+#[cfg(any(feature = "fido2", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fido2Token {
     pub id: String,
@@ -61,6 +64,7 @@ pub struct Fido2Token {
     pub uv_required: Option<bool>,
 }
 
+#[cfg(any(feature = "tpm2", feature = "fido2", test))]
 fn parse_token_keyslots(val: &serde_json::Value) -> Vec<String> {
     val.get("keyslots")
         .and_then(|v| v.as_array())
@@ -77,6 +81,7 @@ fn parse_token_keyslots(val: &serde_json::Value) -> Vec<String> {
 }
 
 impl Luks2Header {
+    #[cfg(any(feature = "tpm2", test))]
     pub fn tpm2_tokens(&self) -> Vec<Tpm2Token> {
         let mut out = Vec::new();
         for (id, val) in &self.metadata.tokens {
@@ -138,6 +143,7 @@ impl Luks2Header {
         out
     }
 
+    #[cfg(any(feature = "fido2", test))]
     pub fn fido2_tokens(&self) -> Vec<Fido2Token> {
         let mut out = Vec::new();
         for (id, val) in &self.metadata.tokens {

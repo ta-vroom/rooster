@@ -1,46 +1,137 @@
 mod blkid;
+#[cfg(any(feature = "luks2", feature = "verity"))]
 mod dm;
+#[cfg(feature = "ssh")]
 mod ed25519;
+#[cfg(feature = "fido2")]
 mod fido2;
 mod fs;
 mod log;
+#[cfg(feature = "luks2")]
 mod luks2;
 mod modules;
+#[cfg(feature = "net")]
 mod net;
+#[cfg(any(feature = "fido2", feature = "ssh"))]
 mod p256;
+#[cfg(feature = "selinux")]
 mod selinux;
+#[cfg(feature = "ssh")]
 mod ssh;
 mod switch_root;
 mod syscall;
+#[cfg(feature = "tpm2")]
 mod tpm2;
 mod uevent;
+#[cfg(feature = "verity")]
 mod verity;
 
 use crate::blkid::{DeviceProbe, matches_root_spec, probe_block_device};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
+#[cfg(feature = "ssh")]
 use crate::ssh::{
     HostKey, SshUnlockServer, UnlockOutcome, parse_authorized_keys, parse_openssh_private_key,
 };
 use crate::uevent::{UeventListener, trigger_coldplug};
+#[cfg(any(feature = "tpm2", feature = "fido2"))]
 use base64::Engine;
+#[cfg(any(feature = "tpm2", feature = "fido2"))]
 use base64::engine::general_purpose::STANDARD as BASE64;
+#[cfg(feature = "ab")]
 use rooster_common::ab::{AB_STATE_SIZE, AbState, Slot};
-use rooster_common::cmdline::{
-    BootParams, IpConfig, LuksMapping, RootSpec, parse_cmdline, parse_ipv4, parse_ipv4_cidr,
-    parse_root_spec,
-};
+#[cfg(feature = "luks2")]
+use rooster_common::cmdline::LuksMapping;
+#[cfg(any(feature = "verity", feature = "ab"))]
+use rooster_common::cmdline::parse_root_spec;
+use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline};
+#[cfg(feature = "net")]
+use rooster_common::cmdline::{parse_ipv4, parse_ipv4_cidr};
 use rooster_common::config::InitConfig;
+use rooster_common::features::{INIT_FEATURES_PREFIX, INIT_FEATURES_SUFFIX};
 use rooster_common::kmod::normalize_mod_name;
 use std::collections::HashSet;
-use std::fs::{self as stdfs, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs as stdfs;
+#[cfg(any(feature = "luks2", feature = "ab"))]
+use std::fs::OpenOptions;
+use std::io;
+#[cfg(any(feature = "luks2", feature = "verity", feature = "ab"))]
+use std::io::Read;
+#[cfg(any(feature = "luks2", feature = "ab"))]
+use std::io::Write;
+#[cfg(feature = "ssh")]
 use std::net::SocketAddr;
+#[cfg(feature = "luks2")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(feature = "luks2")]
 use zeroize::Zeroizing;
+
+const ENABLED_FEATURES: &[&str] = &[
+    #[cfg(feature = "ab")]
+    "ab",
+    #[cfg(feature = "fido2")]
+    "fido2",
+    #[cfg(feature = "luks2")]
+    "luks2",
+    #[cfg(feature = "net")]
+    "net",
+    #[cfg(feature = "selinux")]
+    "selinux",
+    #[cfg(feature = "ssh")]
+    "ssh",
+    #[cfg(feature = "tpm2")]
+    "tpm2",
+    #[cfg(feature = "verity")]
+    "verity",
+];
+
+const fn build_features_marker() -> [u8; 128] {
+    let mut buf = [0u8; 128];
+    let mut idx = 0usize;
+
+    let mut p = 0usize;
+    while p < INIT_FEATURES_PREFIX.len() {
+        buf[idx] = INIT_FEATURES_PREFIX[p];
+        idx += 1;
+        p += 1;
+    }
+
+    let mut f = 0usize;
+    while f < ENABLED_FEATURES.len() {
+        if f > 0 {
+            buf[idx] = b',';
+            idx += 1;
+        }
+        let name = ENABLED_FEATURES[f].as_bytes();
+        let mut c = 0usize;
+        while c < name.len() {
+            buf[idx] = name[c];
+            idx += 1;
+            c += 1;
+        }
+        f += 1;
+    }
+
+    buf[idx] = INIT_FEATURES_SUFFIX;
+    buf
+}
+
+#[used]
+static INIT_FEATURES_MARKER: [u8; 128] = build_features_marker();
+
+fn compiled_features_str() -> &'static str {
+    let marker = std::hint::black_box(&INIT_FEATURES_MARKER);
+    let prefix_len = INIT_FEATURES_PREFIX.len();
+    let end = marker[prefix_len..]
+        .iter()
+        .position(|&b| b == INIT_FEATURES_SUFFIX)
+        .map(|rel| prefix_len + rel)
+        .unwrap_or(prefix_len);
+    std::str::from_utf8(&marker[prefix_len..end]).unwrap_or("")
+}
 
 fn read_init_config() -> InitConfig {
     stdfs::read_to_string("/etc/rooster.init.json")
@@ -196,11 +287,13 @@ fn mount_root(
     Ok(flags)
 }
 
+#[cfg(feature = "luks2")]
 struct TermiosGuard {
     fd: i32,
     orig: libc::termios,
 }
 
+#[cfg(feature = "luks2")]
 impl TermiosGuard {
     fn disable_echo(fd: i32) -> Option<Self> {
         let mut orig: libc::termios = unsafe { std::mem::zeroed() };
@@ -216,6 +309,7 @@ impl TermiosGuard {
     }
 }
 
+#[cfg(feature = "luks2")]
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
         unsafe {
@@ -224,6 +318,7 @@ impl Drop for TermiosGuard {
     }
 }
 
+#[cfg(feature = "luks2")]
 fn read_line_unbuffered<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> {
     let mut buf = Zeroizing::new(Vec::new());
     let mut byte = [0u8; 1];
@@ -246,6 +341,7 @@ fn read_line_unbuffered<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>
     Ok(Zeroizing::new(s))
 }
 
+#[cfg(feature = "luks2")]
 fn read_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
     if let Ok(mut console) = OpenOptions::new()
         .read(true)
@@ -273,6 +369,7 @@ fn read_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
     Ok(line)
 }
 
+#[cfg(feature = "luks2")]
 fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
     for mod_name in ["dm_mod", "dm_crypt"] {
         if let Err(e) = loader.load_module(mod_name, Some(logger)) {
@@ -304,6 +401,7 @@ fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>,
     }
 }
 
+#[cfg(any(feature = "luks2", feature = "verity"))]
 fn wait_for_dm_control() -> io::Result<()> {
     let ctrl_path = Path::new("/dev/mapper/control");
     let ctrl_deadline = Instant::now() + Duration::from_secs(2);
@@ -319,6 +417,7 @@ fn wait_for_dm_control() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "verity")]
 fn load_dm_verity_modules(
     algorithm: &str,
     loader: &mut ModuleLoader<KernelBackend>,
@@ -344,6 +443,7 @@ fn load_dm_verity_modules(
         let _ = loader.load_module(mod_name, Some(logger));
     }
 }
+#[cfg(any(feature = "fido2", feature = "ssh"))]
 fn write_console_message(msg: &str) {
     if let Ok(mut console) = OpenOptions::new().write(true).open("/dev/console") {
         let _ = console.write_all(msg.as_bytes());
@@ -355,6 +455,7 @@ fn write_console_message(msg: &str) {
     let _ = stdout.flush();
 }
 
+#[cfg(feature = "tpm2")]
 fn load_tpm2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
     for mod_name in ["tpm", "tpm_tis_core", "tpm_tis", "tpm_crb"] {
         if let Err(e) = loader.load_module(mod_name, Some(logger)) {
@@ -365,6 +466,7 @@ fn load_tpm2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) 
     }
 }
 
+#[cfg(feature = "fido2")]
 fn load_fido2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
     for mod_name in [
         "hid",
@@ -386,6 +488,7 @@ fn load_fido2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger)
     }
 }
 
+#[cfg(feature = "tpm2")]
 fn find_tpm2_device(timeout: Duration) -> Option<PathBuf> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -402,6 +505,7 @@ fn find_tpm2_device(timeout: Duration) -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(feature = "tpm2", feature = "fido2"))]
 fn try_unlock_with_secret(
     dev_file: &mut stdfs::File,
     header: &luks2::Luks2Header,
@@ -448,6 +552,7 @@ fn try_unlock_with_secret(
     None
 }
 
+#[cfg(feature = "tpm2")]
 fn try_tpm2_unlock(
     dev_file: &mut stdfs::File,
     header: &luks2::Luks2Header,
@@ -510,6 +615,7 @@ fn try_tpm2_unlock(
     None
 }
 
+#[cfg(feature = "fido2")]
 fn try_fido2_unlock(
     dev_file: &mut stdfs::File,
     header: &luks2::Luks2Header,
@@ -577,6 +683,7 @@ fn try_fido2_unlock(
     None
 }
 
+#[cfg(feature = "ssh")]
 fn unlock_passphrase_with_ssh(
     dev_file: &mut stdfs::File,
     header: &luks2::Luks2Header,
@@ -691,18 +798,29 @@ fn unlock_passphrase_with_ssh(
     Ok(result)
 }
 
+#[cfg(feature = "luks2")]
 #[allow(clippy::too_many_arguments)]
 fn unlock_luks_mappings(
     mappings: &[LuksMapping],
     enable_tpm2: bool,
     enable_fido2: bool,
-    ssh_server: Option<&SshUnlockServer>,
+    #[cfg(feature = "ssh")] ssh_server: Option<&SshUnlockServer>,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> io::Result<()> {
-    for (vol_idx, mapping) in mappings.iter().enumerate() {
+    #[cfg(not(feature = "tpm2"))]
+    let _ = enable_tpm2;
+    #[cfg(not(feature = "fido2"))]
+    let _ = enable_fido2;
+
+    #[cfg(feature = "ssh")]
+    let mappings_iter = mappings.iter().enumerate();
+    #[cfg(not(feature = "ssh"))]
+    let mappings_iter = mappings.iter().map(|m| (0usize, m));
+
+    for (_vol_idx, mapping) in mappings_iter {
         logger.info(&format!(
             "waiting for encrypted device {:?} -> {}",
             mapping.device, mapping.name
@@ -734,12 +852,16 @@ fn unlock_luks_mappings(
             header.label
         ));
 
+        #[cfg(feature = "tpm2")]
         let mut unlocked = if enable_tpm2 {
             try_tpm2_unlock(&mut dev_file, &header, mapping, loader, logger)
         } else {
             None
         };
+        #[cfg(not(feature = "tpm2"))]
+        let mut unlocked = None;
 
+        #[cfg(feature = "fido2")]
         if unlocked.is_none() && enable_fido2 {
             unlocked = try_fido2_unlock(&mut dev_file, &header, mapping, loader, logger);
         }
@@ -750,29 +872,38 @@ fn unlock_luks_mappings(
                 mapping.name,
                 probe.dev_path.display()
             );
+            #[cfg(feature = "ssh")]
             if let Some(srv) = ssh_server {
                 unlocked = unlock_passphrase_with_ssh(
                     &mut dev_file,
                     &header,
                     mapping,
-                    vol_idx,
+                    _vol_idx,
                     &prompt,
                     srv,
                     logger,
                 )?;
-            } else {
-                for attempt in 1..=3 {
-                    let passphrase = read_passphrase(&prompt)?;
-                    match luks2::unlock_luks2(&mut dev_file, &header, passphrase.as_bytes())? {
-                        Some(vol) => {
-                            unlocked = Some(vol);
-                            break;
-                        }
-                        None => {
-                            logger.warn(&format!(
-                                "incorrect passphrase for {} (attempt {attempt}/3)",
-                                mapping.name
-                            ));
+            }
+            if unlocked.is_none() {
+                #[cfg(feature = "ssh")]
+                let need_local_prompt = ssh_server.is_none();
+                #[cfg(not(feature = "ssh"))]
+                let need_local_prompt = true;
+
+                if need_local_prompt {
+                    for attempt in 1..=3 {
+                        let passphrase = read_passphrase(&prompt)?;
+                        match luks2::unlock_luks2(&mut dev_file, &header, passphrase.as_bytes())? {
+                            Some(vol) => {
+                                unlocked = Some(vol);
+                                break;
+                            }
+                            None => {
+                                logger.warn(&format!(
+                                    "incorrect passphrase for {} (attempt {attempt}/3)",
+                                    mapping.name
+                                ));
+                            }
                         }
                     }
                 }
@@ -799,6 +930,7 @@ fn unlock_luks_mappings(
     Ok(())
 }
 
+#[cfg(feature = "ssh")]
 fn resolve_effective_ssh(
     params: &BootParams,
     config: &InitConfig,
@@ -816,6 +948,7 @@ fn resolve_effective_ssh(
     Some((port, auth_keys, config.ssh.host_key.clone()))
 }
 
+#[cfg(feature = "net")]
 fn resolve_effective_network(
     params: &BootParams,
     config: &InitConfig,
@@ -852,6 +985,7 @@ fn resolve_effective_network(
     })
 }
 
+#[cfg(feature = "ssh")]
 fn start_ssh_unlock_server(
     port: u16,
     auth_keys_path: &str,
@@ -902,6 +1036,7 @@ fn start_ssh_unlock_server(
     }
 }
 
+#[cfg(any(feature = "verity", feature = "ab"))]
 fn verify_mounted_init(init_path: &str) -> io::Result<()> {
     let rel = init_path.trim_start_matches('/');
     let mut candidate = Path::new("/newroot").join(rel);
@@ -935,18 +1070,20 @@ fn verify_mounted_init(init_path: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn write_runtime_marker(slot: Option<Slot>, verity_dev: Option<&Path>) {
+#[cfg(any(feature = "verity", feature = "ab"))]
+fn write_runtime_marker(slot: Option<&str>, verity_dev: Option<&Path>) {
     if stdfs::create_dir_all("/run/rooster").is_err() {
         return;
     }
     if let Some(s) = slot {
-        let _ = stdfs::write("/run/rooster/slot", format!("{}\n", s.as_str()));
+        let _ = stdfs::write("/run/rooster/slot", format!("{s}\n"));
     }
     if let Some(v) = verity_dev {
         let _ = stdfs::write("/run/rooster/verity", format!("{}\n", v.display()));
     }
 }
 
+#[cfg(feature = "verity")]
 fn merge_verity_options(config_opts: &[String], cmdline_opts: &[String]) -> Vec<String> {
     let mut merged = Vec::new();
     for opt in config_opts.iter().chain(cmdline_opts.iter()) {
@@ -957,6 +1094,7 @@ fn merge_verity_options(config_opts: &[String], cmdline_opts: &[String]) -> Vec<
     merged
 }
 
+#[cfg(feature = "verity")]
 #[allow(clippy::too_many_arguments)]
 fn activate_verity_and_mount(
     verity_name: &str,
@@ -1084,6 +1222,7 @@ fn is_ab_mode_active(params: &BootParams, config: &InitConfig) -> bool {
         || params.ab.slot_b_data.is_some()
 }
 
+#[cfg(feature = "ab")]
 fn slot_data_spec(slot: Slot, params: &BootParams, config: &InitConfig) -> RootSpec {
     let cmdline_spec = match slot {
         Slot::A => params.ab.slot_a_data.as_ref(),
@@ -1102,6 +1241,7 @@ fn slot_data_spec(slot: Slot, params: &BootParams, config: &InitConfig) -> RootS
     RootSpec::PartLabel(format!("root_{}", slot.as_str()))
 }
 
+#[cfg(feature = "ab")]
 fn slot_root_hash(slot: Slot, params: &BootParams, config: &InitConfig) -> Option<String> {
     if params.verity.enabled == Some(false) {
         return None;
@@ -1127,6 +1267,7 @@ fn slot_root_hash(slot: Slot, params: &BootParams, config: &InitConfig) -> Optio
         .or_else(|| config.verity.root_hash.clone())
 }
 
+#[cfg(all(feature = "ab", feature = "verity"))]
 fn slot_hash_spec(
     slot: Slot,
     data_spec: &RootSpec,
@@ -1165,6 +1306,7 @@ fn slot_hash_spec(
     RootSpec::PartLabel(format!("verity_{}", slot.as_str()))
 }
 
+#[cfg(all(feature = "ab", feature = "verity"))]
 fn slot_hash_offset(slot: Slot, params: &BootParams, config: &InitConfig) -> Option<u64> {
     let slot_cfg = match slot {
         Slot::A => config.ab.slot_a.hash_offset,
@@ -1175,6 +1317,7 @@ fn slot_hash_offset(slot: Slot, params: &BootParams, config: &InitConfig) -> Opt
         .or(config.verity.hash_offset)
 }
 
+#[cfg(feature = "ab")]
 fn read_ab_state_from_device(
     spec: &RootSpec,
     loader: &mut ModuleLoader<KernelBackend>,
@@ -1213,6 +1356,7 @@ fn read_ab_state_from_device(
     }
 }
 
+#[cfg(feature = "ab")]
 fn write_ab_state_to_device(path: &Path, state: &AbState, logger: &Logger) {
     match OpenOptions::new().write(true).open(path) {
         Ok(mut f) => {
@@ -1232,6 +1376,7 @@ fn write_ab_state_to_device(path: &Path, state: &AbState, logger: &Logger) {
     }
 }
 
+#[cfg(feature = "ab")]
 fn mount_ab_root(
     params: &BootParams,
     config: &InitConfig,
@@ -1284,7 +1429,9 @@ fn mount_ab_root(
         list
     };
 
+    #[cfg(feature = "verity")]
     let base_verity_name = params.verity.name.as_deref().unwrap_or(&config.verity.name);
+    #[cfg(feature = "verity")]
     let verity_options = merge_verity_options(&config.verity.options, &params.verity.options);
 
     let mut last_err: Option<io::Error> = None;
@@ -1301,37 +1448,48 @@ fn mount_ab_root(
 
         let data_spec = slot_data_spec(slot, params, config);
         if let Some(root_hash) = slot_root_hash(slot, params, config) {
-            let hash_offset_opt = slot_hash_offset(slot, params, config);
-            let hash_spec =
-                slot_hash_spec(slot, &data_spec, hash_offset_opt.is_some(), params, config);
-            let verity_name = format!("{base_verity_name}_{}", slot.as_str());
+            #[cfg(feature = "verity")]
+            {
+                let hash_offset_opt = slot_hash_offset(slot, params, config);
+                let hash_spec =
+                    slot_hash_spec(slot, &data_spec, hash_offset_opt.is_some(), params, config);
+                let verity_name = format!("{base_verity_name}_{}", slot.as_str());
 
-            match activate_verity_and_mount(
-                &verity_name,
-                &data_spec,
-                &hash_spec,
-                &root_hash,
-                hash_offset_opt.unwrap_or(0),
-                &verity_options,
-                params,
-                loader,
-                listener,
-                timeout,
-                logger,
-            ) {
-                Ok((mapper_path, flags)) => {
-                    write_runtime_marker(Some(slot), Some(&mapper_path));
-                    logger.info(&format!(
-                        "selected A/B slot '{}' with dm-verity {}",
-                        slot.as_str(),
-                        mapper_path.display()
-                    ));
-                    return Ok(flags);
+                match activate_verity_and_mount(
+                    &verity_name,
+                    &data_spec,
+                    &hash_spec,
+                    &root_hash,
+                    hash_offset_opt.unwrap_or(0),
+                    &verity_options,
+                    params,
+                    loader,
+                    listener,
+                    timeout,
+                    logger,
+                ) {
+                    Ok((mapper_path, flags)) => {
+                        write_runtime_marker(Some(slot.as_str()), Some(&mapper_path));
+                        logger.info(&format!(
+                            "selected A/B slot '{}' with dm-verity {}",
+                            slot.as_str(),
+                            mapper_path.display()
+                        ));
+                        return Ok(flags);
+                    }
+                    Err(e) => {
+                        logger.warn(&format!("A/B slot '{}' failed: {e}", slot.as_str()));
+                        last_err = Some(e);
+                    }
                 }
-                Err(e) => {
-                    logger.warn(&format!("A/B slot '{}' failed: {e}", slot.as_str()));
-                    last_err = Some(e);
-                }
+            }
+            #[cfg(not(feature = "verity"))]
+            {
+                let _ = root_hash;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "dm-verity requested, but rooster-init was built without the 'verity' feature",
+                ));
             }
         } else {
             let attempt = (|| -> io::Result<libc::c_ulong> {
@@ -1352,7 +1510,7 @@ fn mount_ab_root(
 
             match attempt {
                 Ok(flags) => {
-                    write_runtime_marker(Some(slot), None);
+                    write_runtime_marker(Some(slot.as_str()), None);
                     logger.info(&format!("selected A/B slot '{}'", slot.as_str()));
                     return Ok(flags);
                 }
@@ -1373,6 +1531,7 @@ fn mount_ab_root(
     }))
 }
 
+#[cfg(feature = "verity")]
 fn mount_single_verity_root(
     root_hash: &str,
     params: &BootParams,
@@ -1457,6 +1616,15 @@ fn run() -> io::Result<()> {
     let debug = config.debug || params.debug;
     let logger = Logger::new(debug);
     logger.info("rooster-init starting");
+    let features_str = compiled_features_str();
+    logger.debug(&format!(
+        "features: {}",
+        if features_str.is_empty() {
+            "none"
+        } else {
+            features_str
+        }
+    ));
     logger.debug(&format!("cmdline: {}", cmdline_str.trim()));
 
     let builtins: HashSet<String> = config
@@ -1492,9 +1660,28 @@ fn run() -> io::Result<()> {
 
     let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));
 
+    #[cfg(feature = "ssh")]
     let ssh_cfg = resolve_effective_ssh(&params, &config);
-    let net_cfg = resolve_effective_network(&params, &config, ssh_cfg.is_some());
+    #[cfg(not(feature = "ssh"))]
+    if params.ssh_enabled.unwrap_or(config.ssh.enable) {
+        logger.warn("SSH unlock requested, but rooster-init was built without the 'ssh' feature");
+    }
 
+    #[cfg(all(feature = "net", feature = "ssh"))]
+    let net_cfg = resolve_effective_network(&params, &config, ssh_cfg.is_some());
+    #[cfg(all(feature = "net", not(feature = "ssh")))]
+    let net_cfg = resolve_effective_network(&params, &config, false);
+    #[cfg(not(feature = "net"))]
+    if params.neednet
+        || config.network.enable
+        || matches!(params.ip, Some(ref ip) if !matches!(ip, IpConfig::Off))
+    {
+        logger.warn(
+            "early network bring-up requested, but rooster-init was built without the 'net' feature",
+        );
+    }
+
+    #[cfg(feature = "net")]
     let configured_net = if let Some(ref ip_cfg) = net_cfg {
         let net_timeout = Duration::from_secs(config.network.timeout_secs.max(1));
         match net::bring_up_network(ip_cfg, &mut loader, &listener, net_timeout, &logger) {
@@ -1508,6 +1695,7 @@ fn run() -> io::Result<()> {
         None
     };
 
+    #[cfg(feature = "ssh")]
     let mut ssh_server = if configured_net.is_some() {
         if let Some((port, ref auth_keys_path, ref host_key_path)) = ssh_cfg {
             start_ssh_unlock_server(
@@ -1524,46 +1712,92 @@ fn run() -> io::Result<()> {
         None
     };
 
+    #[cfg(feature = "luks2")]
     let unlock_res = unlock_luks_mappings(
         &params.luks_mappings,
         params.luks_tpm2,
         params.luks_fido2,
+        #[cfg(feature = "ssh")]
         ssh_server.as_ref(),
         &mut loader,
         &listener,
         timeout,
         &logger,
     );
+    #[cfg(not(feature = "luks2"))]
+    let unlock_res: io::Result<()> = if !params.luks_mappings.is_empty() {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "LUKS2 unlock requested, but rooster-init was built without the 'luks2' feature",
+        ))
+    } else {
+        Ok(())
+    };
 
+    #[cfg(feature = "ssh")]
     if let Some(ref mut srv) = ssh_server {
         srv.finish_and_shutdown();
     }
+    #[cfg(feature = "net")]
     if let Some(ref net) = configured_net {
         net::teardown_network(net, &logger);
     }
 
     unlock_res?;
 
-    let root_mount_flags = if is_ab_mode_active(&params, &config) {
-        mount_ab_root(&params, &config, &mut loader, &listener, timeout, &logger)?
-    } else if params.verity.enabled != Some(false)
-        && (params.verity.root_hash.is_some() || config.verity.root_hash.is_some())
-    {
-        let root_hash = params
+    #[cfg(not(feature = "ab"))]
+    if is_ab_mode_active(&params, &config) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "A/B slot selection requested, but rooster-init was built without the 'ab' feature",
+        ));
+    }
+
+    let single_verity_hash = if params.verity.enabled != Some(false) {
+        params
             .verity
             .root_hash
             .clone()
             .or_else(|| config.verity.root_hash.clone())
-            .unwrap();
-        mount_single_verity_root(
-            &root_hash,
-            &params,
-            &config,
-            &mut loader,
-            &listener,
-            timeout,
-            &logger,
-        )?
+    } else {
+        None
+    };
+
+    #[cfg(feature = "ab")]
+    let ab_active = is_ab_mode_active(&params, &config);
+    #[cfg(not(feature = "ab"))]
+    let ab_active = false;
+
+    let root_mount_flags = if ab_active {
+        #[cfg(feature = "ab")]
+        {
+            mount_ab_root(&params, &config, &mut loader, &listener, timeout, &logger)?
+        }
+        #[cfg(not(feature = "ab"))]
+        {
+            unreachable!()
+        }
+    } else if let Some(ref root_hash) = single_verity_hash {
+        #[cfg(feature = "verity")]
+        {
+            mount_single_verity_root(
+                root_hash,
+                &params,
+                &config,
+                &mut loader,
+                &listener,
+                timeout,
+                &logger,
+            )?
+        }
+        #[cfg(not(feature = "verity"))]
+        {
+            let _ = root_hash;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "dm-verity requested, but rooster-init was built without the 'verity' feature",
+            ));
+        }
     } else {
         let root_spec = params.root.clone().ok_or_else(|| {
             io::Error::new(
@@ -1583,7 +1817,17 @@ fn run() -> io::Result<()> {
         mount_root(&probe, &params, false, &mut loader, &logger)?
     };
 
+    #[cfg(feature = "selinux")]
     let _ = selinux::relabel_if_needed("/newroot", root_mount_flags, &params, debug, &logger);
+    #[cfg(not(feature = "selinux"))]
+    {
+        let _ = root_mount_flags;
+        if params.selinux_relabel == Some(true) {
+            logger.warn(
+                "SELinux relabeling requested, but rooster-init was built without the 'selinux' feature",
+            );
+        }
+    }
 
     let init_args = vec![params.init.clone()];
     logger.info(&format!("switching root to {}", params.init));
@@ -1591,6 +1835,19 @@ fn run() -> io::Result<()> {
 }
 
 fn main() {
+    if std::process::id() != 1 && std::env::args().nth(1).as_deref() == Some("--features") {
+        let features = compiled_features_str();
+        println!(
+            "{}",
+            if features.is_empty() {
+                "none"
+            } else {
+                features
+            }
+        );
+        return;
+    }
+
     if let Err(e) = run() {
         let logger = Logger::new(true);
         logger.error(&format!("boot failed: {e}"));
@@ -1602,5 +1859,25 @@ fn main() {
         } else {
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rooster_common::features::parse_init_features_from_binary;
+
+    #[test]
+    fn embedded_features_marker_parses_and_matches() {
+        let parsed = parse_init_features_from_binary(&INIT_FEATURES_MARKER).unwrap();
+        let expected: Vec<String> = if compiled_features_str().is_empty() {
+            Vec::new()
+        } else {
+            compiled_features_str()
+                .split(',')
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(parsed, expected);
     }
 }
