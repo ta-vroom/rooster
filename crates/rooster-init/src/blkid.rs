@@ -679,13 +679,14 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
             if !matched {
                 return None;
             }
+            let (major_minor, _, _) = read_uevent_info(dev_name);
             let fs = probe_dev_fs(&dev_path);
             Some(DeviceProbe {
                 dev_path,
                 fs,
                 part_uuid: None,
                 part_label: None,
-                major_minor: None,
+                major_minor,
             })
         }
         RootSpec::MajorMinor(maj, min) => {
@@ -748,14 +749,36 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
                 major_minor,
             })
         }
-        RootSpec::Uuid(_) | RootSpec::Label(_) => {
-            let fs = probe_dev_fs(&dev_path);
+        RootSpec::Uuid(u) => {
+            let fs = probe_dev_fs(&dev_path)?;
+            if !fs
+                .uuid
+                .as_ref()
+                .is_some_and(|found| normalize_uuid(found) == normalize_uuid(u))
+            {
+                return None;
+            }
+            let (major_minor, _, _) = read_uevent_info(dev_name);
             Some(DeviceProbe {
                 dev_path,
-                fs,
+                fs: Some(fs),
                 part_uuid: None,
                 part_label: None,
-                major_minor: None,
+                major_minor,
+            })
+        }
+        RootSpec::Label(l) => {
+            let fs = probe_dev_fs(&dev_path)?;
+            if fs.label.as_deref() != Some(l.as_str()) {
+                return None;
+            }
+            let (major_minor, _, _) = read_uevent_info(dev_name);
+            Some(DeviceProbe {
+                dev_path,
+                fs: Some(fs),
+                part_uuid: None,
+                part_label: None,
+                major_minor,
             })
         }
         RootSpec::Zfs(_) => None,
