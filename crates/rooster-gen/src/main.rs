@@ -1,4 +1,5 @@
 mod builder;
+mod firmware;
 mod host;
 mod modules;
 
@@ -77,6 +78,27 @@ enum Commands {
         /// Enable A/B slot selection support (also seeds dm-verity modules)
         #[arg(long)]
         enable_ab: bool,
+        /// Override host firmware directory (defaults to /lib/firmware, /usr/lib/firmware)
+        #[arg(long)]
+        firmware_dir: Option<PathBuf>,
+        /// Include extra firmware path or glob (prefix with '-' to exclude); repeatable
+        #[arg(long = "add-firmware")]
+        add_firmware: Vec<String>,
+        /// Disable automatic firmware bundling from module .modinfo
+        #[arg(long)]
+        no_firmware: bool,
+        /// Include LVM2 device-mapper modules and enable LVM2 volume assembly
+        #[arg(long)]
+        enable_lvm: bool,
+        /// Include software RAID (md) modules and enable mdraid assembly
+        #[arg(long)]
+        enable_mdraid: bool,
+        /// Include ZFS modules, zpool binary, and enable ZFS root import/mount
+        #[arg(long)]
+        enable_zfs: bool,
+        /// Path to ZFS pool cachefile to bundle (defaults to /etc/zfs/zpool.cache if present)
+        #[arg(long)]
+        zfs_cachefile: Option<PathBuf>,
     },
     /// Inspect an existing initramfs image
     Inspect {
@@ -179,6 +201,13 @@ fn main() {
             ssh_port,
             enable_verity,
             enable_ab,
+            firmware_dir,
+            add_firmware,
+            no_firmware,
+            enable_lvm,
+            enable_mdraid,
+            enable_zfs,
+            zfs_cachefile,
         } => {
             let mut gen_cfg = if let Some(cfg_path) = config {
                 let raw = match fs::read_to_string(&cfg_path) {
@@ -228,9 +257,26 @@ fn main() {
             if enable_ab {
                 gen_cfg.ab.enable = true;
             }
+            if no_firmware {
+                gen_cfg.bundle_firmware = false;
+            }
+            if enable_lvm {
+                gen_cfg.lvm.enable = true;
+            }
+            if enable_mdraid {
+                gen_cfg.mdraid.enable = true;
+            }
+            if enable_zfs {
+                gen_cfg.zfs.enable = true;
+            }
+            if let Some(cachefile_path) = zfs_cachefile {
+                gen_cfg.zfs.enable = true;
+                gen_cfg.zfs.cachefile = Some(cachefile_path.to_string_lossy().into_owned());
+            }
             gen_cfg.modules.extend(add_modules);
             gen_cfg.modules_force_load.extend(force_load);
             gen_cfg.extra_files.extend(extra_files);
+            gen_cfg.firmware.extend(add_firmware);
 
             let resolved_init_bin = resolve_init_bin(init_bin, gen_cfg.init_bin.as_deref());
             let opts = BuildOptions {
@@ -238,16 +284,19 @@ fn main() {
                 init_bin: resolved_init_bin,
                 kernel,
                 modules_dir,
+                firmware_dir,
+                zfs_tools_dir: None,
                 config: gen_cfg,
             };
 
             match build_image(&opts) {
                 Ok(stats) => {
                     println!(
-                        "built {} (compression={}, modules={}, entries={}, cpio={} B, output={} B)",
+                        "built {} (compression={}, modules={}, firmware={}, entries={}, cpio={} B, output={} B)",
                         stats.output.display(),
                         stats.compression,
                         stats.module_count,
+                        stats.firmware_count,
                         stats.entry_count,
                         stats.cpio_bytes,
                         stats.output_bytes
@@ -266,14 +315,20 @@ fn main() {
                     .iter()
                     .filter(|e| e.name.ends_with(".ko"))
                     .count();
+                let fw_count = report
+                    .entries
+                    .iter()
+                    .filter(|e| e.name.starts_with("lib/firmware/") && !e.is_dir())
+                    .count();
                 println!(
-                    "{}: compression={}, file={} B, cpio={} B, entries={}, modules={}",
+                    "{}: compression={}, file={} B, cpio={} B, entries={}, modules={}, firmware={}",
                     image.display(),
                     report.compression,
                     report.file_bytes,
                     report.cpio_bytes,
                     report.entries.len(),
-                    mod_count
+                    mod_count,
+                    fw_count
                 );
                 if let Some(feats) = report.init_features {
                     let display = if feats.is_empty() {
@@ -309,6 +364,12 @@ fn main() {
                             cfg.ab.enable,
                             cfg.ab.default_slot,
                             cfg.ab.fallback
+                        );
+                    }
+                    if cfg.lvm.enable || cfg.mdraid.enable || cfg.zfs.enable {
+                        println!(
+                            "storage: lvm={}, mdraid={}, zfs={}, zfs_pool={:?}",
+                            cfg.lvm.enable, cfg.mdraid.enable, cfg.zfs.enable, cfg.zfs.pool
                         );
                     }
                 }

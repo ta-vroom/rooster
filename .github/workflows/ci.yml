@@ -47,7 +47,11 @@ jobs:
             verity \
             ab \
             verity,ab \
-            selinux
+            selinux \
+            lvm \
+            mdraid \
+            zfs \
+            lvm,mdraid,zfs
           do
             cargo clippy -p rooster-init --all-targets --no-default-features --features "$features" -- -D warnings
           done
@@ -102,7 +106,7 @@ jobs:
       - name: Install QEMU and disk/kernel dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             qemu-system-x86 \
             musl-tools \
             e2fsprogs \
@@ -112,10 +116,16 @@ jobs:
             swtpm-tools \
             tpm2-tools \
             policycoreutils \
-            openssh-client
+            openssh-client \
+            lvm2 \
+            mdadm \
+            xz-utils
           if ! ls /boot/vmlinuz-* >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends linux-image-virtual
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends linux-image-virtual
           fi
+          kver="$(basename "$(ls -1t /boot/vmlinuz-* | head -n1)" | sed 's/^vmlinuz-//')"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zfsutils-linux "linux-modules-extra-$kver" || true
+          sudo depmod -a "$kver" || true
           sudo chmod a+r /boot/vmlinuz-*
 
       - name: Install Rust toolchain with musl target
@@ -148,3 +158,12 @@ jobs:
 
       - name: Run QEMU dm-verity & A/B boot tests
         run: ./tests/qemu-verity-ab.sh
+
+      - name: Run QEMU LVM2 boot tests
+        run: ./tests/qemu-lvm.sh
+
+      - name: Run QEMU mdraid boot tests
+        run: ./tests/qemu-mdraid.sh
+
+      - name: Run QEMU ZFS boot tests
+        run: ./tests/qemu-zfs.sh

@@ -98,7 +98,149 @@ fn is_all_zero(b: &[u8]) -> bool {
     b.iter().all(|&x| x == 0)
 }
 
+fn format_lvm_uuid(raw: &[u8]) -> Option<String> {
+    if raw.len() != 32 || !raw.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    Some(format!(
+        "{}-{}-{}-{}-{}-{}-{}",
+        &s[0..6],
+        &s[6..10],
+        &s[10..14],
+        &s[14..18],
+        &s[18..22],
+        &s[22..26],
+        &s[26..32]
+    ))
+}
+
+fn probe_lvm2_pv<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
+    let mut sector = [0u8; 512];
+    for s in 0..4u64 {
+        if !read_at(reader, s * 512, &mut sector)? {
+            break;
+        }
+        if &sector[0..8] == b"LABELONE" && &sector[24..32] == b"LVM2 001" {
+            let uuid = format_lvm_uuid(&sector[32..64]);
+            return Ok(Some(FsInfo {
+                fs_type: "LVM2_member",
+                uuid,
+                label: None,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn probe_mdraid_member<R: Read + Seek>(
+    reader: &mut R,
+    dev_size: u64,
+) -> io::Result<Option<FsInfo>> {
+    const MD_SB_MAGIC: u32 = 0xa92b_4efc;
+
+    let mut offsets: Vec<u64> = vec![4096, 0]; // v1.2, v1.1
+    if dev_size >= 16 * 512 {
+        let sectors = dev_size / 512;
+        let off_1_0 = ((sectors - 16) & !7) * 512;
+        offsets.push(off_1_0);
+    }
+
+    let mut sb = [0u8; 256];
+    for off in offsets {
+        if !read_at(reader, off, &mut sb)? {
+            continue;
+        }
+        let magic = u32::from_le_bytes(sb[0..4].try_into().unwrap());
+        let major = u32::from_le_bytes(sb[4..8].try_into().unwrap());
+        if magic == MD_SB_MAGIC && major == 1 {
+            let pad0 = u32::from_le_bytes(sb[12..16].try_into().unwrap());
+            let raid_disks = u32::from_le_bytes(sb[92..96].try_into().unwrap());
+            if pad0 != 0 || raid_disks == 0 {
+                continue;
+            }
+            let uuid: [u8; 16] = sb[16..32].try_into().unwrap();
+            let label = parse_c_str(&sb[32..64]);
+            return Ok(Some(FsInfo {
+                fs_type: "linux_raid_member",
+                uuid: Some(format_uuid_be(&uuid)),
+                label,
+            }));
+        }
+    }
+
+    // Check MD v0.90 at ((dev_size / 1024) - 64) & !63 KiB
+    if dev_size >= 64 * 1024 {
+        let kb = dev_size / 1024;
+        let off_0_90 = ((kb - 64) & !63) * 1024;
+        if read_at(reader, off_0_90, &mut sb)? {
+            let magic = u32::from_le_bytes(sb[0..4].try_into().unwrap());
+            let major = u32::from_le_bytes(sb[4..8].try_into().unwrap());
+            if magic == MD_SB_MAGIC && major == 0 {
+                let mut uuid = [0u8; 16];
+                uuid[0..4].copy_from_slice(&sb[20..24]); // set_uuid0
+                uuid[4..8].copy_from_slice(&sb[52..56]); // set_uuid1
+                uuid[8..12].copy_from_slice(&sb[56..60]); // set_uuid2
+                uuid[12..16].copy_from_slice(&sb[60..64]); // set_uuid3
+                return Ok(Some(FsInfo {
+                    fs_type: "linux_raid_member",
+                    uuid: Some(format_uuid_be(&uuid)),
+                    label: None,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn probe_zfs_member<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
+    const ZFS_UBERBLOCK_MAGIC: u64 = 0x00ba_b10c;
+    let mut nv_hdr = [0u8; 4];
+    if !read_at(reader, 0x4000, &mut nv_hdr)? {
+        return Ok(None);
+    }
+    let valid_nv_hdr = nv_hdr == [0x01, 0x00, 0x00, 0x00]
+        || nv_hdr == [0x01, 0x01, 0x00, 0x00]
+        || nv_hdr == [0x00, 0x00, 0x00, 0x01];
+    if !valid_nv_hdr {
+        return Ok(None);
+    }
+
+    let mut ub_buf = [0u8; 8];
+    for slot in 0..128u64 {
+        let off = 0x20000 + slot * 1024;
+        if !read_at(reader, off, &mut ub_buf)? {
+            break;
+        }
+        let magic_le = u64::from_le_bytes(ub_buf);
+        let magic_be = u64::from_be_bytes(ub_buf);
+        if magic_le == ZFS_UBERBLOCK_MAGIC || magic_be == ZFS_UBERBLOCK_MAGIC {
+            return Ok(Some(FsInfo {
+                fs_type: "zfs_member",
+                uuid: None,
+                label: None,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
+    let dev_size = reader.seek(SeekFrom::End(0))?;
+
+    // 0. Check container/volume signatures first (MD RAID, LVM2 PV, ZFS vdev) so
+    // raw RAID/PV/ZFS member partitions are not misidentified as inner filesystems.
+    if let Some(info) = probe_mdraid_member(reader, dev_size)? {
+        return Ok(Some(info));
+    }
+    if let Some(info) = probe_lvm2_pv(reader)? {
+        return Ok(Some(info));
+    }
+    if let Some(info) = probe_zfs_member(reader)? {
+        return Ok(Some(info));
+    }
+
     // 1. Check offset 0x00 (LUKS2, XFS, Squashfs, VFAT boot sector)
     let mut sec0 = [0u8; 512];
     if read_at(reader, 0, &mut sec0)? {
@@ -459,6 +601,7 @@ pub fn matches_root_spec(probe: &DeviceProbe, spec: &RootSpec) -> bool {
             .is_some_and(|found| found.eq_ignore_ascii_case(u)),
         RootSpec::PartLabel(l) => probe.part_label.as_ref().is_some_and(|found| found == l),
         RootSpec::MajorMinor(maj, min) => probe.major_minor == Some((*maj, *min)),
+        RootSpec::Zfs(_) => false,
     }
 }
 
@@ -669,5 +812,58 @@ mod tests {
             Some("aabbccdd-1122-3344-5566-77889900aabb")
         );
         assert!(info.label.is_none());
+    }
+
+    #[test]
+    fn probes_lvm2_mdraid_and_zfs_members() {
+        // LVM2 PV at sector 1 (offset 512)
+        let mut lvm = vec![0u8; 4096];
+        lvm[512..520].copy_from_slice(b"LABELONE");
+        lvm[512 + 24..512 + 32].copy_from_slice(b"LVM2 001");
+        lvm[512 + 32..512 + 64].copy_from_slice(b"123456abcdEFGHijklMNOPqrstUVWXyz");
+        let lvm_info = probe_filesystem(&mut Cursor::new(lvm)).unwrap().unwrap();
+        assert_eq!(lvm_info.fs_type, "LVM2_member");
+        assert_eq!(
+            lvm_info.uuid.as_deref(),
+            Some("123456-abcd-EFGH-ijkl-MNOP-qrst-UVWXyz")
+        );
+
+        // MD RAID v1.2 at offset 4096 (with inner ext4 superblock at 0x400 to verify precedence)
+        let mut md12 = vec![0u8; 8192];
+        md12[0x438..0x43A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        md12[4096..4100].copy_from_slice(&0xa92b_4efcu32.to_le_bytes());
+        md12[4100..4104].copy_from_slice(&1u32.to_le_bytes());
+        md12[4108..4112].copy_from_slice(&0u32.to_le_bytes()); // pad0 = 0
+        md12[4112..4128].copy_from_slice(&[0x11; 16]);
+        md12[4128..4137].copy_from_slice(b"host:root");
+        md12[4096 + 92..4096 + 96].copy_from_slice(&2u32.to_le_bytes()); // raid_disks = 2
+        let md12_info = probe_filesystem(&mut Cursor::new(md12)).unwrap().unwrap();
+        assert_eq!(md12_info.fs_type, "linux_raid_member");
+        assert_eq!(
+            md12_info.uuid.as_deref(),
+            Some("11111111-1111-1111-1111-111111111111")
+        );
+        assert_eq!(md12_info.label.as_deref(), Some("host:root"));
+
+        // MD RAID v1.0 at end of device
+        let dev_len = 64 * 1024usize;
+        let mut md10 = vec![0u8; dev_len];
+        let off10 = (((dev_len / 512) - 16) & !7) * 512;
+        md10[off10..off10 + 4].copy_from_slice(&0xa92b_4efcu32.to_le_bytes());
+        md10[off10 + 4..off10 + 8].copy_from_slice(&1u32.to_le_bytes());
+        md10[off10 + 12..off10 + 16].copy_from_slice(&0u32.to_le_bytes());
+        md10[off10 + 16..off10 + 32].copy_from_slice(&[0x22; 16]);
+        md10[off10 + 32..off10 + 36].copy_from_slice(b"md0\0");
+        md10[off10 + 92..off10 + 96].copy_from_slice(&2u32.to_le_bytes()); // raid_disks = 2
+        let md10_info = probe_filesystem(&mut Cursor::new(md10)).unwrap().unwrap();
+        assert_eq!(md10_info.fs_type, "linux_raid_member");
+        assert_eq!(md10_info.label.as_deref(), Some("md0"));
+
+        // ZFS vdev label 0
+        let mut zfs = vec![0u8; 0x40000];
+        zfs[0x4000..0x4004].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        zfs[0x20800..0x20808].copy_from_slice(&0x00ba_b10cu64.to_le_bytes());
+        let zfs_info = probe_filesystem(&mut Cursor::new(zfs)).unwrap().unwrap();
+        assert_eq!(zfs_info.fs_type, "zfs_member");
     }
 }

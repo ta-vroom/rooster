@@ -18,13 +18,14 @@ The workspace consists of three crates:
   - Reads `/etc/rooster.init.json` and `/proc/cmdline`.
   - Force-loads configured modules, scans `/sys/devices/**/modalias`, opens a `NETLINK_KOBJECT_UEVENT` socket, and triggers kernel coldplug uevents.
   - Resolves `modules.dep` hard dependencies and `modules.softdep` pre/post dependencies, loading uncompressed `.ko` modules via `finit_module(2)`.
-  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `crypto_LUKS` LUKS2, plus GPT & MBR partition tables) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, or `major:minor`.
+  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `crypto_LUKS` LUKS2, `LVM2_member`, `linux_raid_member`, `zfs_member`, plus GPT & MBR partition tables) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, or `ZFS=`.
+  - Assembles software RAID arrays (`md` v1.x via kernel `md` ioctls) and LVM2 volume groups/logical volumes (`linear` and `striped` targets via `/dev/mapper/control`), and imports/mounts ZFS pools and datasets (`zpool`/`zfs`).
   - Unlocks LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) with optional PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*`, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
   - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`) and supports A/B slot selection (`PARTLABEL=root_a`/`root_b`, `verity_a`/`verity_b`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
 - **`rooster-gen`**: Host CLI (`rooster`) to build and inspect initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
-  - Decompresses `.ko.gz` / `.ko.zst` modules into uncompressed `.ko` inside the CPIO archive and generates pruned `modules.dep`, `modules.alias`, and `modules.softdep`.
+  - Decompresses `.ko.gz`, `.ko.zst`, and `.ko.xz` modules into uncompressed `.ko` inside the CPIO archive, bundles `.modinfo`-referenced and explicitly configured `/lib/firmware` blobs, and generates pruned `modules.dep`, `modules.alias`, and `modules.softdep`.
   - Compresses the CPIO archive with `zstd` (default), `gzip`, or `none`.
 
 ## Building
@@ -58,6 +59,9 @@ By default, `rooster-init` compiles with all optional subsystems enabled. You ca
 | `verity` | — | `dm-verity` verified read-only rootfs mounting |
 | `ab` | — | A/B slot selection (`ab_state` partition and slot fallback) |
 | `selinux` | — | First-boot SELinux `setfiles` relabeling (`/.autorelabel`) |
+| `lvm` | — | Pure-Rust LVM2 volume group / logical volume assembly via `/dev/mapper/control` |
+| `mdraid` | — | Pure-Rust Linux software RAID (`md` v1.x) array assembly |
+| `zfs` | — | ZFS pool import and root dataset mounting (`root=ZFS=...`) |
 
 Example minimal build (plain block/filesystem root only) or tailored LUKS2 + TPM2 build:
 
@@ -99,6 +103,10 @@ rooster build \
   --ssh-port 22 \
   --enable-verity \
   --enable-ab \
+  --enable-lvm \
+  --enable-mdraid \
+  --enable-zfs \
+  --add-firmware "rtl_nic/*" \
   --debug
 ```
 
@@ -112,7 +120,22 @@ modules = ["nvme", "ext4", "-nouveau"]
 modules_force_load = ["ahci"]
 mount_timeout_secs = 10
 extra_files = ["/etc/modprobe.d/custom.conf:etc/modprobe.d/custom.conf"]
+bundle_firmware = true
+firmware = ["rtl_nic/rtl8168h-2.fw", "-amdgpu/*"]
 debug = false
+
+[lvm]
+enable = false
+
+[mdraid]
+enable = false
+
+[zfs]
+enable = false
+# pool = "rpool"
+# cachefile = "/etc/zfs/zpool.cache"
+# hostid = "/etc/hostid"
+force_import = false
 
 [network]
 enable = true
@@ -175,7 +198,7 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 
 | Parameter | Description |
 | --- | --- |
-| `root=<spec>` | Device path (`/dev/nvme0n1p2`), `UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, `maj:min`, or 4-hex `MMmm` |
+| `root=<spec>` | Device path (`/dev/nvme0n1p2`), `UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, `maj:min`, 4-hex `MMmm`, or `ZFS=<pool>/<dataset>` (`zfs:AUTO`) |
 | `rootfstype=<fs>` | Override probed root filesystem type (e.g. `ext4`, `btrfs`, `xfs`) |
 | `rootflags=<opts>` | Comma-separated mount flags/options |
 | `ro` / `rw` | Mount root read-only (default) or read-write; last flag wins |
@@ -211,6 +234,13 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 | `rooster.slot.<a\|b>=<spec>` | Override slot A or B root data device (defaults to `PARTLABEL=root_a` / `PARTLABEL=root_b`) |
 | `rooster.slot.<a\|b>.hash=<spec>` | Override slot A or B verity hash device (defaults to `PARTLABEL=verity_a` / `PARTLABEL=verity_b`) |
 | `rooster.slot.<a\|b>.roothash=<hex>` | `dm-verity` root hash for slot A or B |
+| `rd.lvm=0\|1` | Enable (default `1`) or disable (`0`) LVM2 assembly |
+| `rd.lvm.vg=<vg>` | Restrict LVM2 assembly to the specified volume group(s) |
+| `rd.lvm.lv=<vg>/<lv>` | Restrict LVM2 assembly to the specified logical volume(s) |
+| `rd.md=0\|1` | Enable (default `1`) or disable (`0`) Linux software RAID (`md`) assembly |
+| `rd.md.uuid=<uuid>` | Restrict MD RAID assembly to the specified array UUID(s) |
+| `rd.zfs=0\|1` | Enable (default `1`) or disable (`0`) ZFS pool import/mount |
+| `zfs_force=0\|1` / `rd.zfs.force=0\|1` | Force ZFS pool import (`zpool import -f`) |
 
 ## Testing & CI
 
@@ -222,7 +252,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `policycoreutils` (`setfiles`) for SELinux, `openssh-client` for SSH, and a readable kernel image in `/boot/vmlinuz-*`):
+Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `policycoreutils` (`setfiles`) for SELinux, `openssh-client` for SSH, `lvm2` for LVM2, `mdadm` for RAID, `zfsutils-linux` + `zfs.ko` for ZFS, and a readable kernel image in `/boot/vmlinuz-*`):
 
 ```sh
 cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
@@ -233,6 +263,9 @@ cargo build --release -p rooster-gen
 ./tests/qemu-selinux.sh
 ./tests/qemu-ssh.sh
 ./tests/qemu-verity-ab.sh
+./tests/qemu-lvm.sh
+./tests/qemu-mdraid.sh
+./tests/qemu-zfs.sh
 ```
 
 GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
@@ -245,4 +278,4 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**Network bring-up & remote SSH unlock**~~ *(implemented)*: Early NIC link-up, pure-Rust DHCPv4 / static IPv4 (`ip=`, `rd.neednet=`), and pure-Rust SSH-2.0 remote unlocking (`ecdh-sha2-nistp256`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, `aes*-ctr`, `hmac-sha2-256*`) of encrypted LUKS2 volumes (`ssh-var-luks`, etc.) with local console coexistence and interface teardown before `switch_root`.
 - ~~**`dm-verity` / A/B verified rootfs**~~ *(implemented)*: Verified read-only `dm-verity` rootfs mounting (superblock parsing, `DM_READONLY_FLAG`, `roothash=` / `systemd.verity*`) and A/B slot selection (`rooster.ab=`, `rooster.slot=`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
 - ~~**First-boot SELinux relabeling**~~ *(implemented)*: Running `setfiles` on first boot when `/.autorelabel` or `autorelabel` is active, remounting `ro` rootfs temporarily `rw` and removing `/.autorelabel` on success.
-- **Additional storage, firmware & module formats**: Firmware bundling (`/lib/firmware`), `.ko.xz` module decompression, and LVM / software RAID (`mdadm`) assembly.
+- ~~**Additional storage, firmware & module formats**~~ *(implemented)*: Firmware bundling (`/lib/firmware` from `.modinfo` and explicit/glob configs), `.ko.xz` module decompression, pure-Rust LVM2 & software RAID (`md`) assembly, and ZFS pool import/root mounting (`root=ZFS=...`).

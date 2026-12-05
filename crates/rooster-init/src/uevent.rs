@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Uevent {
@@ -141,7 +142,8 @@ impl UeventListener {
 }
 
 /// Walks `/sys/devices` (and `/sys/bus`, `/sys/class` if needed) and writes `"add\n"` to `uevent` files.
-pub fn trigger_coldplug(sys_dir: &Path) {
+/// Prioritizes top-level `pci*` buses first and exits early if `stop` is set.
+pub fn trigger_coldplug(sys_dir: &Path, stop: &AtomicBool) {
     let devices_dir = sys_dir.join("devices");
     let root = if devices_dir.exists() {
         devices_dir
@@ -150,20 +152,42 @@ pub fn trigger_coldplug(sys_dir: &Path) {
     };
 
     let mut stack = vec![root];
+    let mut is_root = true;
     while let Some(dir) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
+            is_root = false;
             continue;
         };
+        let mut pci_dirs = Vec::new();
         for entry in entries.flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             let path = entry.path();
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
             if ft.is_dir() {
-                stack.push(path);
+                if is_root
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("pci"))
+                {
+                    pci_dirs.push(path);
+                } else {
+                    stack.push(path);
+                }
             } else if ft.is_file() && entry.file_name() == "uevent" {
                 let _ = fs::write(&path, b"add\n");
             }
+        }
+        if is_root {
+            stack.extend(pci_dirs);
+            is_root = false;
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::firmware::{default_firmware_dirs, extract_modinfo_firmware, resolve_firmware_files};
 use crate::host::{detect_host_info, detect_kernel_version};
 use crate::modules::{default_modules_dir, read_decompressed_module, select_modules};
 use flate2::read::GzDecoder;
@@ -10,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -17,6 +19,8 @@ pub struct BuildOptions {
     pub init_bin: PathBuf,
     pub kernel: Option<String>,
     pub modules_dir: Option<PathBuf>,
+    pub firmware_dir: Option<PathBuf>,
+    pub zfs_tools_dir: Option<PathBuf>,
     pub config: GeneratorConfig,
 }
 
@@ -25,6 +29,7 @@ pub struct BuildStats {
     pub output: PathBuf,
     pub compression: Compression,
     pub module_count: usize,
+    pub firmware_count: usize,
     pub entry_count: usize,
     pub cpio_bytes: usize,
     pub output_bytes: u64,
@@ -66,6 +71,15 @@ fn validate_init_features(
         || config.ab.slot_b.root_hash.is_some()
     {
         required.push("verity");
+    }
+    if config.lvm.enable {
+        required.push("lvm");
+    }
+    if config.mdraid.enable {
+        required.push("mdraid");
+    }
+    if config.zfs.enable {
+        required.push("zfs");
     }
 
     let missing: Vec<&str> = required
@@ -132,6 +146,150 @@ fn add_dir_once<W: Write>(
     Ok(())
 }
 
+fn add_file_dedup<W: Write>(
+    writer: &mut CpioWriter<W>,
+    created_dirs: &mut HashSet<String>,
+    added_files: &mut HashSet<String>,
+    archive_path: &str,
+    mode: u32,
+    data: &[u8],
+) -> io::Result<bool> {
+    let trimmed = archive_path.trim_start_matches('/');
+    if !added_files.insert(trimmed.to_string()) {
+        return Ok(false);
+    }
+    ensure_cpio_parent_dirs(writer, created_dirs, trimmed)?;
+    writer.add_file(trimmed, mode, data)?;
+    Ok(true)
+}
+
+fn add_symlink_dedup<W: Write>(
+    writer: &mut CpioWriter<W>,
+    created_dirs: &mut HashSet<String>,
+    added_files: &mut HashSet<String>,
+    archive_path: &str,
+    target: &str,
+) -> io::Result<bool> {
+    let trimmed = archive_path.trim_start_matches('/');
+    if !added_files.insert(trimmed.to_string()) {
+        return Ok(false);
+    }
+    ensure_cpio_parent_dirs(writer, created_dirs, trimmed)?;
+    writer.add_symlink(trimmed, target)?;
+    Ok(true)
+}
+
+fn parse_ldd_library_paths(ldd_stdout: &str) -> Vec<PathBuf> {
+    let mut libs = Vec::new();
+    for line in ldd_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.contains("linux-vdso") {
+            continue;
+        }
+        if let Some((_, rhs)) = trimmed.split_once("=>") {
+            let candidate = rhs.split_whitespace().next().unwrap_or("");
+            if candidate.starts_with('/') {
+                libs.push(PathBuf::from(candidate));
+            }
+        } else if trimmed.starts_with('/') {
+            let candidate = trimmed.split_whitespace().next().unwrap_or("");
+            if candidate.starts_with('/') {
+                libs.push(PathBuf::from(candidate));
+            }
+        }
+    }
+    libs
+}
+
+fn find_host_binary(name: &str, override_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn bundle_host_binary_with_libs<W: Write>(
+    writer: &mut CpioWriter<W>,
+    created_dirs: &mut HashSet<String>,
+    added_files: &mut HashSet<String>,
+    host_bin: &Path,
+    archive_bin_path: &str,
+) -> io::Result<usize> {
+    let mut added = 0usize;
+    let bin_data = fs::read(host_bin)?;
+    if add_file_dedup(
+        writer,
+        created_dirs,
+        added_files,
+        archive_bin_path,
+        0o755,
+        &bin_data,
+    )? {
+        added += 1;
+    }
+
+    if let Ok(output) = Command::new("ldd").arg(host_bin).output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for lib_path in parse_ldd_library_paths(&stdout) {
+            if !lib_path.exists() {
+                continue;
+            }
+            let lib_archive = lib_path.to_string_lossy();
+            let lib_archive_rel = lib_archive.trim_start_matches('/');
+            if let Ok(meta) = fs::symlink_metadata(&lib_path)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = fs::read_link(&lib_path)
+            {
+                let target_str = target.to_string_lossy().into_owned();
+                if add_symlink_dedup(
+                    writer,
+                    created_dirs,
+                    added_files,
+                    lib_archive_rel,
+                    &target_str,
+                )? {
+                    added += 1;
+                }
+                if let Ok(canon) = fs::canonicalize(&lib_path)
+                    && canon.is_file()
+                {
+                    let canon_str = canon.to_string_lossy();
+                    let canon_rel = canon_str.trim_start_matches('/');
+                    let data = fs::read(&canon)?;
+                    if add_file_dedup(writer, created_dirs, added_files, canon_rel, 0o755, &data)? {
+                        added += 1;
+                    }
+                }
+            } else if lib_path.is_file() {
+                let data = fs::read(&lib_path)?;
+                if add_file_dedup(
+                    writer,
+                    created_dirs,
+                    added_files,
+                    lib_archive_rel,
+                    0o755,
+                    &data,
+                )? {
+                    added += 1;
+                }
+            }
+        }
+    }
+
+    Ok(added)
+}
+
 pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     let modules_dir = match &opts.modules_dir {
         Some(dir) => dir.clone(),
@@ -166,6 +324,9 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
 
     let network_enabled = opts.config.network.enable || opts.config.ssh.enable;
     let verity_enabled = opts.config.verity.enable || opts.config.ab.enable;
+    let lvm_enabled = opts.config.lvm.enable;
+    let mdraid_enabled = opts.config.mdraid.enable;
+    let zfs_enabled = opts.config.zfs.enable;
 
     validate_init_features(&opts.init_bin, &init_data, &opts.config, network_enabled)?;
 
@@ -175,6 +336,9 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         opts.config.universal,
         network_enabled,
         verity_enabled,
+        lvm_enabled,
+        mdraid_enabled,
+        zfs_enabled,
         &opts.config.modules,
         &opts.config.modules_force_load,
         &host,
@@ -182,9 +346,11 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
 
     let mut raw_cpio = Vec::new();
     let mut entry_count = 0usize;
+    let mut firmware_count = 0usize;
     let cpio_bytes = {
         let mut writer = CpioWriter::new(&mut raw_cpio);
         let mut created_dirs = HashSet::new();
+        let mut added_files = HashSet::new();
 
         for (dir, mode) in [
             ("dev", 0o755),
@@ -201,8 +367,16 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             entry_count += 1;
         }
 
-        writer.add_file("init", 0o755, &init_data)?;
-        entry_count += 1;
+        if add_file_dedup(
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
+            "init",
+            0o755,
+            &init_data,
+        )? {
+            entry_count += 1;
+        }
 
         let mut init_network = opts.config.network.clone();
         init_network.enable = network_enabled;
@@ -235,6 +409,87 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             init_ssh.host_key = Some(format!("/{archive_path}"));
         }
 
+        let mut init_zfs = opts.config.zfs.clone();
+        if zfs_enabled {
+            let Some(zpool_bin) = find_host_binary("zpool", opts.zfs_tools_dir.as_deref()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "ZFS support enabled, but 'zpool' binary was not found on host",
+                ));
+            };
+            entry_count += bundle_host_binary_with_libs(
+                &mut writer,
+                &mut created_dirs,
+                &mut added_files,
+                &zpool_bin,
+                "usr/sbin/zpool",
+            )?;
+
+            if let Some(zfs_bin) = find_host_binary("zfs", opts.zfs_tools_dir.as_deref()) {
+                entry_count += bundle_host_binary_with_libs(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    &zfs_bin,
+                    "usr/sbin/zfs",
+                )?;
+            }
+
+            let hostid_src = opts
+                .config
+                .zfs
+                .hostid
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/etc/hostid"));
+            if hostid_src.is_file() {
+                let hostid_data = fs::read(&hostid_src)?;
+                if add_file_dedup(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    "etc/hostid",
+                    0o644,
+                    &hostid_data,
+                )? {
+                    entry_count += 1;
+                }
+                init_zfs.hostid = Some("/etc/hostid".to_string());
+            } else if opts.config.zfs.hostid.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("ZFS hostid file not found: {}", hostid_src.display()),
+                ));
+            }
+
+            let cachefile_src = opts
+                .config
+                .zfs
+                .cachefile
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/etc/zfs/zpool.cache"));
+            if cachefile_src.is_file() {
+                let cache_data = fs::read(&cachefile_src)?;
+                if add_file_dedup(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    "etc/zfs/zpool.cache",
+                    0o644,
+                    &cache_data,
+                )? {
+                    entry_count += 1;
+                }
+                init_zfs.cachefile = Some("/etc/zfs/zpool.cache".to_string());
+            } else if opts.config.zfs.cachefile.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("ZFS cachefile not found: {}", cachefile_src.display()),
+                ));
+            }
+        }
+
         let init_cfg = InitConfig {
             modules_force_load: opts.config.modules_force_load.clone(),
             builtin_modules: selection.builtin_modules.clone(),
@@ -244,36 +499,98 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             ssh: init_ssh,
             verity: opts.config.verity.clone(),
             ab: opts.config.ab.clone(),
+            lvm: opts.config.lvm.clone(),
+            mdraid: opts.config.mdraid.clone(),
+            zfs: init_zfs,
         };
         let init_cfg_json = serde_json::to_vec_pretty(&init_cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        writer.add_file("etc/rooster.init.json", 0o644, &init_cfg_json)?;
+        add_file_dedup(
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
+            "etc/rooster.init.json",
+            0o644,
+            &init_cfg_json,
+        )?;
         entry_count += 1;
 
-        writer.add_file(
+        add_file_dedup(
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
             "usr/lib/modules/modules.dep",
             0o644,
             selection.modules_dep.as_bytes(),
         )?;
-        writer.add_file(
+        add_file_dedup(
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
             "usr/lib/modules/modules.alias",
             0o644,
             selection.modules_alias.as_bytes(),
         )?;
-        writer.add_file(
+        add_file_dedup(
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
             "usr/lib/modules/modules.softdep",
             0o644,
             selection.modules_softdep.as_bytes(),
         )?;
         entry_count += 3;
 
+        let mut modinfo_fw_requests = Vec::new();
         for m in &selection.modules {
             let src = modules_dir.join(&m.src_rel_path);
             let data = read_decompressed_module(&src)?;
+            if opts.config.bundle_firmware {
+                modinfo_fw_requests.extend(extract_modinfo_firmware(&data));
+            }
             let dst = format!("usr/lib/modules/{}", m.dst_rel_path);
-            ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, &dst)?;
-            writer.add_file(&dst, 0o644, &data)?;
-            entry_count += 1;
+            if add_file_dedup(
+                &mut writer,
+                &mut created_dirs,
+                &mut added_files,
+                &dst,
+                0o644,
+                &data,
+            )? {
+                entry_count += 1;
+            }
+        }
+
+        if opts.config.bundle_firmware || !opts.config.firmware.is_empty() {
+            let fw_dirs = match &opts.firmware_dir {
+                Some(d) => vec![d.clone()],
+                None => default_firmware_dirs(),
+            };
+            let fw_requests = if opts.config.bundle_firmware {
+                modinfo_fw_requests.as_slice()
+            } else {
+                &[]
+            };
+            let fw_files = resolve_firmware_files(fw_requests, &opts.config.firmware, &fw_dirs)?;
+            if !fw_files.is_empty() {
+                add_dir_once(&mut writer, &mut created_dirs, "lib", 0o755)?;
+                add_dir_once(&mut writer, &mut created_dirs, "lib/firmware", 0o755)?;
+                entry_count += 2;
+            }
+            for (rel_path, data) in fw_files {
+                let dst = format!("lib/firmware/{rel_path}");
+                if add_file_dedup(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    &dst,
+                    0o644,
+                    &data,
+                )? {
+                    entry_count += 1;
+                    firmware_count += 1;
+                }
+            }
         }
 
         for extra in &opts.config.extra_files {
@@ -285,9 +602,16 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             let meta = fs::metadata(host_path)?;
             let mode = meta.permissions().mode() & 0o7777;
             let data = fs::read(host_path)?;
-            ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, archive_path)?;
-            writer.add_file(archive_path, mode, &data)?;
-            entry_count += 1;
+            if add_file_dedup(
+                &mut writer,
+                &mut created_dirs,
+                &mut added_files,
+                archive_path,
+                mode,
+                &data,
+            )? {
+                entry_count += 1;
+            }
         }
 
         let (_, total) = writer.finish()?;
@@ -325,6 +649,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         output: opts.output.clone(),
         compression: opts.config.compression,
         module_count: selection.modules.len(),
+        firmware_count,
         entry_count,
         cpio_bytes,
         output_bytes,
@@ -438,6 +763,8 @@ kernel/drivers/nvme/host/nvme.ko.zst:
                 init_bin: init_bin.clone(),
                 kernel: None,
                 modules_dir: Some(mod_dir.clone()),
+                firmware_dir: None,
+                zfs_tools_dir: None,
                 config: GeneratorConfig {
                     compression: comp,
                     universal: true,
@@ -447,10 +774,7 @@ kernel/drivers/nvme/host/nvme.ko.zst:
                     mount_timeout_secs: 15,
                     extra_files: vec![format!("{}:etc/hello.txt", extra_src.display())],
                     debug: true,
-                    network: Default::default(),
-                    ssh: Default::default(),
-                    verity: Default::default(),
-                    ab: Default::default(),
+                    ..GeneratorConfig::default()
                 },
             };
 
@@ -536,6 +860,8 @@ kernel/drivers/nvme/host/nvme.ko:
             init_bin: init_bin.clone(),
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 universal: true,
@@ -561,6 +887,8 @@ kernel/drivers/nvme/host/nvme.ko:
             init_bin,
             kernel: None,
             modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 universal: true,
@@ -650,6 +978,8 @@ kernel/crypto/sha256_generic.ko:
             init_bin,
             kernel: None,
             modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 universal: false,
@@ -707,6 +1037,8 @@ kernel/crypto/sha256_generic.ko:
             init_bin: minimal_init.clone(),
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 ..GeneratorConfig::default()
@@ -721,6 +1053,8 @@ kernel/crypto/sha256_generic.ko:
             init_bin: minimal_init.clone(),
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 network: NetworkConfig {
@@ -741,6 +1075,8 @@ kernel/crypto/sha256_generic.ko:
             init_bin: minimal_init.clone(),
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 ssh: SshConfig {
@@ -760,6 +1096,8 @@ kernel/crypto/sha256_generic.ko:
             init_bin: minimal_init.clone(),
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 verity: VerityConfig {
@@ -775,9 +1113,11 @@ kernel/crypto/sha256_generic.ko:
 
         let err_ab = build_image(&BuildOptions {
             output: dir.join("fail_ab.img"),
-            init_bin: minimal_init,
+            init_bin: minimal_init.clone(),
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 ab: AbConfig {
@@ -791,6 +1131,60 @@ kernel/crypto/sha256_generic.ko:
         assert_eq!(err_ab.kind(), io::ErrorKind::InvalidInput);
         assert!(err_ab.to_string().contains("ab"));
 
+        let err_lvm = build_image(&BuildOptions {
+            output: dir.join("fail_lvm.img"),
+            init_bin: minimal_init.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                lvm: rooster_common::config::LvmConfig { enable: true },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err_lvm.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_lvm.to_string().contains("lvm"));
+
+        let err_mdraid = build_image(&BuildOptions {
+            output: dir.join("fail_mdraid.img"),
+            init_bin: minimal_init.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                mdraid: rooster_common::config::MdraidConfig { enable: true },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err_mdraid.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_mdraid.to_string().contains("mdraid"));
+
+        let err_zfs = build_image(&BuildOptions {
+            output: dir.join("fail_zfs.img"),
+            init_bin: minimal_init,
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                zfs: rooster_common::config::ZfsConfig {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(err_zfs.kind(), io::ErrorKind::InvalidInput);
+        assert!(err_zfs.to_string().contains("zfs"));
+
         let ab_only_init = dir.join("rooster-init-ab");
         fs::write(&ab_only_init, b"ELF\0ROOSTER_INIT_FEATURES:ab;\0").unwrap();
         let err_ab_verity = build_image(&BuildOptions {
@@ -798,6 +1192,8 @@ kernel/crypto/sha256_generic.ko:
             init_bin: ab_only_init,
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 ab: AbConfig {
@@ -818,7 +1214,7 @@ kernel/crypto/sha256_generic.ko:
         let full_init = dir.join("rooster-init-full");
         fs::write(
             &full_init,
-            b"ELF\0ROOSTER_INIT_FEATURES:ab,luks2,net,ssh,verity;\0",
+            b"ELF\0ROOSTER_INIT_FEATURES:ab,luks2,lvm,mdraid,net,ssh,verity,zfs;\0",
         )
         .unwrap();
         let full_out = dir.join("full.img");
@@ -827,6 +1223,8 @@ kernel/crypto/sha256_generic.ko:
             init_bin: full_init,
             kernel: None,
             modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 ssh: SshConfig {
@@ -852,11 +1250,176 @@ kernel/crypto/sha256_generic.ko:
             Some(vec![
                 "ab".to_string(),
                 "luks2".to_string(),
+                "lvm".to_string(),
+                "mdraid".to_string(),
                 "net".to_string(),
                 "ssh".to_string(),
                 "verity".to_string(),
+                "zfs".to_string(),
             ])
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_decompresses_xz_bundles_firmware_and_storage_modules() {
+        use rooster_common::config::{LvmConfig, MdraidConfig, ZfsConfig};
+
+        let dir = make_temp_dir("xz_fw_storage");
+        let mod_dir = dir.join("mods");
+        let fw_dir = dir.join("fw");
+        let zfs_tools = dir.join("zfs_tools");
+        fs::create_dir_all(mod_dir.join("kernel/drivers/md")).unwrap();
+        fs::create_dir_all(mod_dir.join("extra/zfs")).unwrap();
+        fs::create_dir_all(fw_dir.join("test")).unwrap();
+        fs::create_dir_all(&zfs_tools).unwrap();
+
+        // Build a synthetic ELF64 .ko with .modinfo firmware=test/fw.bin
+        let mut shstrtab = vec![0u8];
+        let shstr_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+        let modinfo_name_off = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".modinfo\0");
+        let modinfo = b"license=GPL\0firmware=test/fw.bin\0".to_vec();
+        let s_off1 = 64u64;
+        let s_off2 = s_off1 + shstrtab.len() as u64;
+        let shoff = s_off2 + modinfo.len() as u64;
+        let mut elf_ko = vec![0u8; shoff as usize + 3 * 64];
+        elf_ko[0..4].copy_from_slice(b"\x7fELF");
+        elf_ko[4] = 2;
+        elf_ko[5] = 1;
+        elf_ko[6] = 1;
+        elf_ko[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
+        elf_ko[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        elf_ko[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        elf_ko[0x3e..0x40].copy_from_slice(&1u16.to_le_bytes());
+        elf_ko[s_off1 as usize..s_off2 as usize].copy_from_slice(&shstrtab);
+        elf_ko[s_off2 as usize..shoff as usize].copy_from_slice(&modinfo);
+        let s1 = shoff as usize + 64;
+        elf_ko[s1..s1 + 4].copy_from_slice(&shstr_off.to_le_bytes());
+        elf_ko[s1 + 4..s1 + 8].copy_from_slice(&3u32.to_le_bytes());
+        elf_ko[s1 + 24..s1 + 32].copy_from_slice(&s_off1.to_le_bytes());
+        elf_ko[s1 + 32..s1 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+        let s2 = shoff as usize + 128;
+        elf_ko[s2..s2 + 4].copy_from_slice(&modinfo_name_off.to_le_bytes());
+        elf_ko[s2 + 4..s2 + 8].copy_from_slice(&1u32.to_le_bytes());
+        elf_ko[s2 + 24..s2 + 32].copy_from_slice(&s_off2.to_le_bytes());
+        elf_ko[s2 + 32..s2 + 40].copy_from_slice(&(modinfo.len() as u64).to_le_bytes());
+
+        // Compress dm-mod.ko with xz if available, otherwise test plain and skip xz check
+        let raw_ko_path = dir.join("dm-mod.ko");
+        fs::write(&raw_ko_path, &elf_ko).unwrap();
+        let xz_out = Command::new("xz")
+            .args(["-zc", "--"])
+            .arg(&raw_ko_path)
+            .output()
+            .unwrap();
+        assert!(xz_out.status.success());
+        fs::write(
+            mod_dir.join("kernel/drivers/md/dm-mod.ko.xz"),
+            &xz_out.stdout,
+        )
+        .unwrap();
+
+        fs::write(mod_dir.join("kernel/drivers/md/md-mod.ko"), b"ELF_MD_MOD").unwrap();
+        fs::write(mod_dir.join("kernel/drivers/md/raid1.ko"), b"ELF_RAID1").unwrap();
+        fs::write(mod_dir.join("extra/zfs/spl.ko"), b"ELF_SPL").unwrap();
+        fs::write(mod_dir.join("extra/zfs/zfs.ko"), b"ELF_ZFS").unwrap();
+
+        fs::write(
+            mod_dir.join("modules.dep"),
+            "\
+kernel/drivers/md/dm-mod.ko.xz:
+kernel/drivers/md/md-mod.ko:
+kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
+extra/zfs/spl.ko:
+extra/zfs/zfs.ko: extra/zfs/spl.ko
+",
+        )
+        .unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        // Firmware file compressed with zstd
+        let fw_zst = zstd::stream::encode_all(&b"FIRMWARE_BLOB"[..], 1).unwrap();
+        fs::write(fw_dir.join("test/fw.bin.zst"), fw_zst).unwrap();
+
+        // Mock static zpool, hostid, and cachefile
+        fs::write(zfs_tools.join("zpool"), b"#!/bin/sh\nexit 0\n").unwrap();
+        let hostid_file = dir.join("hostid");
+        fs::write(&hostid_file, b"\x01\x02\x03\x04").unwrap();
+        let cache_file = dir.join("zpool.cache");
+        fs::write(&cache_file, b"ZPOOL_CACHE").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"ELF\0ROOSTER_INIT_FEATURES:lvm,mdraid,zfs;\0").unwrap();
+
+        let out = dir.join("storage.img");
+        let stats = build_image(&BuildOptions {
+            output: out.clone(),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            firmware_dir: Some(fw_dir),
+            zfs_tools_dir: Some(zfs_tools),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                lvm: LvmConfig { enable: true },
+                mdraid: MdraidConfig { enable: true },
+                zfs: ZfsConfig {
+                    enable: true,
+                    pool: Some("rpool".to_string()),
+                    cachefile: Some(cache_file.to_string_lossy().into_owned()),
+                    hostid: Some(hostid_file.to_string_lossy().into_owned()),
+                    force_import: true,
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+
+        assert_eq!(stats.firmware_count, 1);
+        let report = inspect_image(&out).unwrap();
+        let entry_map: std::collections::HashMap<&str, &[u8]> = report
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.data.as_slice()))
+            .collect();
+
+        assert_eq!(
+            entry_map
+                .get("usr/lib/modules/kernel/drivers/md/dm-mod.ko")
+                .copied(),
+            Some(elf_ko.as_slice())
+        );
+        assert!(entry_map.contains_key("usr/lib/modules/kernel/drivers/md/md-mod.ko"));
+        assert!(entry_map.contains_key("usr/lib/modules/kernel/drivers/md/raid1.ko"));
+        assert!(entry_map.contains_key("usr/lib/modules/extra/zfs/spl.ko"));
+        assert!(entry_map.contains_key("usr/lib/modules/extra/zfs/zfs.ko"));
+        assert_eq!(
+            entry_map.get("lib/firmware/test/fw.bin").copied(),
+            Some(&b"FIRMWARE_BLOB"[..])
+        );
+        assert!(entry_map.contains_key("usr/sbin/zpool"));
+        assert_eq!(
+            entry_map.get("etc/hostid").copied(),
+            Some(&b"\x01\x02\x03\x04"[..])
+        );
+        assert_eq!(
+            entry_map.get("etc/zfs/zpool.cache").copied(),
+            Some(&b"ZPOOL_CACHE"[..])
+        );
+
+        let cfg = report.init_config.unwrap();
+        assert!(cfg.lvm.enable);
+        assert!(cfg.mdraid.enable);
+        assert!(cfg.zfs.enable);
+        assert_eq!(cfg.zfs.pool.as_deref(), Some("rpool"));
+        assert_eq!(cfg.zfs.cachefile.as_deref(), Some("/etc/zfs/zpool.cache"));
+        assert_eq!(cfg.zfs.hostid.as_deref(), Some("/etc/hostid"));
+        assert!(cfg.zfs.force_import);
 
         let _ = fs::remove_dir_all(&dir);
     }
