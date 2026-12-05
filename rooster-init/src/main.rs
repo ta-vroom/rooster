@@ -6,6 +6,7 @@ mod log;
 mod luks2;
 mod modules;
 mod p256;
+mod selinux;
 mod switch_root;
 mod syscall;
 mod tpm2;
@@ -110,7 +111,7 @@ fn mount_root(
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
     logger: &Logger,
-) -> io::Result<()> {
+) -> io::Result<libc::c_ulong> {
     let fstype = params
         .rootfstype
         .as_deref()
@@ -173,7 +174,8 @@ fn mount_root(
         Some(fstype),
         flags,
         data.as_deref(),
-    )
+    )?;
+    Ok(flags)
 }
 
 struct TermiosGuard {
@@ -691,7 +693,8 @@ fn run() -> io::Result<()> {
             )
         })?;
 
-    mount_root(&probe, &params, &mut loader, &logger)?;
+    let root_mount_flags = mount_root(&probe, &params, &mut loader, &logger)?;
+    let _ = selinux::relabel_if_needed("/newroot", root_mount_flags, &params, debug, &logger);
 
     let init_args = vec![params.init.clone()];
     logger.info(&format!("switching root to {}", params.init));

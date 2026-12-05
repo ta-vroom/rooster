@@ -34,6 +34,8 @@ pub struct BootParams {
     pub luks_mappings: Vec<LuksMapping>,
     pub luks_tpm2: bool,
     pub luks_fido2: bool,
+    pub selinux: bool,
+    pub selinux_relabel: Option<bool>,
 }
 
 impl Default for BootParams {
@@ -51,6 +53,8 @@ impl Default for BootParams {
             luks_mappings: Vec::new(),
             luks_tpm2: true,
             luks_fido2: true,
+            selinux: true,
+            selinux_relabel: None,
         }
     }
 }
@@ -202,6 +206,13 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             params.debug = true;
             continue;
         }
+        if matches!(
+            token.as_str(),
+            "autorelabel" | "rd.selinux.relabel" | "rooster.selinux.relabel"
+        ) {
+            params.selinux_relabel = Some(true);
+            continue;
+        }
 
         let Some((key, val)) = token.split_once('=') else {
             continue;
@@ -296,6 +307,16 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "rd.luks.fido2" => {
                 if let Some(enabled) = parse_bool_flag(val) {
                     params.luks_fido2 = enabled;
+                }
+            }
+            "selinux" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.selinux = enabled;
+                }
+            }
+            "autorelabel" | "rd.selinux.relabel" | "rooster.selinux.relabel" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.selinux_relabel = Some(enabled);
                 }
             }
             "cryptdevice" => {
@@ -489,5 +510,62 @@ mod tests {
         assert!(!parse_cmdline("rd.luks.fido2=off").luks_fido2);
         assert!(parse_cmdline("rd.luks.fido2=0 rd.luks.fido2=1").luks_fido2);
         assert!(parse_cmdline("rd.luks.fido2=0 rd.luks.fido2=yes").luks_fido2);
+    }
+
+    #[test]
+    fn parse_selinux_flags() {
+        let def = parse_cmdline("root=/dev/vda1");
+        assert!(def.selinux);
+        assert_eq!(def.selinux_relabel, None);
+        assert!(def.module_params.is_empty());
+
+        assert!(!parse_cmdline("selinux=0").selinux);
+        assert!(!parse_cmdline("selinux=false").selinux);
+        assert!(parse_cmdline("selinux=0 selinux=1").selinux);
+        assert!(parse_cmdline("selinux=0 selinux=true").selinux);
+
+        assert_eq!(parse_cmdline("autorelabel").selinux_relabel, Some(true));
+        assert_eq!(parse_cmdline("autorelabel=0").selinux_relabel, Some(false));
+        assert_eq!(parse_cmdline("autorelabel=1").selinux_relabel, Some(true));
+        assert_eq!(
+            parse_cmdline("autorelabel=0 autorelabel=1").selinux_relabel,
+            Some(true)
+        );
+        assert_eq!(
+            parse_cmdline("autorelabel autorelabel=0").selinux_relabel,
+            Some(false)
+        );
+
+        assert_eq!(
+            parse_cmdline("rd.selinux.relabel").selinux_relabel,
+            Some(true)
+        );
+        assert_eq!(
+            parse_cmdline("rd.selinux.relabel=0").selinux_relabel,
+            Some(false)
+        );
+        assert_eq!(
+            parse_cmdline("rd.selinux.relabel=1").selinux_relabel,
+            Some(true)
+        );
+
+        assert_eq!(
+            parse_cmdline("rooster.selinux.relabel").selinux_relabel,
+            Some(true)
+        );
+        assert_eq!(
+            parse_cmdline("rooster.selinux.relabel=0").selinux_relabel,
+            Some(false)
+        );
+        assert_eq!(
+            parse_cmdline("rooster.selinux.relabel=1").selinux_relabel,
+            Some(true)
+        );
+
+        let mixed =
+            parse_cmdline("selinux=0 autorelabel=1 rd.selinux.relabel=0 rooster.selinux.relabel=1");
+        assert!(!mixed.selinux);
+        assert_eq!(mixed.selinux_relabel, Some(true));
+        assert!(mixed.module_params.is_empty());
     }
 }
