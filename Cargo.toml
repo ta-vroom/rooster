@@ -1,5 +1,5 @@
 [workspace]
-members = ["rooster-common", "rooster-init", "rooster-gen"]
+members = ["crates/rooster-common", "crates/rooster-init", "crates/rooster-gen"]
 resolver = "3"
 
 [workspace.package]
@@ -8,7 +8,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-rooster-common = { path = "rooster-common" }
+rooster-common = { path = "crates/rooster-common" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
