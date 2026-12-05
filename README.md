@@ -1,4 +1,4 @@
-# rooster
+# Rooster - A fast Linux initramfs generator and init 
 
 A fast, udev-less Linux initramfs generator and PID 1 `init` binary written in Rust, modeled after [booster](https://github.com/anatol/booster).
 
