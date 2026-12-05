@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const BOOT_PREFIXES: &[&str] = &[
     "kernel/drivers/block/",
@@ -31,6 +32,8 @@ const BOOT_PREFIXES: &[&str] = &[
     "kernel/fs/nls/",
     "kernel/fs/erofs/",
     "kernel/fs/squashfs/",
+    "kernel/fs/zfs/",
+    "extra/zfs/",
     "kernel/crypto/",
     "kernel/arch/x86/crypto/",
     "kernel/lib/crypto/",
@@ -137,11 +140,15 @@ fn resolve_module_recursive(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn select_modules(
     modules_dir: &Path,
     universal: bool,
     include_network: bool,
     include_verity: bool,
+    include_lvm: bool,
+    include_mdraid: bool,
+    include_zfs: bool,
     configured_modules: &[String],
     force_load: &[String],
     host: &HostInfo,
@@ -201,11 +208,45 @@ pub fn select_modules(
                 }
             }
         }
-        if include_verity {
-            for mod_name in ["dm_mod", "dm_verity", "dm_bufio", "sha256_generic"] {
-                if deps_map.contains_key(mod_name) {
-                    seeds.insert(mod_name.to_string());
-                }
+    }
+
+    if include_verity {
+        for mod_name in ["dm_mod", "dm_verity", "dm_bufio", "sha256_generic"] {
+            if deps_map.contains_key(mod_name) {
+                seeds.insert(mod_name.to_string());
+            }
+        }
+    }
+
+    if include_lvm {
+        for mod_name in [
+            "dm_mod",
+            "dm_mirror",
+            "dm_snapshot",
+            "dm_thin_pool",
+            "dm_bufio",
+        ] {
+            if deps_map.contains_key(mod_name) {
+                seeds.insert(mod_name.to_string());
+            }
+        }
+    }
+
+    if include_mdraid {
+        for mod_name in ["md_mod", "linear", "raid0", "raid1", "raid456", "raid10"] {
+            if deps_map.contains_key(mod_name) {
+                seeds.insert(mod_name.to_string());
+            }
+        }
+    }
+
+    if include_zfs
+        || host.loaded_modules.contains("zfs")
+        || host.root_fstype.as_deref() == Some("zfs")
+    {
+        for mod_name in ["zfs", "spl"] {
+            if deps_map.contains_key(mod_name) {
+                seeds.insert(mod_name.to_string());
             }
         }
     }
@@ -315,6 +356,28 @@ pub fn select_modules(
     })
 }
 
+pub fn decompress_xz_file(path: &Path) -> io::Result<Vec<u8>> {
+    let output = match Command::new("xz").args(["-dc", "--"]).arg(path).output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Command::new("unxz").args(["-c", "--"]).arg(path).output()?
+        }
+        Err(e) => return Err(e),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "failed to decompress xz file {}: {}",
+                path.display(),
+                stderr.trim()
+            ),
+        ));
+    }
+    Ok(output.stdout)
+}
+
 pub fn read_decompressed_module(path: &Path) -> io::Result<Vec<u8>> {
     let name = path
         .file_name()
@@ -331,13 +394,7 @@ pub fn read_decompressed_module(path: &Path) -> io::Result<Vec<u8>> {
         let file = File::open(path)?;
         zstd::stream::decode_all(file)
     } else if name.ends_with(".xz") {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "unsupported .xz compressed module {} (recompress modules with zstd/gzip or provide uncompressed .ko)",
-                path.display()
-            ),
-        ))
+        decompress_xz_file(path)
     } else {
         fs::read(path)
     }

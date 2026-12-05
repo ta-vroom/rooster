@@ -10,6 +10,7 @@ pub enum RootSpec {
     Label(String),
     PartLabel(String),
     MajorMinor(u32, u32),
+    Zfs(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +85,13 @@ pub struct BootParams {
     pub ssh_port: Option<u16>,
     pub verity: VerityParams,
     pub ab: AbParams,
+    pub lvm_enabled: bool,
+    pub lvm_vgs: Vec<String>,
+    pub lvm_lvs: Vec<String>,
+    pub md_enabled: bool,
+    pub md_uuids: Vec<String>,
+    pub zfs_enabled: bool,
+    pub zfs_force: bool,
 }
 
 impl Default for BootParams {
@@ -109,6 +117,13 @@ impl Default for BootParams {
             ssh_port: None,
             verity: VerityParams::default(),
             ab: AbParams::default(),
+            lvm_enabled: true,
+            lvm_vgs: Vec::new(),
+            lvm_lvs: Vec::new(),
+            md_enabled: true,
+            md_uuids: Vec::new(),
+            zfs_enabled: true,
+            zfs_force: false,
         }
     }
 }
@@ -164,6 +179,15 @@ pub fn parse_root_spec(val: &str) -> Option<RootSpec> {
     }
     if let Some(l) = val.strip_prefix("PARTLABEL=") {
         return Some(RootSpec::PartLabel(l.to_string()));
+    }
+    if let Some(ds) = val
+        .strip_prefix("ZFS=")
+        .or_else(|| val.strip_prefix("zfs:"))
+    {
+        if ds.is_empty() {
+            return None;
+        }
+        return Some(RootSpec::Zfs(ds.to_string()));
     }
     if !val.starts_with('/') {
         if let Some((maj, min)) = val.split_once(':')
@@ -471,6 +495,10 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             params.ssh_enabled = Some(true);
             continue;
         }
+        if token == "zfs_force" || token == "rd.zfs.force" {
+            params.zfs_force = true;
+            continue;
+        }
 
         let Some((key, val)) = token.split_once('=') else {
             continue;
@@ -664,6 +692,42 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "rooster.slot.b.roothash" => {
                 if !val.is_empty() {
                     params.ab.slot_b_roothash = Some(val.to_string());
+                }
+            }
+            "rd.lvm" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.lvm_enabled = enabled;
+                }
+            }
+            "rd.lvm.vg" => {
+                if !val.is_empty() {
+                    params.lvm_vgs.push(val.to_string());
+                }
+            }
+            "rd.lvm.lv" => {
+                if !val.is_empty() {
+                    params.lvm_lvs.push(val.to_string());
+                }
+            }
+            "rd.md" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.md_enabled = enabled;
+                }
+            }
+            "rd.md.conf" => {}
+            "rd.md.uuid" => {
+                if !val.is_empty() {
+                    params.md_uuids.push(val.to_string());
+                }
+            }
+            "rd.zfs" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.zfs_enabled = enabled;
+                }
+            }
+            "zfs_force" | "rd.zfs.force" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.zfs_force = enabled;
                 }
             }
             "cryptdevice" => {
@@ -1043,5 +1107,35 @@ mod tests {
         assert_eq!(p3.ab.slot, Some(Slot::A));
         assert_eq!(p3.verity.hash_offset, Some(4096));
         assert_eq!(p3.verity.enabled, Some(false));
+    }
+
+    #[test]
+    fn parse_lvm_md_zfs_params() {
+        let def = parse_cmdline("root=/dev/vda1");
+        assert!(def.lvm_enabled);
+        assert!(def.md_enabled);
+        assert!(def.zfs_enabled);
+        assert!(!def.zfs_force);
+
+        let p = parse_cmdline(
+            "root=ZFS=rpool/ROOT/default rd.lvm=0 rd.lvm.vg=vg0 rd.lvm.lv=vg0/root rd.md=0 rd.md.conf=0 rd.md.uuid=11112222:33334444:55556666:77778888 rd.zfs=0 zfs_force=1",
+        );
+        assert_eq!(
+            p.root,
+            Some(RootSpec::Zfs("rpool/ROOT/default".to_string()))
+        );
+        assert!(!p.lvm_enabled);
+        assert_eq!(p.lvm_vgs, vec!["vg0"]);
+        assert_eq!(p.lvm_lvs, vec!["vg0/root"]);
+        assert!(!p.md_enabled);
+        assert_eq!(p.md_uuids, vec!["11112222:33334444:55556666:77778888"]);
+        assert!(!p.zfs_enabled);
+        assert!(p.zfs_force);
+        assert!(p.module_params.is_empty());
+
+        let p2 = parse_cmdline("root=zfs:AUTO zfs_force rd.zfs.force=0 rd.zfs.force=1");
+        assert_eq!(p2.root, Some(RootSpec::Zfs("AUTO".to_string())));
+        assert!(p2.zfs_force);
+        assert!(p2.module_params.is_empty());
     }
 }

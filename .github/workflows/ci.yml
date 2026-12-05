@@ -47,7 +47,11 @@ jobs:
             verity \
             ab \
             verity,ab \
-            selinux
+            selinux \
+            lvm \
+            mdraid \
+            zfs \
+            lvm,mdraid,zfs
           do
             cargo clippy -p rooster-init --all-targets --no-default-features --features "$features" -- -D warnings
           done

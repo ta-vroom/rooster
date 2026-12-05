@@ -116,6 +116,7 @@ fn query_block_size_bytes(dev_path: &Path) -> io::Result<u64> {
     Ok(size_bytes)
 }
 
+#[cfg(any(feature = "luks2", feature = "verity"))]
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -526,6 +527,167 @@ pub fn activate_verity_device(
     Ok((mapper_path, dm_node_name))
 }
 
+#[cfg(feature = "lvm")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmTarget {
+    pub sector_start: u64,
+    pub length: u64,
+    pub target_type: String,
+    pub params: String,
+}
+
+#[cfg(feature = "lvm")]
+pub fn build_multi_target_load_buffer(name: &str, targets: &[DmTarget]) -> io::Result<Vec<u8>> {
+    if targets.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot build DM table with zero targets",
+        ));
+    }
+
+    let hdr_size = std::mem::size_of::<DmIoctl>();
+    let spec_size = std::mem::size_of::<DmTargetSpec>();
+
+    let mut entry_sizes = Vec::with_capacity(targets.len());
+    let mut payload_bytes = 0usize;
+    for t in targets {
+        let entry_len = (spec_size + t.params.len() + 1 + 7) & !7;
+        entry_sizes.push(entry_len);
+        payload_bytes += entry_len;
+    }
+
+    let total_aligned = (hdr_size + payload_bytes + 7) & !7;
+    let buf_len = total_aligned.max(4096);
+
+    let mut load_hdr = DmIoctl {
+        data_size: buf_len as u32,
+        data_start: hdr_size as u32,
+        target_count: targets.len() as u32,
+        ..DmIoctl::default()
+    };
+    copy_cstr_field(&mut load_hdr.name, name)?;
+
+    let mut load_buf = vec![0u8; buf_len];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&load_hdr as *const DmIoctl) as *const u8,
+            load_buf.as_mut_ptr(),
+            hdr_size,
+        );
+    }
+
+    let mut cursor = hdr_size;
+    for (idx, (t, &entry_len)) in targets.iter().zip(entry_sizes.iter()).enumerate() {
+        let next = if idx + 1 < targets.len() {
+            entry_len as u32
+        } else {
+            0
+        };
+        let mut spec = DmTargetSpec {
+            sector_start: t.sector_start,
+            length: t.length,
+            status: 0,
+            next,
+            target_type: [0u8; 16],
+        };
+        copy_cstr_field(&mut spec.target_type, &t.target_type)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&spec as *const DmTargetSpec) as *const u8,
+                load_buf.as_mut_ptr().add(cursor),
+                spec_size,
+            );
+        }
+        let param_start = cursor + spec_size;
+        load_buf[param_start..param_start + t.params.len()].copy_from_slice(t.params.as_bytes());
+        load_buf[param_start + t.params.len()] = 0;
+        cursor += entry_len;
+    }
+
+    Ok(load_buf)
+}
+
+#[cfg(feature = "lvm")]
+pub fn activate_dm_targets(
+    name: &str,
+    dm_uuid: &str,
+    targets: &[DmTarget],
+) -> io::Result<(PathBuf, String)> {
+    let ctrl = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/mapper/control")?;
+    let ctrl_fd = ctrl.as_raw_fd();
+
+    let hdr_size = std::mem::size_of::<DmIoctl>();
+    let mut create_hdr = DmIoctl::default();
+    copy_cstr_field(&mut create_hdr.name, name)?;
+    copy_cstr_field(&mut create_hdr.uuid, dm_uuid)?;
+
+    let mut create_buf = vec![0u8; hdr_size];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&create_hdr as *const DmIoctl) as *const u8,
+            create_buf.as_mut_ptr(),
+            hdr_size,
+        );
+    }
+    dm_ioctl_call(ctrl_fd, DM_DEV_CREATE, &mut create_buf)?;
+
+    let created_hdr: DmIoctl =
+        unsafe { std::ptr::read_unaligned(create_buf.as_ptr() as *const DmIoctl) };
+    let minor = libc::minor(created_hdr.dev as libc::dev_t);
+
+    let res = (|| -> io::Result<()> {
+        let mut load_buf = build_multi_target_load_buffer(name, targets)?;
+        dm_ioctl_call(ctrl_fd, DM_TABLE_LOAD, &mut load_buf)?;
+
+        let mut resume_hdr = DmIoctl {
+            flags: 0,
+            ..DmIoctl::default()
+        };
+        copy_cstr_field(&mut resume_hdr.name, name)?;
+        let mut resume_buf = vec![0u8; hdr_size];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&resume_hdr as *const DmIoctl) as *const u8,
+                resume_buf.as_mut_ptr(),
+                hdr_size,
+            );
+        }
+        dm_ioctl_call(ctrl_fd, DM_DEV_SUSPEND, &mut resume_buf)?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        dm_dev_remove(ctrl_fd, name);
+        return Err(e);
+    }
+
+    let dm_node_name = format!("dm-{minor}");
+    let dm_node = PathBuf::from(format!("/dev/{dm_node_name}"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !dm_node.exists() {
+        if Instant::now() >= deadline {
+            dm_dev_remove(ctrl_fd, name);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out waiting for {}", dm_node.display()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    fs::create_dir_all("/dev/mapper")?;
+    let mapper_path = PathBuf::from(format!("/dev/mapper/{name}"));
+    if mapper_path.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&mapper_path);
+    }
+    symlink(&dm_node, &mapper_path)?;
+
+    Ok((mapper_path, dm_node_name))
+}
+
 #[cfg(feature = "verity")]
 pub fn remove_dm_device(name: &str) {
     if let Ok(ctrl) = OpenOptions::new()
@@ -627,5 +789,53 @@ mod tests {
             ),
             "1 8:2 8:3 4096 4096 4096 2 sha256 deadbeef - 2 ignore_corruption check_at_most_once"
         );
+    }
+
+    #[cfg(feature = "lvm")]
+    #[test]
+    fn builds_multi_target_dm_table_buffer_layout() {
+        let targets = vec![
+            DmTarget {
+                sector_start: 0,
+                length: 2048,
+                target_type: "linear".to_string(),
+                params: "8:2 2048".to_string(),
+            },
+            DmTarget {
+                sector_start: 2048,
+                length: 4096,
+                target_type: "striped".to_string(),
+                params: "2 128 8:2 4096 8:3 2048".to_string(),
+            },
+        ];
+
+        let buf = build_multi_target_load_buffer("vg0-root", &targets).unwrap();
+        assert!(buf.len() >= 4096);
+
+        let hdr: DmIoctl = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const DmIoctl) };
+        assert_eq!(hdr.target_count, 2);
+        assert_eq!(hdr.data_start as usize, std::mem::size_of::<DmIoctl>());
+        assert_eq!(hdr.data_size as usize, buf.len());
+
+        let s0_off = hdr.data_start as usize;
+        let s0: DmTargetSpec =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(s0_off) as *const DmTargetSpec) };
+        assert_eq!(s0.sector_start, 0);
+        assert_eq!(s0.length, 2048);
+        assert!(s0.next > 0);
+        assert_eq!(s0.next % 8, 0);
+        assert!(s0.target_type.starts_with(b"linear\0"));
+        let p0_start = s0_off + std::mem::size_of::<DmTargetSpec>();
+        assert_eq!(&buf[p0_start..p0_start + 9], b"8:2 2048\0");
+
+        let s1_off = s0_off + s0.next as usize;
+        let s1: DmTargetSpec =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(s1_off) as *const DmTargetSpec) };
+        assert_eq!(s1.sector_start, 2048);
+        assert_eq!(s1.length, 4096);
+        assert_eq!(s1.next, 0);
+        assert!(s1.target_type.starts_with(b"striped\0"));
+        let p1_start = s1_off + std::mem::size_of::<DmTargetSpec>();
+        assert_eq!(&buf[p1_start..p1_start + 24], b"2 128 8:2 4096 8:3 2048\0");
     }
 }
