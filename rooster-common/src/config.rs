@@ -40,6 +40,65 @@ fn default_mount_timeout_secs() -> u64 {
     10
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_network_timeout_secs() -> u64 {
+    15
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub enable: bool,
+    #[serde(default = "default_true")]
+    pub dhcp: bool,
+    pub interface: Option<String>,
+    pub static_ip: Option<String>,
+    pub gateway: Option<String>,
+    #[serde(default = "default_network_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            dhcp: default_true(),
+            interface: None,
+            static_ip: None,
+            gateway: None,
+            timeout_secs: default_network_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConfig {
+    pub enable: bool,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub authorized_keys: Option<String>,
+    pub host_key: Option<String>,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            port: default_ssh_port(),
+            authorized_keys: None,
+            host_key: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InitConfig {
@@ -47,6 +106,8 @@ pub struct InitConfig {
     pub builtin_modules: Vec<String>,
     pub mount_timeout_secs: u64,
     pub debug: bool,
+    pub network: NetworkConfig,
+    pub ssh: SshConfig,
 }
 
 impl Default for InitConfig {
@@ -56,6 +117,8 @@ impl Default for InitConfig {
             builtin_modules: Vec::new(),
             mount_timeout_secs: default_mount_timeout_secs(),
             debug: false,
+            network: NetworkConfig::default(),
+            ssh: SshConfig::default(),
         }
     }
 }
@@ -70,6 +133,8 @@ pub struct GeneratorConfig {
     pub mount_timeout_secs: u64,
     pub extra_files: Vec<String>,
     pub debug: bool,
+    pub network: NetworkConfig,
+    pub ssh: SshConfig,
 }
 
 impl Default for GeneratorConfig {
@@ -82,6 +147,8 @@ impl Default for GeneratorConfig {
             mount_timeout_secs: default_mount_timeout_secs(),
             extra_files: Vec::new(),
             debug: false,
+            network: NetworkConfig::default(),
+            ssh: SshConfig::default(),
         }
     }
 }
@@ -106,5 +173,36 @@ mod tests {
         assert!(!cfg.debug);
         assert!(cfg.modules_force_load.is_empty());
         assert!(cfg.builtin_modules.is_empty());
+        assert!(!cfg.network.enable);
+        assert!(cfg.network.dhcp);
+        assert_eq!(cfg.network.timeout_secs, 15);
+        assert!(!cfg.ssh.enable);
+        assert_eq!(cfg.ssh.port, 22);
+        assert!(cfg.ssh.authorized_keys.is_none());
+        assert!(cfg.ssh.host_key.is_none());
+    }
+
+    #[test]
+    fn network_and_ssh_config_roundtrip() {
+        let cfg = GeneratorConfig {
+            network: NetworkConfig {
+                enable: true,
+                dhcp: false,
+                interface: Some("eth0".to_string()),
+                static_ip: Some("10.0.2.15/24".to_string()),
+                gateway: Some("10.0.2.2".to_string()),
+                timeout_secs: 20,
+            },
+            ssh: SshConfig {
+                enable: true,
+                port: 2222,
+                authorized_keys: Some("/etc/rooster/authorized_keys".to_string()),
+                host_key: Some("/etc/rooster/ssh_host_key".to_string()),
+            },
+            ..GeneratorConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
     }
 }

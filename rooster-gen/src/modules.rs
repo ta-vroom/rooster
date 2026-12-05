@@ -37,6 +37,17 @@ const BOOT_PREFIXES: &[&str] = &[
     "kernel/lib/crc",
 ];
 
+const NET_PREFIXES: &[&str] = &[
+    "kernel/drivers/net/virtio_net",
+    "kernel/drivers/net/ethernet/",
+    "kernel/drivers/net/phy/",
+    "kernel/drivers/net/mdio/",
+    "kernel/drivers/net/pcs/",
+    "kernel/drivers/net/net_failover",
+    "kernel/net/packet/",
+    "kernel/net/core/failover",
+];
+
 #[derive(Debug, Clone)]
 pub struct SelectedModule {
     pub src_rel_path: String,
@@ -52,8 +63,9 @@ pub struct ModuleSelection {
     pub modules_softdep: String,
 }
 
-fn is_boot_relevant_path(path: &str) -> bool {
+fn is_boot_relevant_path(path: &str, include_network: bool) -> bool {
     BOOT_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+        || (include_network && NET_PREFIXES.iter().any(|prefix| path.starts_with(prefix)))
 }
 
 fn resolve_module_recursive(
@@ -128,6 +140,7 @@ fn resolve_module_recursive(
 pub fn select_modules(
     modules_dir: &Path,
     universal: bool,
+    include_network: bool,
     configured_modules: &[String],
     force_load: &[String],
     host: &HostInfo,
@@ -159,14 +172,14 @@ pub fn select_modules(
 
     if universal {
         for (mod_name, entry) in &deps_map {
-            if is_boot_relevant_path(&entry.path) {
+            if is_boot_relevant_path(&entry.path, include_network) {
                 seeds.insert(mod_name.clone());
             }
         }
     } else {
         for loaded in &host.loaded_modules {
             if let Some(entry) = deps_map.get(loaded) {
-                if is_boot_relevant_path(&entry.path) {
+                if is_boot_relevant_path(&entry.path, include_network) {
                     seeds.insert(loaded.clone());
                 }
             }
@@ -180,7 +193,9 @@ pub fn select_modules(
         for modalias in &host.modaliases {
             for (pattern, mod_name) in &aliases {
                 if let Some(entry) = deps_map.get(mod_name) {
-                    if is_boot_relevant_path(&entry.path) && glob_match(pattern, modalias) {
+                    if is_boot_relevant_path(&entry.path, include_network)
+                        && glob_match(pattern, modalias)
+                    {
                         seeds.insert(mod_name.clone());
                     }
                 }

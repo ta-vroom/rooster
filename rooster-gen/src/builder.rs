@@ -110,10 +110,13 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         )
     })?;
 
+    let network_enabled = opts.config.network.enable || opts.config.ssh.enable;
+
     let host = detect_host_info();
     let selection = select_modules(
         &modules_dir,
         opts.config.universal,
+        network_enabled,
         &opts.config.modules,
         &opts.config.modules_force_load,
         &host,
@@ -143,11 +146,44 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         writer.add_file("init", 0o755, &init_data)?;
         entry_count += 1;
 
+        let mut init_network = opts.config.network.clone();
+        init_network.enable = network_enabled;
+
+        let mut init_ssh = opts.config.ssh.clone();
+        if let Some(ref auth_path) = opts.config.ssh.authorized_keys {
+            let data = fs::read(auth_path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to read SSH authorized_keys {auth_path}: {e}"),
+                )
+            })?;
+            let archive_path = "etc/rooster/authorized_keys";
+            ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, archive_path)?;
+            writer.add_file(archive_path, 0o600, &data)?;
+            entry_count += 1;
+            init_ssh.authorized_keys = Some(format!("/{archive_path}"));
+        }
+        if let Some(ref host_key_path) = opts.config.ssh.host_key {
+            let data = fs::read(host_key_path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to read SSH host_key {host_key_path}: {e}"),
+                )
+            })?;
+            let archive_path = "etc/rooster/ssh_host_key";
+            ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, archive_path)?;
+            writer.add_file(archive_path, 0o600, &data)?;
+            entry_count += 1;
+            init_ssh.host_key = Some(format!("/{archive_path}"));
+        }
+
         let init_cfg = InitConfig {
             modules_force_load: opts.config.modules_force_load.clone(),
             builtin_modules: selection.builtin_modules.clone(),
             mount_timeout_secs: opts.config.mount_timeout_secs,
             debug: opts.config.debug,
+            network: init_network,
+            ssh: init_ssh,
         };
         let init_cfg_json = serde_json::to_vec_pretty(&init_cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -345,6 +381,8 @@ kernel/drivers/nvme/host/nvme.ko.zst:
                     mount_timeout_secs: 15,
                     extra_files: vec![format!("{}:etc/hello.txt", extra_src.display())],
                     debug: true,
+                    network: Default::default(),
+                    ssh: Default::default(),
                 },
             };
 
@@ -363,6 +401,134 @@ kernel/drivers/nvme/host/nvme.ko.zst:
             assert!(names.contains(&"usr/lib/modules/kernel/fs/ext4/ext4.ko"));
             assert!(names.contains(&"usr/lib/modules/kernel/drivers/nvme/host/nvme.ko"));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_includes_network_modules_and_ssh_keys() {
+        use rooster_common::config::{NetworkConfig, SshConfig};
+
+        let dir = make_temp_dir("net_ssh");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(mod_dir.join("kernel/drivers/net/ethernet/intel")).unwrap();
+        fs::create_dir_all(mod_dir.join("kernel/net/packet")).unwrap();
+        fs::create_dir_all(mod_dir.join("kernel/drivers/nvme/host")).unwrap();
+
+        fs::write(
+            mod_dir.join("kernel/drivers/net/ethernet/intel/e1000.ko"),
+            b"ELF_E1000",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("kernel/net/packet/af_packet.ko"),
+            b"ELF_AF_PACKET",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("kernel/drivers/nvme/host/nvme.ko"),
+            b"ELF_NVME",
+        )
+        .unwrap();
+
+        fs::write(
+            mod_dir.join("modules.dep"),
+            "\
+kernel/drivers/net/ethernet/intel/e1000.ko:
+kernel/net/packet/af_packet.ko:
+kernel/drivers/nvme/host/nvme.ko:
+",
+        )
+        .unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"MOCK_INIT_BINARY").unwrap();
+
+        let auth_keys = dir.join("authorized_keys");
+        fs::write(
+            &auth_keys,
+            b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@host\n",
+        )
+        .unwrap();
+
+        let host_key = dir.join("ssh_host_ed25519_key");
+        fs::write(
+            &host_key,
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+
+        // First without network enabled: network modules should NOT be included under universal.
+        let out_no_net = dir.join("no_net.img");
+        build_image(&BuildOptions {
+            output: out_no_net.clone(),
+            init_bin: init_bin.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                universal: true,
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+        let report_no_net = inspect_image(&out_no_net).unwrap();
+        let names_no_net: Vec<&str> = report_no_net
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(
+            !names_no_net.contains(&"usr/lib/modules/kernel/drivers/net/ethernet/intel/e1000.ko")
+        );
+        assert!(!names_no_net.contains(&"usr/lib/modules/kernel/net/packet/af_packet.ko"));
+
+        // With SSH enabled: network modules and SSH keys should be bundled.
+        let out_ssh = dir.join("with_ssh.img");
+        build_image(&BuildOptions {
+            output: out_ssh.clone(),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            config: GeneratorConfig {
+                compression: Compression::None,
+                universal: true,
+                network: NetworkConfig {
+                    enable: false,
+                    ..NetworkConfig::default()
+                },
+                ssh: SshConfig {
+                    enable: true,
+                    port: 2222,
+                    authorized_keys: Some(auth_keys.to_string_lossy().into_owned()),
+                    host_key: Some(host_key.to_string_lossy().into_owned()),
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+        let report_ssh = inspect_image(&out_ssh).unwrap();
+        let cfg = report_ssh.init_config.unwrap();
+        assert!(cfg.network.enable);
+        assert!(cfg.ssh.enable);
+        assert_eq!(cfg.ssh.port, 2222);
+        assert_eq!(
+            cfg.ssh.authorized_keys.as_deref(),
+            Some("/etc/rooster/authorized_keys")
+        );
+        assert_eq!(
+            cfg.ssh.host_key.as_deref(),
+            Some("/etc/rooster/ssh_host_key")
+        );
+
+        let names_ssh: Vec<&str> = report_ssh.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names_ssh.contains(&"usr/lib/modules/kernel/drivers/net/ethernet/intel/e1000.ko"));
+        assert!(names_ssh.contains(&"usr/lib/modules/kernel/net/packet/af_packet.ko"));
+        assert!(names_ssh.contains(&"etc/rooster/authorized_keys"));
+        assert!(names_ssh.contains(&"etc/rooster/ssh_host_key"));
 
         let _ = fs::remove_dir_all(&dir);
     }

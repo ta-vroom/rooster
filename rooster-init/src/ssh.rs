@@ -1,0 +1,2086 @@
+//! Minimal pure-Rust SSH-2.0 server for remote LUKS2 volume unlocking.
+//!
+//! Supported algorithms:
+//! - KEX: `ecdh-sha2-nistp256`
+//! - Host keys / UserAuth public keys: `ssh-ed25519`, `ecdsa-sha2-nistp256`
+//! - Ciphers: `aes256-ctr`, `aes128-ctr`
+//! - MACs: `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-256`
+
+use crate::ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
+use crate::log::Logger;
+use crate::p256::{ecdsa_sign, ecdsa_verify, SecretKey as P256SecretKey};
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
+use aes::{Aes128, Aes256};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use zeroize::{Zeroize, Zeroizing};
+
+const SERVER_BANNER: &str = "SSH-2.0-rooster_0.1";
+
+const SSH_MSG_DISCONNECT: u8 = 1;
+const SSH_MSG_IGNORE: u8 = 2;
+const SSH_MSG_UNIMPLEMENTED: u8 = 3;
+const SSH_MSG_DEBUG: u8 = 4;
+const SSH_MSG_SERVICE_REQUEST: u8 = 5;
+const SSH_MSG_SERVICE_ACCEPT: u8 = 6;
+const SSH_MSG_KEXINIT: u8 = 20;
+const SSH_MSG_NEWKEYS: u8 = 21;
+const SSH_MSG_KEX_ECDH_INIT: u8 = 30;
+const SSH_MSG_KEX_ECDH_REPLY: u8 = 31;
+const SSH_MSG_USERAUTH_REQUEST: u8 = 50;
+const SSH_MSG_USERAUTH_FAILURE: u8 = 51;
+const SSH_MSG_USERAUTH_SUCCESS: u8 = 52;
+const SSH_MSG_USERAUTH_PK_OK: u8 = 60;
+const SSH_MSG_GLOBAL_REQUEST: u8 = 80;
+const SSH_MSG_REQUEST_FAILURE: u8 = 82;
+const SSH_MSG_CHANNEL_OPEN: u8 = 90;
+const SSH_MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91;
+const SSH_MSG_CHANNEL_OPEN_FAILURE: u8 = 92;
+const SSH_MSG_CHANNEL_WINDOW_ADJUST: u8 = 93;
+const SSH_MSG_CHANNEL_DATA: u8 = 94;
+const SSH_MSG_CHANNEL_EOF: u8 = 96;
+const SSH_MSG_CHANNEL_CLOSE: u8 = 97;
+const SSH_MSG_CHANNEL_REQUEST: u8 = 98;
+const SSH_MSG_CHANNEL_SUCCESS: u8 = 99;
+const SSH_MSG_CHANNEL_FAILURE: u8 = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizedKey {
+    Ed25519 {
+        pubkey: [u8; 32],
+        blob: Vec<u8>,
+    },
+    EcdsaP256 {
+        pub_point: Vec<u8>, // 65 bytes 0x04 || x || y
+        blob: Vec<u8>,
+    },
+}
+
+impl AuthorizedKey {
+    fn algorithm_name(&self) -> &'static str {
+        match self {
+            AuthorizedKey::Ed25519 { .. } => "ssh-ed25519",
+            AuthorizedKey::EcdsaP256 { .. } => "ecdsa-sha2-nistp256",
+        }
+    }
+
+    fn key_blob(&self) -> &[u8] {
+        match self {
+            AuthorizedKey::Ed25519 { blob, .. } | AuthorizedKey::EcdsaP256 { blob, .. } => blob,
+        }
+    }
+}
+
+pub enum HostKey {
+    Ed25519 {
+        seed: Zeroizing<[u8; 32]>,
+        blob: Vec<u8>,
+    },
+    EcdsaP256 {
+        priv_scalar: Zeroizing<[u8; 32]>,
+        blob: Vec<u8>,
+    },
+}
+
+impl HostKey {
+    pub fn generate_ephemeral_ed25519() -> io::Result<Self> {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        let mut f = fs::File::open("/dev/urandom")?;
+        f.read_exact(&mut *seed)?;
+        Ok(Self::from_ed25519_seed(*seed))
+    }
+
+    pub fn from_ed25519_seed(seed_bytes: [u8; 32]) -> Self {
+        let seed = Zeroizing::new(seed_bytes);
+        let pubkey = ed25519_public_key(&seed);
+        let mut blob = Vec::new();
+        write_ssh_string(&mut blob, b"ssh-ed25519");
+        write_ssh_string(&mut blob, &pubkey);
+        Self::Ed25519 { seed, blob }
+    }
+
+    pub fn from_ecdsa_p256_scalar(priv_bytes: [u8; 32]) -> io::Result<Self> {
+        let sk = P256SecretKey::from_bytes(&priv_bytes)?;
+        let (px, py) = sk.public_key()?;
+        let mut pub_point = Vec::with_capacity(65);
+        pub_point.push(0x04);
+        pub_point.extend_from_slice(&px);
+        pub_point.extend_from_slice(&py);
+
+        let mut blob = Vec::new();
+        write_ssh_string(&mut blob, b"ecdsa-sha2-nistp256");
+        write_ssh_string(&mut blob, b"nistp256");
+        write_ssh_string(&mut blob, &pub_point);
+        Ok(Self::EcdsaP256 {
+            priv_scalar: Zeroizing::new(priv_bytes),
+            blob,
+        })
+    }
+
+    pub fn algorithm_name(&self) -> &'static str {
+        match self {
+            HostKey::Ed25519 { .. } => "ssh-ed25519",
+            HostKey::EcdsaP256 { .. } => "ecdsa-sha2-nistp256",
+        }
+    }
+
+    pub fn public_key_blob(&self) -> &[u8] {
+        match self {
+            HostKey::Ed25519 { blob, .. } | HostKey::EcdsaP256 { blob, .. } => blob,
+        }
+    }
+
+    pub fn fingerprint_sha256(&self) -> String {
+        let digest = Sha256::digest(self.public_key_blob());
+        let b64 = BASE64.encode(digest);
+        format!("SHA256:{}", b64.trim_end_matches('='))
+    }
+
+    fn sign_ssh(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        match self {
+            HostKey::Ed25519 { seed, .. } => {
+                let sig = ed25519_sign(seed, data);
+                write_ssh_string(&mut out, b"ssh-ed25519");
+                write_ssh_string(&mut out, &sig);
+            }
+            HostKey::EcdsaP256 { priv_scalar, .. } => {
+                let digest: [u8; 32] = Sha256::digest(data).into();
+                let (r, s) = ecdsa_sign(priv_scalar, &digest)?;
+                let mut rs_blob = Vec::new();
+                write_mpint(&mut rs_blob, &r);
+                write_mpint(&mut rs_blob, &s);
+                write_ssh_string(&mut out, b"ecdsa-sha2-nistp256");
+                write_ssh_string(&mut out, &rs_blob);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn write_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_be_bytes());
+}
+
+fn write_ssh_string(buf: &mut Vec<u8>, data: &[u8]) {
+    write_u32(buf, data.len() as u32);
+    buf.extend_from_slice(data);
+}
+
+fn write_name_list(buf: &mut Vec<u8>, s: &str) {
+    write_ssh_string(buf, s.as_bytes());
+}
+
+/// Encodes an unsigned big-endian integer as an RFC 4251 `mpint`.
+pub fn encode_mpint(unsigned_be: &[u8]) -> Vec<u8> {
+    let first_nonzero = unsigned_be
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(unsigned_be.len());
+    let trimmed = &unsigned_be[first_nonzero..];
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(trimmed.len() + 1);
+    if (trimmed[0] & 0x80) != 0 {
+        out.push(0x00);
+    }
+    out.extend_from_slice(trimmed);
+    out
+}
+
+fn write_mpint(buf: &mut Vec<u8>, unsigned_be: &[u8]) {
+    let encoded = encode_mpint(unsigned_be);
+    write_ssh_string(buf, &encoded);
+}
+
+struct WireReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> io::Result<u8> {
+        if self.pos >= self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ssh u8",
+            ));
+        }
+        let v = self.buf[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+
+    fn read_bool(&mut self) -> io::Result<bool> {
+        Ok(self.read_u8()? != 0)
+    }
+
+    fn read_u32(&mut self) -> io::Result<u32> {
+        if self.pos + 4 > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ssh u32",
+            ));
+        }
+        let v = u32::from_be_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn read_bytes(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.pos + n > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ssh bytes",
+            ));
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn read_string(&mut self) -> io::Result<&'a [u8]> {
+        let len = self.read_u32()? as usize;
+        self.read_bytes(len)
+    }
+
+    fn read_str(&mut self) -> io::Result<&'a str> {
+        let bytes = self.read_string()?;
+        std::str::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8 in ssh string"))
+    }
+}
+
+fn tokenize_authorized_key_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut in_tok = false;
+
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            in_tok = true;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            } else {
+                cur.push(ch);
+            }
+            in_tok = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+            in_tok = true;
+        } else if ch.is_whitespace() {
+            if in_tok {
+                tokens.push(std::mem::take(&mut cur));
+                in_tok = false;
+            }
+        } else {
+            cur.push(ch);
+            in_tok = true;
+        }
+    }
+    if in_tok {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+pub fn parse_authorized_keys(contents: &str) -> Vec<AuthorizedKey> {
+    let mut keys = Vec::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens = tokenize_authorized_key_line(line);
+        let Some(pos) = tokens
+            .iter()
+            .position(|t| t == "ssh-ed25519" || t == "ecdsa-sha2-nistp256")
+        else {
+            continue;
+        };
+        let key_type = &tokens[pos];
+        let Some(b64) = tokens.get(pos + 1) else {
+            continue;
+        };
+        let Ok(blob) = BASE64.decode(b64.as_bytes()) else {
+            continue;
+        };
+
+        let mut r = WireReader::new(&blob);
+        let Ok(blob_type) = r.read_str() else {
+            continue;
+        };
+        if blob_type != key_type {
+            continue;
+        }
+
+        if key_type == "ssh-ed25519" {
+            if let Ok(pk) = r.read_string() {
+                if let Ok(pk_arr) = <[u8; 32]>::try_from(pk) {
+                    keys.push(AuthorizedKey::Ed25519 {
+                        pubkey: pk_arr,
+                        blob,
+                    });
+                }
+            }
+        } else if key_type == "ecdsa-sha2-nistp256" {
+            if let (Ok(curve), Ok(point)) = (r.read_str(), r.read_string()) {
+                if curve == "nistp256" && point.len() == 65 && point[0] == 0x04 {
+                    keys.push(AuthorizedKey::EcdsaP256 {
+                        pub_point: point.to_vec(),
+                        blob,
+                    });
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Parses an unencrypted OpenSSH private key (`-----BEGIN OPENSSH PRIVATE KEY-----`).
+pub fn parse_openssh_private_key(pem: &str) -> io::Result<HostKey> {
+    let mut in_body = false;
+    let mut b64 = String::new();
+    for raw_line in pem.lines() {
+        let line = raw_line.trim();
+        if line == "-----BEGIN OPENSSH PRIVATE KEY-----" {
+            in_body = true;
+            continue;
+        }
+        if line == "-----END OPENSSH PRIVATE KEY-----" {
+            break;
+        }
+        if in_body {
+            b64.push_str(line);
+        }
+    }
+    if b64.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing OPENSSH PRIVATE KEY PEM block",
+        ));
+    }
+
+    let raw = Zeroizing::new(
+        BASE64
+            .decode(b64.as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("base64: {e}")))?,
+    );
+
+    const MAGIC: &[u8] = b"openssh-key-v1\0";
+    if !raw.starts_with(MAGIC) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid openssh-key-v1 header",
+        ));
+    }
+
+    let mut r = WireReader::new(&raw[MAGIC.len()..]);
+    let ciphername = r.read_str()?;
+    let kdfname = r.read_str()?;
+    let _kdfoptions = r.read_string()?;
+    if ciphername != "none" || kdfname != "none" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "encrypted OpenSSH host keys are not supported (provide unencrypted host key)",
+        ));
+    }
+
+    let nkeys = r.read_u32()?;
+    if nkeys != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected 1 key in OpenSSH private key file, got {nkeys}"),
+        ));
+    }
+    let _pub_blob = r.read_string()?;
+    let priv_section = r.read_string()?;
+
+    let mut pr = WireReader::new(priv_section);
+    let check1 = pr.read_u32()?;
+    let check2 = pr.read_u32()?;
+    if check1 != check2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "corrupted OpenSSH private key checkints",
+        ));
+    }
+
+    let key_type = pr.read_str()?;
+    match key_type {
+        "ssh-ed25519" => {
+            let _pub = pr.read_string()?;
+            let priv_pub = pr.read_string()?;
+            if priv_pub.len() < 32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated ed25519 private key",
+                ));
+            }
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&priv_pub[..32]);
+            let hk = HostKey::from_ed25519_seed(seed);
+            seed.zeroize();
+            Ok(hk)
+        }
+        "ecdsa-sha2-nistp256" => {
+            let curve = pr.read_str()?;
+            if curve != "nistp256" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported ECDSA curve '{curve}'"),
+                ));
+            }
+            let _pub_q = pr.read_string()?;
+            let priv_mpint = pr.read_string()?;
+            let stripped = priv_mpint
+                .iter()
+                .position(|&b| b != 0)
+                .map(|idx| &priv_mpint[idx..])
+                .unwrap_or(&[]);
+            if stripped.is_empty() || stripped.len() > 32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid P-256 private scalar length",
+                ));
+            }
+            let mut scalar = [0u8; 32];
+            scalar[32 - stripped.len()..].copy_from_slice(stripped);
+            let hk = HostKey::from_ecdsa_p256_scalar(scalar)?;
+            scalar.zeroize();
+            Ok(hk)
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported OpenSSH host key type '{other}'"),
+        )),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CipherKind {
+    Aes128Ctr,
+    Aes256Ctr,
+}
+
+impl CipherKind {
+    fn key_len(self) -> usize {
+        match self {
+            CipherKind::Aes128Ctr => 16,
+            CipherKind::Aes256Ctr => 32,
+        }
+    }
+}
+
+enum AesCtrState {
+    Aes128 {
+        cipher: Aes128,
+        counter: [u8; 16],
+        keystream: [u8; 16],
+        used: usize,
+    },
+    Aes256 {
+        cipher: Aes256,
+        counter: [u8; 16],
+        keystream: [u8; 16],
+        used: usize,
+    },
+}
+
+impl AesCtrState {
+    fn new(kind: CipherKind, key: &[u8], iv: &[u8; 16]) -> io::Result<Self> {
+        match kind {
+            CipherKind::Aes128Ctr => {
+                let cipher = Aes128::new_from_slice(key)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                Ok(Self::Aes128 {
+                    cipher,
+                    counter: *iv,
+                    keystream: [0u8; 16],
+                    used: 16,
+                })
+            }
+            CipherKind::Aes256Ctr => {
+                let cipher = Aes256::new_from_slice(key)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                Ok(Self::Aes256 {
+                    cipher,
+                    counter: *iv,
+                    keystream: [0u8; 16],
+                    used: 16,
+                })
+            }
+        }
+    }
+
+    fn increment_counter(ctr: &mut [u8; 16]) {
+        for b in ctr.iter_mut().rev() {
+            let (next, overflow) = b.overflowing_add(1);
+            *b = next;
+            if !overflow {
+                break;
+            }
+        }
+    }
+
+    fn apply_keystream(&mut self, data: &mut [u8]) {
+        for byte in data.iter_mut() {
+            match self {
+                AesCtrState::Aes128 {
+                    cipher,
+                    counter,
+                    keystream,
+                    used,
+                } => {
+                    if *used >= 16 {
+                        *keystream = *counter;
+                        cipher.encrypt_block(keystream.into());
+                        Self::increment_counter(counter);
+                        *used = 0;
+                    }
+                    *byte ^= keystream[*used];
+                    *used += 1;
+                }
+                AesCtrState::Aes256 {
+                    cipher,
+                    counter,
+                    keystream,
+                    used,
+                } => {
+                    if *used >= 16 {
+                        *keystream = *counter;
+                        cipher.encrypt_block(keystream.into());
+                        Self::increment_counter(counter);
+                        *used = 0;
+                    }
+                    *byte ^= keystream[*used];
+                    *used += 1;
+                }
+            }
+        }
+    }
+}
+
+struct TransportCrypto {
+    cipher: AesCtrState,
+    mac_key: Zeroizing<[u8; 32]>,
+    etm: bool,
+}
+
+impl TransportCrypto {
+    fn compute_mac(&self, seq: u32, parts: &[&[u8]]) -> [u8; 32] {
+        let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&*self.mac_key)
+            .expect("HMAC accepts 32-byte key");
+        mac.update(&seq.to_be_bytes());
+        for p in parts {
+            mac.update(p);
+        }
+        mac.finalize().into_bytes().into()
+    }
+}
+
+fn ct_eq_32(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != 32 || b.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+struct SshTransport {
+    stream: TcpStream,
+    seq_in: u32,
+    seq_out: u32,
+    recv_crypto: Option<TransportCrypto>,
+    send_crypto: Option<TransportCrypto>,
+}
+
+enum ReadPacketResult {
+    Packet(Vec<u8>),
+    Timeout,
+    Eof,
+}
+
+impl SshTransport {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            seq_in: 0,
+            seq_out: 0,
+            recv_crypto: None,
+            send_crypto: None,
+        }
+    }
+
+    fn read_exact_checking_first_timeout(&mut self, buf: &mut [u8]) -> io::Result<Option<bool>> {
+        let mut read = 0;
+        while read < buf.len() {
+            match self.stream.read(&mut buf[read..]) {
+                Ok(0) => {
+                    if read == 0 {
+                        return Ok(Some(false)); // clean EOF
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF mid-packet",
+                    ));
+                }
+                Ok(n) => read += n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if read == 0 {
+                        return Ok(None); // timed out before any byte of packet arrived
+                    }
+                    // Continue waiting for rest of partially received packet.
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(true))
+    }
+
+    fn read_exact_blocking(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let mut read = 0;
+        while read < buf.len() {
+            match self.stream.read(&mut buf[read..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading SSH packet",
+                    ))
+                }
+                Ok(n) => read += n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_packet(&mut self) -> io::Result<ReadPacketResult> {
+        let mut len_buf = [0u8; 4];
+        match self.read_exact_checking_first_timeout(&mut len_buf)? {
+            None => return Ok(ReadPacketResult::Timeout),
+            Some(false) => return Ok(ReadPacketResult::Eof),
+            Some(true) => {}
+        }
+
+        let seq = self.seq_in;
+        self.seq_in = self.seq_in.wrapping_add(1);
+
+        match &mut self.recv_crypto {
+            None => {
+                let pkt_len = u32::from_be_bytes(len_buf) as usize;
+                if !(2..=35000).contains(&pkt_len) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid unencrypted SSH packet length {pkt_len}"),
+                    ));
+                }
+                let mut body = vec![0u8; pkt_len];
+                self.read_exact_blocking(&mut body)?;
+                let pad_len = body[0] as usize;
+                if pad_len < 4 || pad_len + 1 > pkt_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid SSH padding length",
+                    ));
+                }
+                Ok(ReadPacketResult::Packet(
+                    body[1..pkt_len - pad_len].to_vec(),
+                ))
+            }
+            Some(crypto) => {
+                if crypto.etm {
+                    let pkt_len = u32::from_be_bytes(len_buf) as usize;
+                    if !(16..=35000).contains(&pkt_len) || !pkt_len.is_multiple_of(16) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid EtM SSH packet length {pkt_len}"),
+                        ));
+                    }
+                    let mut enc_body = vec![0u8; pkt_len];
+                    let mut mac_tag = [0u8; 32];
+                    // Read body then MAC
+                    self.read_exact_blocking(&mut enc_body)?;
+                    self.read_exact_blocking(&mut mac_tag)?;
+                    let crypto = self.recv_crypto.as_mut().unwrap();
+                    let expected = crypto.compute_mac(seq, &[&len_buf, &enc_body]);
+                    if !ct_eq_32(&mac_tag, &expected) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SSH EtM MAC verification failed",
+                        ));
+                    }
+                    crypto.cipher.apply_keystream(&mut enc_body);
+                    let pad_len = enc_body[0] as usize;
+                    if pad_len < 4 || pad_len + 1 > pkt_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid SSH padding length",
+                        ));
+                    }
+                    Ok(ReadPacketResult::Packet(
+                        enc_body[1..pkt_len - pad_len].to_vec(),
+                    ))
+                } else {
+                    crypto.cipher.apply_keystream(&mut len_buf);
+                    let pkt_len = u32::from_be_bytes(len_buf) as usize;
+                    if !(12..=35000).contains(&pkt_len) || !(4 + pkt_len).is_multiple_of(16) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid encrypted SSH packet length {pkt_len}"),
+                        ));
+                    }
+                    let mut body = vec![0u8; pkt_len];
+                    let mut mac_tag = [0u8; 32];
+                    self.read_exact_blocking(&mut body)?;
+                    self.read_exact_blocking(&mut mac_tag)?;
+                    let crypto = self.recv_crypto.as_mut().unwrap();
+                    crypto.cipher.apply_keystream(&mut body);
+                    let expected = crypto.compute_mac(seq, &[&len_buf, &body]);
+                    if !ct_eq_32(&mac_tag, &expected) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SSH MAC verification failed",
+                        ));
+                    }
+                    let pad_len = body[0] as usize;
+                    if pad_len < 4 || pad_len + 1 > pkt_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid SSH padding length",
+                        ));
+                    }
+                    Ok(ReadPacketResult::Packet(
+                        body[1..pkt_len - pad_len].to_vec(),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn read_next_packet_blocking(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            match self.read_packet()? {
+                ReadPacketResult::Timeout => continue,
+                ReadPacketResult::Eof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "SSH peer closed connection",
+                    ))
+                }
+                ReadPacketResult::Packet(pkt) => {
+                    if matches!(pkt.first().copied(), Some(SSH_MSG_IGNORE | SSH_MSG_DEBUG)) {
+                        continue;
+                    }
+                    return Ok(pkt);
+                }
+            }
+        }
+    }
+
+    fn send_packet(&mut self, payload: &[u8]) -> io::Result<()> {
+        let seq = self.seq_out;
+        self.seq_out = self.seq_out.wrapping_add(1);
+
+        let etm = self.send_crypto.as_ref().is_some_and(|c| c.etm);
+        let block_size = if self.send_crypto.is_some() { 16 } else { 8 };
+
+        let pad_len = if etm {
+            // Encrypted part is `1 + payload.len() + pad_len`, which must be a multiple of 16.
+            let unpadded = 1 + payload.len();
+            let rem = unpadded % block_size;
+            let mut p = if rem == 0 { 0 } else { block_size - rem };
+            if p < 4 {
+                p += block_size;
+            }
+            p
+        } else {
+            let unpadded = 4 + 1 + payload.len();
+            let rem = unpadded % block_size;
+            let mut p = if rem == 0 { 0 } else { block_size - rem };
+            if p < 4 {
+                p += block_size;
+            }
+            p
+        };
+
+        let pkt_len = (1 + payload.len() + pad_len) as u32;
+        let len_bytes = pkt_len.to_be_bytes();
+
+        let mut plain_body = Vec::with_capacity(pkt_len as usize);
+        plain_body.push(pad_len as u8);
+        plain_body.extend_from_slice(payload);
+        // Zero padding is fine when encrypted; random/deterministic non-sensitive padding
+        plain_body.resize(pkt_len as usize, 0);
+
+        match &mut self.send_crypto {
+            None => {
+                self.stream.write_all(&len_bytes)?;
+                self.stream.write_all(&plain_body)?;
+                self.stream.flush()
+            }
+            Some(crypto) => {
+                if crypto.etm {
+                    crypto.cipher.apply_keystream(&mut plain_body);
+                    let mac_tag = crypto.compute_mac(seq, &[&len_bytes, &plain_body]);
+                    self.stream.write_all(&len_bytes)?;
+                    self.stream.write_all(&plain_body)?;
+                    self.stream.write_all(&mac_tag)?;
+                    self.stream.flush()
+                } else {
+                    let mac_tag = crypto.compute_mac(seq, &[&len_bytes, &plain_body]);
+                    let mut wire = Vec::with_capacity(4 + plain_body.len());
+                    wire.extend_from_slice(&len_bytes);
+                    wire.extend_from_slice(&plain_body);
+                    crypto.cipher.apply_keystream(&mut wire);
+                    self.stream.write_all(&wire)?;
+                    self.stream.write_all(&mac_tag)?;
+                    self.stream.flush()
+                }
+            }
+        }
+    }
+}
+
+fn read_banner(stream: &mut TcpStream) -> io::Result<String> {
+    let mut line = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        line.clear();
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF waiting for SSH client banner",
+                    ))
+                }
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    if line.len() > 255 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "SSH banner too long",
+                        ));
+                    }
+                    line.push(byte[0]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        while line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        if line.starts_with(b"SSH-2.0-") {
+            return String::from_utf8(line)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 banner"));
+        }
+        if line.starts_with(b"SSH-") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "unsupported SSH protocol version",
+            ));
+        }
+    }
+}
+
+fn build_server_kexinit(host_key_alg: &str) -> io::Result<Vec<u8>> {
+    let mut cookie = [0u8; 16];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut cookie);
+    }
+
+    let mut payload = Vec::with_capacity(256);
+    payload.push(SSH_MSG_KEXINIT);
+    payload.extend_from_slice(&cookie);
+    write_name_list(&mut payload, "ecdh-sha2-nistp256");
+    write_name_list(&mut payload, host_key_alg);
+    write_name_list(&mut payload, "aes256-ctr,aes128-ctr");
+    write_name_list(&mut payload, "aes256-ctr,aes128-ctr");
+    write_name_list(&mut payload, "hmac-sha2-256-etm@openssh.com,hmac-sha2-256");
+    write_name_list(&mut payload, "hmac-sha2-256-etm@openssh.com,hmac-sha2-256");
+    write_name_list(&mut payload, "none");
+    write_name_list(&mut payload, "none");
+    write_name_list(&mut payload, "");
+    write_name_list(&mut payload, "");
+    payload.push(0); // first_kex_packet_follows = false
+    write_u32(&mut payload, 0); // reserved
+    Ok(payload)
+}
+
+fn negotiate_alg(client_csv: &str, server_prefs: &[&str]) -> Option<String> {
+    let client_list: Vec<&str> = client_csv.split(',').filter(|s| !s.is_empty()).collect();
+    for alg in &client_list {
+        if server_prefs.contains(alg) {
+            return Some((*alg).to_string());
+        }
+    }
+    None
+}
+
+struct KexSelection {
+    cipher_c2s: CipherKind,
+    cipher_s2c: CipherKind,
+    etm_c2s: bool,
+    etm_s2c: bool,
+    discard_guessed_kex: bool,
+}
+
+fn parse_client_kexinit(payload: &[u8], host_key_alg: &str) -> io::Result<KexSelection> {
+    if payload.first().copied() != Some(SSH_MSG_KEXINIT) || payload.len() < 17 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected SSH_MSG_KEXINIT",
+        ));
+    }
+    let mut r = WireReader::new(&payload[17..]);
+    let kex_algs = r.read_str()?;
+    let host_algs = r.read_str()?;
+    let enc_c2s = r.read_str()?;
+    let enc_s2c = r.read_str()?;
+    let mac_c2s = r.read_str()?;
+    let mac_s2c = r.read_str()?;
+    let comp_c2s = r.read_str()?;
+    let comp_s2c = r.read_str()?;
+    let _lang_c2s = r.read_str()?;
+    let _lang_s2c = r.read_str()?;
+    let first_follows = r.read_bool()?;
+    let _reserved = r.read_u32()?;
+
+    let kex = negotiate_alg(kex_algs, &["ecdh-sha2-nistp256"])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no common SSH KEX algorithm"))?;
+    let _host = negotiate_alg(host_algs, &[host_key_alg]).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no common SSH host key algorithm",
+        )
+    })?;
+
+    let c_c2s = match negotiate_alg(enc_c2s, &["aes256-ctr", "aes128-ctr"]).as_deref() {
+        Some("aes256-ctr") => CipherKind::Aes256Ctr,
+        Some("aes128-ctr") => CipherKind::Aes128Ctr,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no common c2s cipher",
+            ))
+        }
+    };
+    let c_s2c = match negotiate_alg(enc_s2c, &["aes256-ctr", "aes128-ctr"]).as_deref() {
+        Some("aes256-ctr") => CipherKind::Aes256Ctr,
+        Some("aes128-ctr") => CipherKind::Aes128Ctr,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no common s2c cipher",
+            ))
+        }
+    };
+
+    let m_c2s = negotiate_alg(mac_c2s, &["hmac-sha2-256-etm@openssh.com", "hmac-sha2-256"])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no common c2s MAC"))?;
+    let m_s2c = negotiate_alg(mac_s2c, &["hmac-sha2-256-etm@openssh.com", "hmac-sha2-256"])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no common s2c MAC"))?;
+
+    negotiate_alg(comp_c2s, &["none"])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no common c2s compression"))?;
+    negotiate_alg(comp_s2c, &["none"])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no common s2c compression"))?;
+
+    let client_first_kex = kex_algs.split(',').next().unwrap_or("");
+    let discard_guessed_kex = first_follows && client_first_kex != kex;
+
+    Ok(KexSelection {
+        cipher_c2s: c_c2s,
+        cipher_s2c: c_s2c,
+        etm_c2s: m_c2s == "hmac-sha2-256-etm@openssh.com",
+        etm_s2c: m_s2c == "hmac-sha2-256-etm@openssh.com",
+        discard_guessed_kex,
+    })
+}
+
+fn derive_ssh_key(
+    shared_k_mpint: &[u8],
+    exchange_hash: &[u8; 32],
+    letter: u8,
+    session_id: &[u8; 32],
+    needed_len: usize,
+) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(needed_len.max(32)));
+    let mut h = Sha256::new();
+    h.update(shared_k_mpint);
+    h.update(exchange_hash);
+    h.update([letter]);
+    h.update(session_id);
+    let k1: [u8; 32] = h.finalize().into();
+    out.extend_from_slice(&k1);
+
+    while out.len() < needed_len {
+        let mut h2 = Sha256::new();
+        h2.update(shared_k_mpint);
+        h2.update(exchange_hash);
+        h2.update(&*out);
+        let kn: [u8; 32] = h2.finalize().into();
+        out.extend_from_slice(&kn);
+    }
+    out.truncate(needed_len);
+    out
+}
+
+fn verify_userauth_signature(
+    key: &AuthorizedKey,
+    alg: &str,
+    sig_blob: &[u8],
+    signed_data: &[u8],
+) -> bool {
+    if key.algorithm_name() != alg {
+        return false;
+    }
+    let mut r = WireReader::new(sig_blob);
+    let Ok(sig_alg) = r.read_str() else {
+        return false;
+    };
+    if sig_alg != alg {
+        return false;
+    }
+    let Ok(sig_bytes) = r.read_string() else {
+        return false;
+    };
+
+    match key {
+        AuthorizedKey::Ed25519 { pubkey, .. } => {
+            let Ok(sig_arr) = <[u8; 64]>::try_from(sig_bytes) else {
+                return false;
+            };
+            ed25519_verify(pubkey, signed_data, &sig_arr)
+        }
+        AuthorizedKey::EcdsaP256 { pub_point, .. } => {
+            let mut sr = WireReader::new(sig_bytes);
+            let (Ok(r_mp), Ok(s_mp)) = (sr.read_string(), sr.read_string()) else {
+                return false;
+            };
+            let Some(r_32) = mpint_to_32(r_mp) else {
+                return false;
+            };
+            let Some(s_32) = mpint_to_32(s_mp) else {
+                return false;
+            };
+            let digest: [u8; 32] = Sha256::digest(signed_data).into();
+            ecdsa_verify(pub_point, &digest, &r_32, &s_32)
+        }
+    }
+}
+
+fn mpint_to_32(mp: &[u8]) -> Option<[u8; 32]> {
+    let first_nz = mp.iter().position(|&b| b != 0).unwrap_or(mp.len());
+    let stripped = &mp[first_nz..];
+    if stripped.len() > 32 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out[32 - stripped.len()..].copy_from_slice(stripped);
+    Some(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockOutcome {
+    Unlocked,
+    Incorrect,
+    Done,
+}
+
+pub struct PassphraseAttempt {
+    pub volume_index: usize,
+    pub passphrase: Zeroizing<String>,
+    pub responder: mpsc::Sender<UnlockOutcome>,
+}
+
+#[derive(Clone, Default)]
+struct UnlockPromptState {
+    active_prompt: Option<(usize, String)>,
+    finished: bool,
+}
+
+pub struct SshUnlockServer {
+    #[cfg_attr(not(test), allow(dead_code))]
+    local_addr: SocketAddr,
+    state: Arc<(Mutex<UnlockPromptState>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    attempt_rx: mpsc::Receiver<PassphraseAttempt>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl SshUnlockServer {
+    pub fn start(
+        bind_addr: SocketAddr,
+        authorized_keys: Vec<AuthorizedKey>,
+        host_key: HostKey,
+        logger: Logger,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind(bind_addr)?;
+        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+
+        logger.info(&format!(
+            "SSH unlock server listening on {} (host key {})",
+            local_addr,
+            host_key.fingerprint_sha256()
+        ));
+
+        let state = Arc::new((Mutex::new(UnlockPromptState::default()), Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (attempt_tx, attempt_rx) = mpsc::channel();
+
+        let auth_keys = Arc::new(authorized_keys);
+        let host_key = Arc::new(host_key);
+        let logger = Arc::new(logger);
+        let state_bg = Arc::clone(&state);
+        let shutdown_bg = Arc::clone(&shutdown);
+
+        let accept_thread = thread::spawn(move || {
+            let mut client_handles: Vec<JoinHandle<()>> = Vec::new();
+            while !shutdown_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        let ak = Arc::clone(&auth_keys);
+                        let hk = Arc::clone(&host_key);
+                        let st = Arc::clone(&state_bg);
+                        let sd = Arc::clone(&shutdown_bg);
+                        let tx = attempt_tx.clone();
+                        let log = Arc::clone(&logger);
+                        client_handles.push(thread::spawn(move || {
+                            if let Err(e) =
+                                handle_ssh_client(stream, peer, &ak, &hk, &st, &sd, &tx, &log)
+                            {
+                                log.debug(&format!("SSH client {peer} ended: {e}"));
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => {
+                        logger.warn(&format!("SSH accept error: {e}"));
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+            for h in client_handles {
+                let _ = h.join();
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            state,
+            shutdown,
+            attempt_rx,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn set_active_volume(&self, volume_index: usize, prompt: String) {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.active_prompt = Some((volume_index, prompt));
+        cv.notify_all();
+    }
+
+    pub fn clear_active_volume(&self) {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.active_prompt = None;
+        cv.notify_all();
+    }
+
+    pub fn recv_attempt_timeout(&self, timeout: Duration) -> Option<PassphraseAttempt> {
+        self.attempt_rx.recv_timeout(timeout).ok()
+    }
+
+    pub fn finish_and_shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        {
+            let (lock, cv) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            st.active_prompt = None;
+            st.finished = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for SshUnlockServer {
+    fn drop(&mut self) {
+        self.finish_and_shutdown();
+    }
+}
+
+fn perform_kex_and_auth(
+    transport: &mut SshTransport,
+    client_banner: &str,
+    host_key: &HostKey,
+    authorized_keys: &[AuthorizedKey],
+) -> io::Result<()> {
+    let server_kexinit = build_server_kexinit(host_key.algorithm_name())?;
+    transport.send_packet(&server_kexinit)?;
+
+    let client_kexinit = transport.read_next_packet_blocking()?;
+    let kex_sel = parse_client_kexinit(&client_kexinit, host_key.algorithm_name())?;
+    if kex_sel.discard_guessed_kex {
+        let _ = transport.read_next_packet_blocking()?;
+    }
+
+    let kex_init_pkt = transport.read_next_packet_blocking()?;
+    if kex_init_pkt.first().copied() != Some(SSH_MSG_KEX_ECDH_INIT) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected SSH_MSG_KEX_ECDH_INIT",
+        ));
+    }
+    let mut kr = WireReader::new(&kex_init_pkt[1..]);
+    let q_c = kr.read_string()?;
+    if q_c.len() != 65 || q_c[0] != 0x04 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid client P-256 ECDH public point",
+        ));
+    }
+    let q_c_x: [u8; 32] = q_c[1..33].try_into().unwrap();
+    let q_c_y: [u8; 32] = q_c[33..65].try_into().unwrap();
+
+    let eph_sk = P256SecretKey::generate()?;
+    let (q_s_x, q_s_y) = eph_sk.public_key()?;
+    let mut q_s = Vec::with_capacity(65);
+    q_s.push(0x04);
+    q_s.extend_from_slice(&q_s_x);
+    q_s.extend_from_slice(&q_s_y);
+
+    let shared_secret = eph_sk.ecdh(&q_c_x, &q_c_y)?;
+    let mut shared_k_mpint = Zeroizing::new(Vec::new());
+    write_mpint(&mut shared_k_mpint, &*shared_secret);
+
+    let mut hash_input = Vec::new();
+    write_ssh_string(&mut hash_input, client_banner.as_bytes());
+    write_ssh_string(&mut hash_input, SERVER_BANNER.as_bytes());
+    write_ssh_string(&mut hash_input, &client_kexinit);
+    write_ssh_string(&mut hash_input, &server_kexinit);
+    write_ssh_string(&mut hash_input, host_key.public_key_blob());
+    write_ssh_string(&mut hash_input, q_c);
+    write_ssh_string(&mut hash_input, &q_s);
+    hash_input.extend_from_slice(&shared_k_mpint);
+
+    let exchange_hash: [u8; 32] = Sha256::digest(&hash_input).into();
+    let session_id = exchange_hash;
+    let host_sig = host_key.sign_ssh(&exchange_hash)?;
+
+    let mut reply = Vec::new();
+    reply.push(SSH_MSG_KEX_ECDH_REPLY);
+    write_ssh_string(&mut reply, host_key.public_key_blob());
+    write_ssh_string(&mut reply, &q_s);
+    write_ssh_string(&mut reply, &host_sig);
+    transport.send_packet(&reply)?;
+
+    transport.send_packet(&[SSH_MSG_NEWKEYS])?;
+    let newkeys = transport.read_next_packet_blocking()?;
+    if newkeys.first().copied() != Some(SSH_MSG_NEWKEYS) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected SSH_MSG_NEWKEYS",
+        ));
+    }
+
+    let iv_c2s: [u8; 16] = derive_ssh_key(&shared_k_mpint, &exchange_hash, b'A', &session_id, 16)
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let iv_s2c: [u8; 16] = derive_ssh_key(&shared_k_mpint, &exchange_hash, b'B', &session_id, 16)
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let enc_c2s = derive_ssh_key(
+        &shared_k_mpint,
+        &exchange_hash,
+        b'C',
+        &session_id,
+        kex_sel.cipher_c2s.key_len(),
+    );
+    let enc_s2c = derive_ssh_key(
+        &shared_k_mpint,
+        &exchange_hash,
+        b'D',
+        &session_id,
+        kex_sel.cipher_s2c.key_len(),
+    );
+    let mac_c2s: [u8; 32] = derive_ssh_key(&shared_k_mpint, &exchange_hash, b'E', &session_id, 32)
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let mac_s2c: [u8; 32] = derive_ssh_key(&shared_k_mpint, &exchange_hash, b'F', &session_id, 32)
+        .as_slice()
+        .try_into()
+        .unwrap();
+
+    transport.recv_crypto = Some(TransportCrypto {
+        cipher: AesCtrState::new(kex_sel.cipher_c2s, &enc_c2s, &iv_c2s)?,
+        mac_key: Zeroizing::new(mac_c2s),
+        etm: kex_sel.etm_c2s,
+    });
+    transport.send_crypto = Some(TransportCrypto {
+        cipher: AesCtrState::new(kex_sel.cipher_s2c, &enc_s2c, &iv_s2c)?,
+        mac_key: Zeroizing::new(mac_s2c),
+        etm: kex_sel.etm_s2c,
+    });
+
+    // Service request for ssh-userauth
+    let svc_req = transport.read_next_packet_blocking()?;
+    if svc_req.first().copied() != Some(SSH_MSG_SERVICE_REQUEST) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected SSH_MSG_SERVICE_REQUEST",
+        ));
+    }
+    let mut sr = WireReader::new(&svc_req[1..]);
+    let svc_name = sr.read_str()?;
+    if svc_name != "ssh-userauth" {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported SSH service '{svc_name}'"),
+        ));
+    }
+    let mut svc_accept = vec![SSH_MSG_SERVICE_ACCEPT];
+    write_ssh_string(&mut svc_accept, b"ssh-userauth");
+    transport.send_packet(&svc_accept)?;
+
+    // UserAuth loop (publickey only)
+    loop {
+        let pkt = transport.read_next_packet_blocking()?;
+        let msg = pkt.first().copied().unwrap_or(0);
+        if msg == SSH_MSG_DISCONNECT {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "client disconnected during auth",
+            ));
+        }
+        if msg != SSH_MSG_USERAUTH_REQUEST {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected SSH message {msg} during userauth"),
+            ));
+        }
+
+        let mut ur = WireReader::new(&pkt[1..]);
+        let username = ur.read_str()?;
+        let service = ur.read_str()?;
+        let method = ur.read_str()?;
+
+        let send_failure = |transport: &mut SshTransport| -> io::Result<()> {
+            let mut fail = vec![SSH_MSG_USERAUTH_FAILURE];
+            write_name_list(&mut fail, "publickey");
+            fail.push(0); // partial success = false
+            transport.send_packet(&fail)
+        };
+
+        if service != "ssh-connection" || method != "publickey" {
+            send_failure(transport)?;
+            continue;
+        }
+
+        let has_sig = ur.read_bool()?;
+        let alg = ur.read_str()?;
+        let key_blob = ur.read_string()?;
+
+        let matched_key = authorized_keys
+            .iter()
+            .find(|k| k.algorithm_name() == alg && k.key_blob() == key_blob);
+
+        let Some(auth_key) = matched_key else {
+            send_failure(transport)?;
+            continue;
+        };
+
+        if !has_sig {
+            let mut pk_ok = vec![SSH_MSG_USERAUTH_PK_OK];
+            write_ssh_string(&mut pk_ok, alg.as_bytes());
+            write_ssh_string(&mut pk_ok, key_blob);
+            transport.send_packet(&pk_ok)?;
+            continue;
+        }
+
+        let sig_blob = ur.read_string()?;
+        let mut signed_data = Vec::new();
+        write_ssh_string(&mut signed_data, &session_id);
+        signed_data.push(SSH_MSG_USERAUTH_REQUEST);
+        write_ssh_string(&mut signed_data, username.as_bytes());
+        write_ssh_string(&mut signed_data, service.as_bytes());
+        write_ssh_string(&mut signed_data, b"publickey");
+        signed_data.push(1);
+        write_ssh_string(&mut signed_data, alg.as_bytes());
+        write_ssh_string(&mut signed_data, key_blob);
+
+        if verify_userauth_signature(auth_key, alg, sig_blob, &signed_data) {
+            transport.send_packet(&[SSH_MSG_USERAUTH_SUCCESS])?;
+            return Ok(());
+        } else {
+            send_failure(transport)?;
+        }
+    }
+}
+
+fn send_channel_data(transport: &mut SshTransport, peer_chan: u32, data: &[u8]) -> io::Result<()> {
+    let mut pkt = Vec::with_capacity(9 + data.len());
+    pkt.push(SSH_MSG_CHANNEL_DATA);
+    write_u32(&mut pkt, peer_chan);
+    write_ssh_string(&mut pkt, data);
+    transport.send_packet(&pkt)
+}
+
+fn close_channel_cleanly(transport: &mut SshTransport, peer_chan: u32) -> io::Result<()> {
+    let mut exit_req = Vec::new();
+    exit_req.push(SSH_MSG_CHANNEL_REQUEST);
+    write_u32(&mut exit_req, peer_chan);
+    write_ssh_string(&mut exit_req, b"exit-status");
+    exit_req.push(0); // want_reply = false
+    write_u32(&mut exit_req, 0); // exit status 0
+    transport.send_packet(&exit_req)?;
+
+    let mut eof = vec![SSH_MSG_CHANNEL_EOF];
+    write_u32(&mut eof, peer_chan);
+    transport.send_packet(&eof)?;
+
+    let mut close = vec![SSH_MSG_CHANNEL_CLOSE];
+    write_u32(&mut close, peer_chan);
+    transport.send_packet(&close)?;
+
+    // Wait briefly for the peer's CHANNEL_CLOSE so the client exits cleanly with exit-status 0.
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let _ = transport
+        .stream
+        .set_read_timeout(Some(Duration::from_millis(50)));
+    while std::time::Instant::now() < deadline {
+        match transport.read_packet() {
+            Ok(ReadPacketResult::Packet(pkt)) => {
+                if matches!(
+                    pkt.first().copied(),
+                    Some(SSH_MSG_CHANNEL_CLOSE | SSH_MSG_DISCONNECT)
+                ) {
+                    break;
+                }
+            }
+            Ok(ReadPacketResult::Timeout) => continue,
+            Ok(ReadPacketResult::Eof) | Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ssh_client(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    authorized_keys: &[AuthorizedKey],
+    host_key: &HostKey,
+    state: &Arc<(Mutex<UnlockPromptState>, Condvar)>,
+    shutdown: &Arc<AtomicBool>,
+    attempt_tx: &mpsc::Sender<PassphraseAttempt>,
+    logger: &Logger,
+) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+
+    let banner_wire = format!("{SERVER_BANNER}\r\n");
+    stream.write_all(banner_wire.as_bytes())?;
+    stream.flush()?;
+
+    let client_banner = read_banner(&mut stream)?;
+    let mut transport = SshTransport::new(stream);
+    perform_kex_and_auth(&mut transport, &client_banner, host_key, authorized_keys)?;
+    logger.info(&format!("authenticated SSH unlock client from {peer}"));
+
+    // Wait for session channel open + shell/exec request.
+    let mut peer_chan: Option<u32> = None;
+    let mut has_pty = false;
+
+    loop {
+        let pkt = transport.read_next_packet_blocking()?;
+        let msg = pkt.first().copied().unwrap_or(0);
+        match msg {
+            SSH_MSG_GLOBAL_REQUEST => {
+                let mut r = WireReader::new(&pkt[1..]);
+                let _req = r.read_str()?;
+                let want_reply = r.read_bool()?;
+                if want_reply {
+                    transport.send_packet(&[SSH_MSG_REQUEST_FAILURE])?;
+                }
+            }
+            SSH_MSG_CHANNEL_OPEN => {
+                let mut r = WireReader::new(&pkt[1..]);
+                let chan_type = r.read_str()?;
+                let sender_chan = r.read_u32()?;
+                if chan_type == "session" && peer_chan.is_none() {
+                    peer_chan = Some(sender_chan);
+                    let mut conf = vec![SSH_MSG_CHANNEL_OPEN_CONFIRMATION];
+                    write_u32(&mut conf, sender_chan);
+                    write_u32(&mut conf, 0); // recipient channel
+                    write_u32(&mut conf, 256 * 1024); // window size
+                    write_u32(&mut conf, 32 * 1024); // max packet
+                    transport.send_packet(&conf)?;
+                } else {
+                    let mut fail = vec![SSH_MSG_CHANNEL_OPEN_FAILURE];
+                    write_u32(&mut fail, sender_chan);
+                    write_u32(&mut fail, 1); // administratively prohibited
+                    write_ssh_string(&mut fail, b"only one session channel supported");
+                    write_ssh_string(&mut fail, b"");
+                    transport.send_packet(&fail)?;
+                }
+            }
+            SSH_MSG_CHANNEL_REQUEST => {
+                let mut r = WireReader::new(&pkt[1..]);
+                let _recip = r.read_u32()?;
+                let req_type = r.read_str()?;
+                let want_reply = r.read_bool()?;
+                let Some(pc) = peer_chan else {
+                    continue;
+                };
+                match req_type {
+                    "pty-req" => {
+                        has_pty = true;
+                        if want_reply {
+                            let mut ok = vec![SSH_MSG_CHANNEL_SUCCESS];
+                            write_u32(&mut ok, pc);
+                            transport.send_packet(&ok)?;
+                        }
+                    }
+                    "env" | "window-change" => {
+                        if want_reply {
+                            let mut ok = vec![SSH_MSG_CHANNEL_SUCCESS];
+                            write_u32(&mut ok, pc);
+                            transport.send_packet(&ok)?;
+                        }
+                    }
+                    "shell" | "exec" => {
+                        if want_reply {
+                            let mut ok = vec![SSH_MSG_CHANNEL_SUCCESS];
+                            write_u32(&mut ok, pc);
+                            transport.send_packet(&ok)?;
+                        }
+                        break;
+                    }
+                    _ => {
+                        if want_reply {
+                            let mut fail = vec![SSH_MSG_CHANNEL_FAILURE];
+                            write_u32(&mut fail, pc);
+                            transport.send_packet(&fail)?;
+                        }
+                    }
+                }
+            }
+            SSH_MSG_CHANNEL_WINDOW_ADJUST => {}
+            SSH_MSG_DISCONNECT | SSH_MSG_CHANNEL_CLOSE => return Ok(()),
+            _ => {
+                let mut unimpl = vec![SSH_MSG_UNIMPLEMENTED];
+                write_u32(&mut unimpl, transport.seq_in.wrapping_sub(1));
+                transport.send_packet(&unimpl)?;
+            }
+        }
+    }
+
+    let peer_chan = peer_chan.ok_or_else(|| io::Error::other("missing channel"))?;
+    transport
+        .stream
+        .set_read_timeout(Some(Duration::from_millis(100)))?;
+
+    let newline = if has_pty { "\r\n" } else { "\n" };
+    let mut line_buf = Zeroizing::new(Vec::<u8>::new());
+    let mut last_prompted_vol: Option<usize> = None;
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            send_channel_data(
+                &mut transport,
+                peer_chan,
+                format!("All encrypted volumes unlocked.{newline}").as_bytes(),
+            )?;
+            let _ = close_channel_cleanly(&mut transport, peer_chan);
+            return Ok(());
+        }
+
+        let current_prompt = {
+            let (lock, cv) = &**state;
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if guard.finished || shutdown.load(Ordering::Relaxed) {
+                    break None;
+                }
+                if let Some(ref active) = guard.active_prompt {
+                    break Some(active.clone());
+                }
+                let (g, _) = cv.wait_timeout(guard, Duration::from_millis(100)).unwrap();
+                guard = g;
+            }
+        };
+
+        let Some((vol_idx, prompt_text)) = current_prompt else {
+            send_channel_data(
+                &mut transport,
+                peer_chan,
+                format!("All encrypted volumes unlocked.{newline}").as_bytes(),
+            )?;
+            let _ = close_channel_cleanly(&mut transport, peer_chan);
+            return Ok(());
+        };
+
+        if last_prompted_vol != Some(vol_idx) {
+            line_buf.clear();
+            send_channel_data(&mut transport, peer_chan, prompt_text.as_bytes())?;
+            last_prompted_vol = Some(vol_idx);
+        }
+
+        match transport.read_packet()? {
+            ReadPacketResult::Timeout => {
+                // Check if active volume changed while waiting for input.
+                let changed = {
+                    let (lock, _) = &**state;
+                    let g = lock.lock().unwrap();
+                    g.finished
+                        || g.active_prompt
+                            .as_ref()
+                            .is_some_and(|(idx, _)| *idx != vol_idx)
+                };
+                if changed && last_prompted_vol == Some(vol_idx) {
+                    send_channel_data(
+                        &mut transport,
+                        peer_chan,
+                        format!("{newline}Volume unlocked.{newline}").as_bytes(),
+                    )?;
+                    last_prompted_vol = None;
+                }
+            }
+            ReadPacketResult::Eof => return Ok(()),
+            ReadPacketResult::Packet(pkt) => {
+                let msg = pkt.first().copied().unwrap_or(0);
+                match msg {
+                    SSH_MSG_IGNORE | SSH_MSG_DEBUG | SSH_MSG_CHANNEL_WINDOW_ADJUST => {}
+                    SSH_MSG_DISCONNECT | SSH_MSG_CHANNEL_CLOSE => return Ok(()),
+                    SSH_MSG_CHANNEL_EOF => {
+                        if !line_buf.is_empty() {
+                            let pass =
+                                Zeroizing::new(String::from_utf8_lossy(&line_buf).into_owned());
+                            line_buf.clear();
+                            let _ = submit_passphrase_and_reply(
+                                &mut transport,
+                                peer_chan,
+                                vol_idx,
+                                pass,
+                                attempt_tx,
+                                newline,
+                            )?;
+                        }
+                        // Wait briefly for unlock completion so we can return clean exit-status 0.
+                        let wait_deadline = std::time::Instant::now() + Duration::from_millis(500);
+                        loop {
+                            let finished = {
+                                let (lock, _) = &**state;
+                                lock.lock().unwrap().finished
+                            };
+                            if finished || shutdown.load(Ordering::Relaxed) {
+                                send_channel_data(
+                                    &mut transport,
+                                    peer_chan,
+                                    format!("All encrypted volumes unlocked.{newline}").as_bytes(),
+                                )?;
+                                let _ = close_channel_cleanly(&mut transport, peer_chan);
+                                return Ok(());
+                            }
+                            if std::time::Instant::now() >= wait_deadline {
+                                let _ = close_channel_cleanly(&mut transport, peer_chan);
+                                return Ok(());
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    SSH_MSG_CHANNEL_REQUEST => {
+                        let mut r = WireReader::new(&pkt[1..]);
+                        let _recip = r.read_u32()?;
+                        let _req = r.read_str()?;
+                        let want_reply = r.read_bool()?;
+                        if want_reply {
+                            let mut ok = vec![SSH_MSG_CHANNEL_SUCCESS];
+                            write_u32(&mut ok, peer_chan);
+                            transport.send_packet(&ok)?;
+                        }
+                    }
+                    SSH_MSG_CHANNEL_DATA => {
+                        let mut r = WireReader::new(&pkt[1..]);
+                        let _recip = r.read_u32()?;
+                        let data = r.read_string()?;
+                        for &b in data {
+                            match b {
+                                b'\r' | b'\n' => {
+                                    // Avoid submitting duplicate empty line when client sends "\r\n"
+                                    if b == b'\n' && line_buf.is_empty() && has_pty {
+                                        continue;
+                                    }
+                                    if has_pty {
+                                        send_channel_data(
+                                            &mut transport,
+                                            peer_chan,
+                                            newline.as_bytes(),
+                                        )?;
+                                    }
+                                    let pass = Zeroizing::new(
+                                        String::from_utf8_lossy(&line_buf).into_owned(),
+                                    );
+                                    line_buf.clear();
+                                    let unlocked = submit_passphrase_and_reply(
+                                        &mut transport,
+                                        peer_chan,
+                                        vol_idx,
+                                        pass,
+                                        attempt_tx,
+                                        newline,
+                                    )?;
+                                    if unlocked {
+                                        last_prompted_vol = None;
+                                    } else {
+                                        // Re-prompt if still on the same volume
+                                        let still_same = {
+                                            let (lock, _) = &**state;
+                                            let g = lock.lock().unwrap();
+                                            !g.finished
+                                                && g.active_prompt
+                                                    .as_ref()
+                                                    .is_some_and(|(idx, _)| *idx == vol_idx)
+                                        };
+                                        if still_same {
+                                            send_channel_data(
+                                                &mut transport,
+                                                peer_chan,
+                                                prompt_text.as_bytes(),
+                                            )?;
+                                        } else {
+                                            last_prompted_vol = None;
+                                        }
+                                    }
+                                }
+                                0x08 | 0x7f => {
+                                    line_buf.pop();
+                                }
+                                0x03 | 0x04 => {
+                                    let _ = close_channel_cleanly(&mut transport, peer_chan);
+                                    return Ok(());
+                                }
+                                _ => {
+                                    if line_buf.len() < 1024 {
+                                        line_buf.push(b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn submit_passphrase_and_reply(
+    transport: &mut SshTransport,
+    peer_chan: u32,
+    vol_idx: usize,
+    passphrase: Zeroizing<String>,
+    attempt_tx: &mpsc::Sender<PassphraseAttempt>,
+    newline: &str,
+) -> io::Result<bool> {
+    let (resp_tx, resp_rx) = mpsc::channel();
+    if attempt_tx
+        .send(PassphraseAttempt {
+            volume_index: vol_idx,
+            passphrase,
+            responder: resp_tx,
+        })
+        .is_err()
+    {
+        return Ok(true);
+    }
+
+    match resp_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(UnlockOutcome::Unlocked) => {
+            send_channel_data(
+                transport,
+                peer_chan,
+                format!("Volume unlocked.{newline}").as_bytes(),
+            )?;
+            Ok(true)
+        }
+        Ok(UnlockOutcome::Done) => Ok(true),
+        Ok(UnlockOutcome::Incorrect) => {
+            send_channel_data(
+                transport,
+                peer_chan,
+                format!("Incorrect passphrase.{newline}").as_bytes(),
+            )?;
+            Ok(false)
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn mpint_encoding_cases() {
+        assert_eq!(encode_mpint(&[0, 0, 0]), Vec::<u8>::new());
+        assert_eq!(encode_mpint(&[0, 0x7f, 0x01]), vec![0x7f, 0x01]);
+        assert_eq!(encode_mpint(&[0x80, 0x01]), vec![0x00, 0x80, 0x01]);
+    }
+
+    #[test]
+    fn aes_ctr_stream_roundtrip() {
+        let key = [0x42u8; 32];
+        let iv = [0xffu8; 16];
+        let mut enc = AesCtrState::new(CipherKind::Aes256Ctr, &key, &iv).unwrap();
+        let mut dec = AesCtrState::new(CipherKind::Aes256Ctr, &key, &iv).unwrap();
+
+        let original = b"SSH-2.0-rooster continuous CTR keystream test across block boundary!!";
+        let mut buf = original.to_vec();
+        enc.apply_keystream(&mut buf[..17]);
+        enc.apply_keystream(&mut buf[17..]);
+        assert_ne!(&buf[..], original);
+
+        dec.apply_keystream(&mut buf[..5]);
+        dec.apply_keystream(&mut buf[5..]);
+        assert_eq!(&buf[..], original);
+    }
+
+    #[test]
+    fn authorized_keys_parsing_ed25519_and_ecdsa() {
+        let ed = HostKey::from_ed25519_seed([7u8; 32]);
+        let ec = HostKey::from_ecdsa_p256_scalar([9u8; 32]).unwrap();
+        let line1 = format!(
+            "# comment\nno-port-forwarding,command=\"ignored\" ssh-ed25519 {} ed@host\n",
+            BASE64.encode(ed.public_key_blob())
+        );
+        let line2 = format!(
+            "ecdsa-sha2-nistp256 {} ec@host\ninvalid-alg AAAA\n",
+            BASE64.encode(ec.public_key_blob())
+        );
+        let parsed = parse_authorized_keys(&(line1 + &line2));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].algorithm_name(), "ssh-ed25519");
+        assert_eq!(parsed[0].key_blob(), ed.public_key_blob());
+        assert_eq!(parsed[1].algorithm_name(), "ecdsa-sha2-nistp256");
+        assert_eq!(parsed[1].key_blob(), ec.public_key_blob());
+    }
+
+    fn has_openssh_tools() -> bool {
+        Command::new("ssh")
+            .arg("-V")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok()
+            && Command::new("ssh-keygen")
+                .arg("--help")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok()
+    }
+
+    fn make_temp_dir(label: &str) -> std::path::PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("rooster_ssh_test_{}_{}", std::process::id(), label));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn run_ssh_unlock_scenario(key_type: &str, wrong_first: bool, reject_unauth: bool) {
+        if !has_openssh_tools() {
+            return;
+        }
+        let dir = make_temp_dir(&format!("{key_type}_{wrong_first}_{reject_unauth}"));
+        let host_key_path = dir.join("host_key");
+        let client_key_path = dir.join("client_key");
+        let other_key_path = dir.join("other_key");
+
+        for (path, kt) in [
+            (&host_key_path, key_type),
+            (&client_key_path, key_type),
+            (&other_key_path, "ed25519"),
+        ] {
+            let status = Command::new("ssh-keygen")
+                .args(["-q", "-t", kt, "-N", "", "-f"])
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let host_pem = fs::read_to_string(&host_key_path).unwrap();
+        let host_key = parse_openssh_private_key(&host_pem).unwrap();
+
+        let auth_pub = fs::read_to_string(dir.join("client_key.pub")).unwrap();
+        let authorized = parse_authorized_keys(&auth_pub);
+        assert_eq!(authorized.len(), 1);
+
+        let logger = Logger::new(true);
+        let mut server =
+            SshUnlockServer::start("127.0.0.1:0".parse().unwrap(), authorized, host_key, logger)
+                .unwrap();
+        let addr = server.local_addr();
+        server.set_active_volume(
+            0,
+            "Enter passphrase for ssh-var-luks (/dev/vda2): ".to_string(),
+        );
+
+        let expected_pass = "super-secret-luks";
+        let handler = thread::spawn(move || loop {
+            if let Some(attempt) = server.recv_attempt_timeout(Duration::from_millis(50)) {
+                if *attempt.passphrase == expected_pass {
+                    let _ = attempt.responder.send(UnlockOutcome::Unlocked);
+                    server.finish_and_shutdown();
+                    return true;
+                } else {
+                    let _ = attempt.responder.send(UnlockOutcome::Incorrect);
+                }
+            }
+        });
+
+        let common_ssh_args = |key: &std::path::Path| -> Vec<String> {
+            vec![
+                "-F".into(),
+                "/dev/null".into(),
+                "-o".into(),
+                "StrictHostKeyChecking=no".into(),
+                "-o".into(),
+                "UserKnownHostsFile=/dev/null".into(),
+                "-o".into(),
+                "BatchMode=yes".into(),
+                "-o".into(),
+                "IdentitiesOnly=yes".into(),
+                "-o".into(),
+                "ConnectTimeout=5".into(),
+                "-p".into(),
+                addr.port().to_string(),
+                "-i".into(),
+                key.to_string_lossy().into_owned(),
+                "-T".into(),
+                "root@127.0.0.1".into(),
+            ]
+        };
+
+        if reject_unauth {
+            let mut child = Command::new("ssh")
+                .args(common_ssh_args(&other_key_path))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(child.stdin.take());
+            let out = child.wait_with_output().unwrap();
+            assert!(!out.status.success(), "unauthorized key must be rejected");
+        }
+
+        let mut child = Command::new("ssh")
+            .args(common_ssh_args(&client_key_path))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            if wrong_first {
+                stdin.write_all(b"wrong-pass\n").unwrap();
+                stdin.flush().unwrap();
+                thread::sleep(Duration::from_millis(150));
+            }
+            stdin
+                .write_all(format!("{expected_pass}\n").as_bytes())
+                .unwrap();
+            stdin.flush().unwrap();
+        }
+
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "ssh unlock failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout_str.contains("Volume unlocked."));
+        assert!(handler.join().unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openssh_real_client_ed25519_unlock() {
+        run_ssh_unlock_scenario("ed25519", false, true);
+    }
+
+    #[test]
+    fn openssh_real_client_ecdsa_p256_and_retry_unlock() {
+        run_ssh_unlock_scenario("ecdsa", true, false);
+    }
+}

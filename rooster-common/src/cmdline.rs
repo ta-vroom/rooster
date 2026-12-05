@@ -21,6 +21,22 @@ pub struct LuksMapping {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpConfig {
+    Off,
+    Dhcp {
+        interface: Option<String>,
+    },
+    Static {
+        address: [u8; 4],
+        prefix_len: u8,
+        gateway: Option<[u8; 4]>,
+        dns: Option<[u8; 4]>,
+        hostname: Option<String>,
+        interface: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootParams {
     pub root: Option<RootSpec>,
     pub rootfstype: Option<String>,
@@ -34,6 +50,10 @@ pub struct BootParams {
     pub luks_mappings: Vec<LuksMapping>,
     pub luks_tpm2: bool,
     pub luks_fido2: bool,
+    pub ip: Option<IpConfig>,
+    pub neednet: bool,
+    pub ssh_enabled: Option<bool>,
+    pub ssh_port: Option<u16>,
 }
 
 impl Default for BootParams {
@@ -51,6 +71,10 @@ impl Default for BootParams {
             luks_mappings: Vec::new(),
             luks_tpm2: true,
             luks_fido2: true,
+            ip: None,
+            neednet: false,
+            ssh_enabled: None,
+            ssh_port: None,
         }
     }
 }
@@ -174,6 +198,180 @@ fn parse_bool_flag(val: &str) -> Option<bool> {
     }
 }
 
+pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut octets = [0u8; 4];
+    let mut parts = s.trim().split('.');
+    for slot in &mut octets {
+        let part = parts.next()?;
+        if part.is_empty() {
+            return None;
+        }
+        *slot = part.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(octets)
+}
+
+pub fn netmask_to_prefix(mask: [u8; 4]) -> Option<u8> {
+    let bits = u32::from_be_bytes(mask);
+    if bits == 0 {
+        return Some(0);
+    }
+    let ones = bits.leading_ones() as u8;
+    let expected = !0u32 << (32 - ones);
+    if bits == expected {
+        Some(ones)
+    } else {
+        None
+    }
+}
+
+pub fn parse_ipv4_cidr(s: &str) -> Option<([u8; 4], u8)> {
+    let trimmed = s.trim();
+    if let Some((ip_str, prefix_str)) = trimmed.split_once('/') {
+        let ip = parse_ipv4(ip_str)?;
+        let prefix = prefix_str.parse::<u8>().ok()?;
+        if prefix > 32 {
+            return None;
+        }
+        Some((ip, prefix))
+    } else {
+        let ip = parse_ipv4(trimmed)?;
+        Some((ip, 24))
+    }
+}
+
+fn non_empty_str(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_ip_config(val: &str) -> Option<IpConfig> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+        return Some(IpConfig::Off);
+    }
+    if trimmed.eq_ignore_ascii_case("dhcp")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("any")
+    {
+        return Some(IpConfig::Dhcp { interface: None });
+    }
+
+    if !trimmed.contains(':') {
+        if let Some((address, prefix_len)) = parse_ipv4_cidr(trimmed) {
+            return Some(IpConfig::Static {
+                address,
+                prefix_len,
+                gateway: None,
+                dns: None,
+                hostname: None,
+                interface: None,
+            });
+        }
+        return None;
+    }
+
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 2 {
+        let iface = non_empty_str(parts[0]);
+        let mode = parts[1].trim();
+        if mode.eq_ignore_ascii_case("dhcp")
+            || mode.eq_ignore_ascii_case("on")
+            || mode.eq_ignore_ascii_case("any")
+        {
+            return Some(IpConfig::Dhcp { interface: iface });
+        }
+        if mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("none") {
+            return Some(IpConfig::Off);
+        }
+    }
+
+    // Standard Linux kernel / dracut format:
+    // ip=<client-ip>:<server-ip>:<gw-ip>:<netmask>:<hostname>:<device>:<autoconf>[:<dns0-ip>...]
+    let client = parts.first().copied().unwrap_or("").trim();
+    let gw_str = parts.get(2).copied().unwrap_or("").trim();
+    let mask_str = parts.get(3).copied().unwrap_or("").trim();
+    let host_str = parts.get(4).copied().unwrap_or("").trim();
+    let dev_str = parts.get(5).copied().unwrap_or("").trim();
+    let autoconf = parts.get(6).copied().unwrap_or("").trim();
+    let dns_str = parts.get(7).copied().unwrap_or("").trim();
+
+    let interface = non_empty_str(dev_str);
+
+    if client.is_empty() {
+        if autoconf.eq_ignore_ascii_case("dhcp")
+            || autoconf.eq_ignore_ascii_case("on")
+            || autoconf.eq_ignore_ascii_case("any")
+        {
+            return Some(IpConfig::Dhcp { interface });
+        }
+        if autoconf.eq_ignore_ascii_case("off") || autoconf.eq_ignore_ascii_case("none") {
+            return Some(IpConfig::Off);
+        }
+        return None;
+    }
+
+    let (address, default_prefix, has_explicit_cidr) =
+        if let Some((ip_part, pfx_part)) = client.split_once('/') {
+            let ip = parse_ipv4(ip_part)?;
+            let pfx = pfx_part.parse::<u8>().ok()?;
+            if pfx > 32 {
+                return None;
+            }
+            (ip, pfx, true)
+        } else {
+            (parse_ipv4(client)?, 24, false)
+        };
+
+    let prefix_len = if !mask_str.is_empty() {
+        if let Some(mask) = parse_ipv4(mask_str) {
+            netmask_to_prefix(mask)?
+        } else if let Ok(pfx) = mask_str.parse::<u8>() {
+            if pfx > 32 {
+                return None;
+            }
+            pfx
+        } else {
+            return None;
+        }
+    } else if has_explicit_cidr {
+        default_prefix
+    } else {
+        24
+    };
+
+    let gateway = if gw_str.is_empty() {
+        None
+    } else {
+        Some(parse_ipv4(gw_str)?)
+    };
+
+    let dns = if dns_str.is_empty() {
+        None
+    } else {
+        Some(parse_ipv4(dns_str)?)
+    };
+
+    Some(IpConfig::Static {
+        address,
+        prefix_len,
+        gateway,
+        dns,
+        hostname: non_empty_str(host_str),
+        interface,
+    })
+}
+
 fn mapping_matches_uuid(mapping: &LuksMapping, uuid: &str) -> bool {
     let target = normalize_uuid(uuid);
     if target.is_empty() {
@@ -200,6 +398,14 @@ pub fn parse_cmdline(input: &str) -> BootParams {
         }
         if token == "rooster.debug" || token == "rd.debug" {
             params.debug = true;
+            continue;
+        }
+        if token == "rd.neednet" {
+            params.neednet = true;
+            continue;
+        }
+        if token == "rd.ssh" || token == "rooster.ssh" {
+            params.ssh_enabled = Some(true);
             continue;
         }
 
@@ -296,6 +502,28 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "rd.luks.fido2" => {
                 if let Some(enabled) = parse_bool_flag(val) {
                     params.luks_fido2 = enabled;
+                }
+            }
+            "ip" => {
+                if let Some(ip_cfg) = parse_ip_config(val) {
+                    params.ip = Some(ip_cfg);
+                }
+            }
+            "rd.neednet" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.neednet = enabled;
+                }
+            }
+            "rd.ssh" | "rooster.ssh" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.ssh_enabled = Some(enabled);
+                }
+            }
+            "rd.ssh.port" | "rooster.ssh.port" => {
+                if let Ok(port) = val.parse::<u16>() {
+                    if port > 0 {
+                        params.ssh_port = Some(port);
+                    }
                 }
             }
             "cryptdevice" => {
@@ -489,5 +717,74 @@ mod tests {
         assert!(!parse_cmdline("rd.luks.fido2=off").luks_fido2);
         assert!(parse_cmdline("rd.luks.fido2=0 rd.luks.fido2=1").luks_fido2);
         assert!(parse_cmdline("rd.luks.fido2=0 rd.luks.fido2=yes").luks_fido2);
+    }
+
+    #[test]
+    fn parse_ip_and_ssh_params() {
+        assert_eq!(parse_cmdline("ip=off").ip, Some(IpConfig::Off));
+        assert_eq!(parse_cmdline("ip=none").ip, Some(IpConfig::Off));
+        assert_eq!(
+            parse_cmdline("ip=dhcp").ip,
+            Some(IpConfig::Dhcp { interface: None })
+        );
+        assert_eq!(
+            parse_cmdline("ip=eth0:dhcp").ip,
+            Some(IpConfig::Dhcp {
+                interface: Some("eth0".to_string())
+            })
+        );
+        assert_eq!(
+            parse_cmdline("ip=:::::enp1s0:dhcp").ip,
+            Some(IpConfig::Dhcp {
+                interface: Some("enp1s0".to_string())
+            })
+        );
+        assert_eq!(
+            parse_cmdline("ip=192.168.1.50/24").ip,
+            Some(IpConfig::Static {
+                address: [192, 168, 1, 50],
+                prefix_len: 24,
+                gateway: None,
+                dns: None,
+                hostname: None,
+                interface: None,
+            })
+        );
+        assert_eq!(
+            parse_cmdline("ip=10.0.2.15::10.0.2.2:255.255.255.0:rooster-box:eth0:off:1.1.1.1").ip,
+            Some(IpConfig::Static {
+                address: [10, 0, 2, 15],
+                prefix_len: 24,
+                gateway: Some([10, 0, 2, 2]),
+                dns: Some([1, 1, 1, 1]),
+                hostname: Some("rooster-box".to_string()),
+                interface: Some("eth0".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_cmdline("ip=10.0.2.15::10.0.2.2:16::eth0:none").ip,
+            Some(IpConfig::Static {
+                address: [10, 0, 2, 15],
+                prefix_len: 16,
+                gateway: Some([10, 0, 2, 2]),
+                dns: None,
+                hostname: None,
+                interface: Some("eth0".to_string()),
+            })
+        );
+
+        let p = parse_cmdline("rd.neednet=1 rd.ssh=1 rd.ssh.port=2222");
+        assert!(p.neednet);
+        assert_eq!(p.ssh_enabled, Some(true));
+        assert_eq!(p.ssh_port, Some(2222));
+
+        let p2 = parse_cmdline("rd.neednet rooster.ssh rooster.ssh.port=2200");
+        assert!(p2.neednet);
+        assert_eq!(p2.ssh_enabled, Some(true));
+        assert_eq!(p2.ssh_port, Some(2200));
+
+        let p3 = parse_cmdline("rd.ssh=1 rd.ssh=0 rd.neednet=1 rd.neednet=0");
+        assert!(!p3.neednet);
+        assert_eq!(p3.ssh_enabled, Some(false));
     }
 }
