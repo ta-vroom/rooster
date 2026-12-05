@@ -1,3 +1,5 @@
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
 use std::fs::File;
 use std::io::{self, Read};
 use zeroize::{Zeroize, Zeroizing};
@@ -432,9 +434,155 @@ impl SecretKey {
     }
 }
 
+fn reduce_n(a: [u64; 4], carry: u64) -> [u64; 4] {
+    let (subbed, borrow) = sub_limbs(&a, &N);
+    if carry != 0 || borrow == 0 {
+        subbed
+    } else {
+        a
+    }
+}
+
+fn add_mod_n(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let (sum, carry) = add_limbs(a, b);
+    reduce_n(sum, carry)
+}
+
+fn mul_mod_n(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut acc = [0u64; 4];
+    for limb in b.iter().rev() {
+        for bit in (0..64).rev() {
+            acc = add_mod_n(&acc, &acc);
+            if (limb >> bit) & 1 == 1 {
+                acc = add_mod_n(&acc, a);
+            }
+        }
+    }
+    acc
+}
+
+fn inv_mod_n(a: &[u64; 4]) -> [u64; 4] {
+    let (n_minus_2, _) = sub_limbs(&N, &[2, 0, 0, 0]);
+    let mut res = [1u64, 0, 0, 0];
+    let mut base = *a;
+    for limb in n_minus_2 {
+        for bit in 0..64 {
+            if (limb >> bit) & 1 == 1 {
+                res = mul_mod_n(&res, &base);
+            }
+            base = mul_mod_n(&base, &base);
+        }
+    }
+    res
+}
+
+fn reduce_be_32_mod_n(bytes: &[u8; 32]) -> [u64; 4] {
+    let limbs = limbs_from_be_bytes(bytes);
+    if gte_limbs(&limbs, &N) {
+        sub_limbs(&limbs, &N).0
+    } else {
+        limbs
+    }
+}
+
+fn hmac_sha256_chunks(key: &[u8], chunks: &[&[u8]]) -> [u8; 32] {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key size");
+    for c in chunks {
+        mac.update(c);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+/// Deterministic RFC 6979 ECDSA-P256 signing over a 32-byte SHA-256 digest.
+/// Returns `(r, s)` as 32-byte big-endian integers.
+pub fn ecdsa_sign(priv_key: &[u8; 32], msg_hash: &[u8; 32]) -> io::Result<([u8; 32], [u8; 32])> {
+    let d_sk = SecretKey::from_bytes(priv_key)?;
+    let z = reduce_be_32_mod_n(msg_hash);
+    let g = JacobianPoint::from_affine_bytes(&GX_BYTES, &GY_BYTES)
+        .ok_or_else(|| io::Error::other("internal P-256 generator invalid"))?;
+
+    // RFC 6979 Section 3.2 with SHA-256
+    let mut v = [0x01u8; 32];
+    let mut k_hmac = Zeroizing::new([0x00u8; 32]);
+    let z_bytes = limbs_to_be_bytes(&z);
+
+    *k_hmac = hmac_sha256_chunks(&*k_hmac, &[&v, &[0x00], priv_key, &z_bytes]);
+    v = hmac_sha256_chunks(&*k_hmac, &[&v]);
+    *k_hmac = hmac_sha256_chunks(&*k_hmac, &[&v, &[0x01], priv_key, &z_bytes]);
+    v = hmac_sha256_chunks(&*k_hmac, &[&v]);
+
+    loop {
+        v = hmac_sha256_chunks(&*k_hmac, &[&v]);
+
+        let mut k_cand_bytes = Zeroizing::new(v);
+        if let Ok(k_sk) = SecretKey::from_bytes(&k_cand_bytes) {
+            if let Some((rx, _)) = g.scalar_mul(&k_sk.scalar).to_affine_bytes() {
+                let r = reduce_be_32_mod_n(&rx);
+                if !is_zero_limbs(&r) {
+                    let k_inv = inv_mod_n(&k_sk.scalar);
+                    let rd = mul_mod_n(&r, &d_sk.scalar);
+                    let z_plus_rd = add_mod_n(&z, &rd);
+                    let s = mul_mod_n(&k_inv, &z_plus_rd);
+                    if !is_zero_limbs(&s) {
+                        return Ok((limbs_to_be_bytes(&r), limbs_to_be_bytes(&s)));
+                    }
+                }
+            }
+        }
+        k_cand_bytes.zeroize();
+
+        *k_hmac = hmac_sha256_chunks(&*k_hmac, &[&v, &[0x00]]);
+        v = hmac_sha256_chunks(&*k_hmac, &[&v]);
+    }
+}
+
+/// Verifies an ECDSA-P256 signature `(r, s)` over a 32-byte digest against a 65-byte uncompressed point (`0x04 || x || y`).
+pub fn ecdsa_verify(
+    pub_uncompressed_65: &[u8],
+    msg_hash: &[u8; 32],
+    r_bytes: &[u8; 32],
+    s_bytes: &[u8; 32],
+) -> bool {
+    if pub_uncompressed_65.len() != 65 || pub_uncompressed_65[0] != 0x04 {
+        return false;
+    }
+    let Ok(qx) = <[u8; 32]>::try_from(&pub_uncompressed_65[1..33]) else {
+        return false;
+    };
+    let Ok(qy) = <[u8; 32]>::try_from(&pub_uncompressed_65[33..65]) else {
+        return false;
+    };
+    let Some(q) = JacobianPoint::from_affine_bytes(&qx, &qy) else {
+        return false;
+    };
+    let Some(g) = JacobianPoint::from_affine_bytes(&GX_BYTES, &GY_BYTES) else {
+        return false;
+    };
+
+    let r = limbs_from_be_bytes(r_bytes);
+    let s = limbs_from_be_bytes(s_bytes);
+    if is_zero_limbs(&r) || gte_limbs(&r, &N) || is_zero_limbs(&s) || gte_limbs(&s, &N) {
+        return false;
+    }
+
+    let z = reduce_be_32_mod_n(msg_hash);
+    let w = inv_mod_n(&s);
+    let u1 = mul_mod_n(&z, &w);
+    let u2 = mul_mod_n(&r, &w);
+
+    let pt = g.scalar_mul(&u1).add(&q.scalar_mul(&u2));
+    let Some((px, _)) = pt.to_affine_bytes() else {
+        return false;
+    };
+    let v = reduce_be_32_mod_n(&px);
+    v == r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     fn hex_to_32(hex: &str) -> [u8; 32] {
         assert_eq!(hex.len(), 64);
@@ -496,5 +644,42 @@ mod tests {
         // Coordinate >= p -> rejected
         let p_bytes = limbs_to_be_bytes(&P);
         assert!(sk.ecdh(&p_bytes, &GY_BYTES).is_err());
+    }
+
+    #[test]
+    fn ecdsa_sign_and_verify_roundtrip() {
+        let priv_bytes =
+            hex_to_32("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+        let sk = SecretKey::from_bytes(&priv_bytes).unwrap();
+        let (px, py) = sk.public_key().unwrap();
+        let mut pub65 = [0u8; 65];
+        pub65[0] = 0x04;
+        pub65[1..33].copy_from_slice(&px);
+        pub65[33..65].copy_from_slice(&py);
+
+        let digest: [u8; 32] = Sha256::digest(b"sample").into();
+        let (r, s) = ecdsa_sign(&priv_bytes, &digest).unwrap();
+
+        // RFC 6979 P-256 SHA-256("sample") expected test vector
+        assert_eq!(
+            r,
+            hex_to_32("EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716")
+        );
+        assert_eq!(
+            s,
+            hex_to_32("F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8")
+        );
+
+        assert!(ecdsa_verify(&pub65, &digest, &r, &s));
+
+        // Tampered digest fails
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 0x01;
+        assert!(!ecdsa_verify(&pub65, &bad_digest, &r, &s));
+
+        // Tampered signature fails
+        let mut bad_s = s;
+        bad_s[31] ^= 0x01;
+        assert!(!ecdsa_verify(&pub65, &digest, &r, &bad_s));
     }
 }

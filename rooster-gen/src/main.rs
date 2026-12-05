@@ -20,6 +20,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Build a compressed initramfs image
     Build {
@@ -56,6 +57,18 @@ enum Commands {
         /// Enable debug logging inside rooster-init
         #[arg(long)]
         debug: bool,
+        /// Include network drivers and enable early network bring-up
+        #[arg(long)]
+        enable_network: bool,
+        /// Path to OpenSSH authorized_keys file for remote LUKS unlock (enables SSH & network)
+        #[arg(long)]
+        ssh_authorized_keys: Option<PathBuf>,
+        /// Optional path to OpenSSH private host key file for initramfs SSH server
+        #[arg(long)]
+        ssh_host_key: Option<PathBuf>,
+        /// SSH server port for remote LUKS unlock (default 22)
+        #[arg(long)]
+        ssh_port: Option<u16>,
     },
     /// Inspect an existing initramfs image
     Inspect {
@@ -101,6 +114,10 @@ fn main() {
             force_load,
             extra_files,
             debug,
+            enable_network,
+            ssh_authorized_keys,
+            ssh_host_key,
+            ssh_port,
         } => {
             let mut gen_cfg = if let Some(cfg_path) = config {
                 let raw = match fs::read_to_string(&cfg_path) {
@@ -129,6 +146,20 @@ fn main() {
             }
             if debug {
                 gen_cfg.debug = true;
+            }
+            if enable_network {
+                gen_cfg.network.enable = true;
+            }
+            if let Some(keys_path) = ssh_authorized_keys {
+                gen_cfg.ssh.enable = true;
+                gen_cfg.network.enable = true;
+                gen_cfg.ssh.authorized_keys = Some(keys_path.to_string_lossy().into_owned());
+            }
+            if let Some(host_key_path) = ssh_host_key {
+                gen_cfg.ssh.host_key = Some(host_key_path.to_string_lossy().into_owned());
+            }
+            if let Some(port) = ssh_port {
+                gen_cfg.ssh.port = port;
             }
             gen_cfg.modules.extend(add_modules);
             gen_cfg.modules_force_load.extend(force_load);
@@ -184,6 +215,16 @@ fn main() {
                         cfg.modules_force_load,
                         cfg.builtin_modules.len()
                     );
+                    if cfg.network.enable || cfg.ssh.enable {
+                        println!(
+                            "network/ssh: net_enable={}, dhcp={}, ssh_enable={}, ssh_port={}, auth_keys={:?}",
+                            cfg.network.enable,
+                            cfg.network.dhcp,
+                            cfg.ssh.enable,
+                            cfg.ssh.port,
+                            cfg.ssh.authorized_keys
+                        );
+                    }
                 }
                 if list {
                     for entry in &report.entries {

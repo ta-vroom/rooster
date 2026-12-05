@@ -1,11 +1,14 @@
 mod blkid;
 mod dm;
+mod ed25519;
 mod fido2;
 mod fs;
 mod log;
 mod luks2;
 mod modules;
+mod net;
 mod p256;
+mod ssh;
 mod switch_root;
 mod syscall;
 mod tpm2;
@@ -14,15 +17,21 @@ mod uevent;
 use crate::blkid::{matches_root_spec, probe_block_device, DeviceProbe};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
+use crate::ssh::{
+    parse_authorized_keys, parse_openssh_private_key, HostKey, SshUnlockServer, UnlockOutcome,
+};
 use crate::uevent::{trigger_coldplug, UeventListener};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use rooster_common::cmdline::{parse_cmdline, BootParams, LuksMapping, RootSpec};
+use rooster_common::cmdline::{
+    parse_cmdline, parse_ipv4, parse_ipv4_cidr, BootParams, IpConfig, LuksMapping, RootSpec,
+};
 use rooster_common::config::InitConfig;
 use rooster_common::kmod::normalize_mod_name;
 use std::collections::HashSet;
 use std::fs::{self as stdfs, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -517,16 +526,132 @@ fn try_fido2_unlock(
     None
 }
 
+fn unlock_passphrase_with_ssh(
+    dev_file: &mut stdfs::File,
+    header: &luks2::Luks2Header,
+    mapping: &LuksMapping,
+    vol_idx: usize,
+    prompt: &str,
+    ssh_server: &SshUnlockServer,
+    logger: &Logger,
+) -> io::Result<Option<luks2::UnlockedVolume>> {
+    ssh_server.set_active_volume(vol_idx, prompt.to_string());
+
+    let mut console = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/console")
+        .ok();
+    let _guard = console
+        .as_ref()
+        .and_then(|c| TermiosGuard::disable_echo(c.as_raw_fd()));
+    if let Some(ref mut c) = console {
+        let _ = c.write_all(prompt.as_bytes());
+        let _ = c.flush();
+    }
+
+    let mut console_buf = Zeroizing::new(Vec::<u8>::new());
+    let mut attempts = 0usize;
+    let max_attempts = 5usize;
+
+    let result = loop {
+        if attempts >= max_attempts {
+            break None;
+        }
+
+        if let Some(attempt) = ssh_server.recv_attempt_timeout(Duration::from_millis(50)) {
+            if attempt.volume_index != vol_idx {
+                let _ = attempt.responder.send(UnlockOutcome::Done);
+                continue;
+            }
+            attempts += 1;
+            match luks2::unlock_luks2(dev_file, header, attempt.passphrase.as_bytes())? {
+                Some(vol) => {
+                    let _ = attempt.responder.send(UnlockOutcome::Unlocked);
+                    if console.is_some() {
+                        write_console_message("\n");
+                    }
+                    break Some(vol);
+                }
+                None => {
+                    let _ = attempt.responder.send(UnlockOutcome::Incorrect);
+                    logger.warn(&format!(
+                        "incorrect SSH passphrase for {} (attempt {attempts}/{max_attempts})",
+                        mapping.name
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if let Some(ref mut c) = console {
+            let mut pfd = libc::pollfd {
+                fd: c.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut byte = [0u8; 1];
+                match c.read(&mut byte) {
+                    Ok(1) => match byte[0] {
+                        b'\n' | b'\r' => {
+                            let _ = c.write_all(b"\n");
+                            let _ = c.flush();
+                            let pass =
+                                Zeroizing::new(String::from_utf8_lossy(&console_buf).into_owned());
+                            console_buf.clear();
+                            attempts += 1;
+                            match luks2::unlock_luks2(dev_file, header, pass.as_bytes())? {
+                                Some(vol) => break Some(vol),
+                                None => {
+                                    logger.warn(&format!(
+                                        "incorrect passphrase for {} (attempt {attempts}/{max_attempts})",
+                                        mapping.name
+                                    ));
+                                    if attempts < max_attempts {
+                                        let _ = c.write_all(prompt.as_bytes());
+                                        let _ = c.flush();
+                                    }
+                                }
+                            }
+                        }
+                        0x08 | 0x7f => {
+                            console_buf.pop();
+                        }
+                        b => {
+                            if console_buf.len() < 1024 {
+                                console_buf.push(b);
+                            }
+                        }
+                    },
+                    Ok(0) => {
+                        console = None;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    ssh_server.clear_active_volume();
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn unlock_luks_mappings(
     mappings: &[LuksMapping],
     enable_tpm2: bool,
     enable_fido2: bool,
+    ssh_server: Option<&SshUnlockServer>,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> io::Result<()> {
-    for mapping in mappings {
+    for (vol_idx, mapping) in mappings.iter().enumerate() {
         logger.info(&format!(
             "waiting for encrypted device {:?} -> {}",
             mapping.device, mapping.name
@@ -569,23 +694,35 @@ fn unlock_luks_mappings(
         }
 
         if unlocked.is_none() {
-            for attempt in 1..=3 {
-                let prompt = format!(
-                    "Enter passphrase for {} ({}): ",
-                    mapping.name,
-                    probe.dev_path.display()
-                );
-                let passphrase = read_passphrase(&prompt)?;
-                match luks2::unlock_luks2(&mut dev_file, &header, passphrase.as_bytes())? {
-                    Some(vol) => {
-                        unlocked = Some(vol);
-                        break;
-                    }
-                    None => {
-                        logger.warn(&format!(
-                            "incorrect passphrase for {} (attempt {attempt}/3)",
-                            mapping.name
-                        ));
+            let prompt = format!(
+                "Enter passphrase for {} ({}): ",
+                mapping.name,
+                probe.dev_path.display()
+            );
+            if let Some(srv) = ssh_server {
+                unlocked = unlock_passphrase_with_ssh(
+                    &mut dev_file,
+                    &header,
+                    mapping,
+                    vol_idx,
+                    &prompt,
+                    srv,
+                    logger,
+                )?;
+            } else {
+                for attempt in 1..=3 {
+                    let passphrase = read_passphrase(&prompt)?;
+                    match luks2::unlock_luks2(&mut dev_file, &header, passphrase.as_bytes())? {
+                        Some(vol) => {
+                            unlocked = Some(vol);
+                            break;
+                        }
+                        None => {
+                            logger.warn(&format!(
+                                "incorrect passphrase for {} (attempt {attempt}/3)",
+                                mapping.name
+                            ));
+                        }
                     }
                 }
             }
@@ -620,6 +757,110 @@ fn unlock_luks_mappings(
         ));
     }
     Ok(())
+}
+
+fn resolve_effective_ssh(
+    params: &BootParams,
+    config: &InitConfig,
+) -> Option<(u16, String, Option<String>)> {
+    let enabled = params.ssh_enabled.unwrap_or(config.ssh.enable);
+    if !enabled || params.luks_mappings.is_empty() {
+        return None;
+    }
+    let port = params.ssh_port.unwrap_or(config.ssh.port);
+    let auth_keys = config
+        .ssh
+        .authorized_keys
+        .clone()
+        .unwrap_or_else(|| "/etc/rooster/authorized_keys".to_string());
+    Some((port, auth_keys, config.ssh.host_key.clone()))
+}
+
+fn resolve_effective_network(
+    params: &BootParams,
+    config: &InitConfig,
+    ssh_active: bool,
+) -> Option<IpConfig> {
+    if let Some(ref ip) = params.ip {
+        return match ip {
+            IpConfig::Off => None,
+            other => Some(other.clone()),
+        };
+    }
+
+    if !(params.neednet || config.network.enable || ssh_active) {
+        return None;
+    }
+
+    if !config.network.dhcp {
+        if let Some(ref static_ip) = config.network.static_ip {
+            if let Some((address, prefix_len)) = parse_ipv4_cidr(static_ip) {
+                let gateway = config.network.gateway.as_deref().and_then(parse_ipv4);
+                return Some(IpConfig::Static {
+                    address,
+                    prefix_len,
+                    gateway,
+                    dns: None,
+                    hostname: None,
+                    interface: config.network.interface.clone(),
+                });
+            }
+        }
+    }
+
+    Some(IpConfig::Dhcp {
+        interface: config.network.interface.clone(),
+    })
+}
+
+fn start_ssh_unlock_server(
+    port: u16,
+    auth_keys_path: &str,
+    host_key_path: Option<&str>,
+    debug: bool,
+    logger: &Logger,
+) -> Option<SshUnlockServer> {
+    let auth_raw = match stdfs::read_to_string(auth_keys_path) {
+        Ok(s) => s,
+        Err(e) => {
+            logger.warn(&format!(
+                "SSH unlock enabled but failed to read authorized_keys {auth_keys_path}: {e}"
+            ));
+            return None;
+        }
+    };
+    let authorized_keys = parse_authorized_keys(&auth_raw);
+    if authorized_keys.is_empty() {
+        logger.warn(&format!(
+            "SSH unlock enabled but no valid keys found in {auth_keys_path}"
+        ));
+        return None;
+    }
+
+    let host_key = if let Some(hk_path) = host_key_path {
+        match stdfs::read_to_string(hk_path).and_then(|pem| parse_openssh_private_key(&pem)) {
+            Ok(hk) => hk,
+            Err(e) => {
+                logger.warn(&format!(
+                    "failed to load SSH host key {hk_path} ({e}); generating ephemeral Ed25519 host key"
+                ));
+                HostKey::generate_ephemeral_ed25519().ok()?
+            }
+        }
+    } else {
+        HostKey::generate_ephemeral_ed25519().ok()?
+    };
+
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    match SshUnlockServer::start(bind_addr, authorized_keys, host_key, Logger::new(debug)) {
+        Ok(srv) => Some(srv),
+        Err(e) => {
+            logger.warn(&format!(
+                "failed to start SSH unlock server on port {port}: {e}"
+            ));
+            None
+        }
+    }
 }
 
 fn run() -> io::Result<()> {
@@ -666,15 +907,58 @@ fn run() -> io::Result<()> {
     }
 
     let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));
-    unlock_luks_mappings(
+
+    let ssh_cfg = resolve_effective_ssh(&params, &config);
+    let net_cfg = resolve_effective_network(&params, &config, ssh_cfg.is_some());
+
+    let configured_net = if let Some(ref ip_cfg) = net_cfg {
+        let net_timeout = Duration::from_secs(config.network.timeout_secs.max(1));
+        match net::bring_up_network(ip_cfg, &mut loader, &listener, net_timeout, &logger) {
+            Ok(net) => Some(net),
+            Err(e) => {
+                logger.warn(&format!("early network bring-up failed: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut ssh_server = if configured_net.is_some() {
+        if let Some((port, ref auth_keys_path, ref host_key_path)) = ssh_cfg {
+            start_ssh_unlock_server(
+                port,
+                auth_keys_path,
+                host_key_path.as_deref(),
+                debug,
+                &logger,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let unlock_res = unlock_luks_mappings(
         &params.luks_mappings,
         params.luks_tpm2,
         params.luks_fido2,
+        ssh_server.as_ref(),
         &mut loader,
         &listener,
         timeout,
         &logger,
-    )?;
+    );
+
+    if let Some(ref mut srv) = ssh_server {
+        srv.finish_and_shutdown();
+    }
+    if let Some(ref net) = configured_net {
+        net::teardown_network(net, &logger);
+    }
+
+    unlock_res?;
 
     let root_spec = params.root.clone().ok_or_else(|| {
         io::Error::new(

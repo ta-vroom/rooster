@@ -90,7 +90,8 @@ jobs:
             cryptsetup \
             swtpm \
             swtpm-tools \
-            tpm2-tools
+            tpm2-tools \
+            openssh-client
           if ! ls /boot/vmlinuz-* >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends linux-image-virtual
           fi
@@ -117,3 +118,6 @@ jobs:
 
       - name: Run QEMU TPM2 auto-unlock boot tests
         run: ./tests/qemu-tpm2.sh
+
+      - name: Run QEMU network & SSH unlock boot tests
+        run: ./tests/qemu-ssh.sh
