@@ -40,6 +40,8 @@ pub struct ModuleLoader<B: ModuleBackend> {
     aliases_by_prefix: AliasRangeMap,
     wildcard_aliases: AliasRangeVec,
     seen_modaliases: HashSet<String>,
+    builtins_loaded: bool,
+    raw_builtins: Vec<String>,
     builtins: HashSet<String>,
     blacklist: HashSet<String>,
     module_params: HashMap<String, Vec<String>>,
@@ -96,7 +98,7 @@ fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
 impl<B: ModuleBackend> ModuleLoader<B> {
     pub fn from_dir(
         modules_dir: PathBuf,
-        builtins: HashSet<String>,
+        builtins: impl IntoIterator<Item = String>,
         blacklist: HashSet<String>,
         module_params: HashMap<String, Vec<String>>,
         backend: B,
@@ -111,13 +113,27 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             aliases_by_prefix: HashMap::new(),
             wildcard_aliases: Vec::new(),
             seen_modaliases: HashSet::new(),
-            builtins,
+            builtins_loaded: false,
+            raw_builtins: builtins.into_iter().collect(),
+            builtins: HashSet::new(),
             blacklist,
             module_params,
             loaded: HashSet::new(),
             loading: HashSet::new(),
             backend,
         }
+    }
+
+    fn ensure_builtins_loaded(&mut self) {
+        if self.builtins_loaded {
+            return;
+        }
+        self.builtins_loaded = true;
+        self.builtins = self
+            .raw_builtins
+            .drain(..)
+            .map(|s| normalize_mod_name(&s))
+            .collect();
     }
 
     fn ensure_deps_loaded(&mut self) {
@@ -148,9 +164,11 @@ impl<B: ModuleBackend> ModuleLoader<B> {
 
     pub fn load_module(&mut self, name: &str, logger: Option<&Logger>) -> io::Result<()> {
         let norm = normalize_mod_name(name);
-        if norm.is_empty()
-            || self.loaded.contains(&norm)
-            || self.builtins.contains(&norm)
+        if norm.is_empty() || self.loaded.contains(&norm) {
+            return Ok(());
+        }
+        self.ensure_builtins_loaded();
+        if self.builtins.contains(&norm)
             || self.blacklist.contains(&norm)
             || self.loading.contains(&norm)
         {
@@ -368,14 +386,16 @@ alias crypto-aes* crypto_drv
 
         let mut loader = ModuleLoader::from_dir(
             dir.clone(),
-            ["ext4".to_string()].into_iter().collect(),
+            ["ext4-fs".to_string()],
             HashSet::new(),
             HashMap::new(),
             MockBackend::new(),
         );
+        assert!(!loader.builtins_loaded);
 
-        // Built-in module must not trigger loading modules.dep or modules.alias.
-        loader.load_module("ext4", None).unwrap();
+        // Built-in module must normalize builtins lazily without loading modules.dep or modules.alias.
+        loader.load_module("ext4_fs", None).unwrap();
+        assert!(loader.builtins_loaded);
         assert!(!loader.deps_loaded);
         assert!(!loader.aliases_loaded);
 

@@ -2,16 +2,21 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Mutex;
 
+enum KmsgState {
+    Unopened,
+    Open(std::fs::File),
+    Unavailable,
+}
+
 pub struct Logger {
-    kmsg: Mutex<Option<std::fs::File>>,
+    kmsg: Mutex<KmsgState>,
     debug: bool,
 }
 
 impl Logger {
     pub fn new(debug: bool) -> Self {
-        let kmsg = OpenOptions::new().write(true).open("/dev/kmsg").ok();
         Self {
-            kmsg: Mutex::new(kmsg),
+            kmsg: Mutex::new(KmsgState::Unopened),
             debug,
         }
     }
@@ -36,11 +41,18 @@ impl Logger {
 
     fn write_line(&self, level: u8, msg: &str) {
         let formatted = format!("<{level}>rooster: {msg}\n");
-        if let Ok(mut guard) = self.kmsg.lock()
-            && let Some(ref mut file) = *guard
-            && file.write_all(formatted.as_bytes()).is_ok()
-        {
-            return;
+        if let Ok(mut guard) = self.kmsg.lock() {
+            if matches!(*guard, KmsgState::Unopened) {
+                *guard = match OpenOptions::new().write(true).open("/dev/kmsg") {
+                    Ok(f) => KmsgState::Open(f),
+                    Err(_) => KmsgState::Unavailable,
+                };
+            }
+            if let KmsgState::Open(ref mut file) = *guard
+                && file.write_all(formatted.as_bytes()).is_ok()
+            {
+                return;
+            }
         }
         let _ = std::io::stderr().write_all(format!("rooster: {msg}\n").as_bytes());
     }

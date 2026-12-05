@@ -6,7 +6,7 @@ on:
       iterations:
         description: Number of timed QEMU boot iterations per candidate
         required: false
-        default: "5"
+        default: "7"
         type: string
       booster_ref:
         description: Booster git tag/branch or "latest" for the latest GitHub release
@@ -131,7 +131,7 @@ jobs:
           ROOSTER_INIT_MIN_BIN: ${{ github.workspace }}/bench-bins/rooster-init-minimal
           BOOSTER_BIN: ${{ github.workspace }}/bench-bins/booster
           BOOSTER_INIT_BIN: ${{ github.workspace }}/bench-bins/booster-init
-          ITERATIONS: ${{ github.event.inputs.iterations || '5' }}
+          ITERATIONS: ${{ github.event.inputs.iterations || '7' }}
           COMPRESSION: ${{ github.event.inputs.compression || 'zstd' }}
           OUTPUT_MD: benchmark-report.md
           OUTPUT_JSON: benchmark-results.json

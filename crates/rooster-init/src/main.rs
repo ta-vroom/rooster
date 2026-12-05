@@ -34,7 +34,7 @@ mod zfs;
 
 #[cfg(any(feature = "verity", feature = "zfs"))]
 use crate::blkid::probe_block_device;
-use crate::blkid::{DeviceProbe, matches_root_spec, probe_block_device_for_spec};
+use crate::blkid::{DeviceProbe, ProbeOpts, matches_root_spec, probe_block_device_for_spec};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 #[cfg(feature = "ssh")]
@@ -57,8 +57,6 @@ use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline};
 use rooster_common::cmdline::{parse_ipv4, parse_ipv4_cidr};
 use rooster_common::config::InitConfig;
 use rooster_common::features::{INIT_FEATURES_PREFIX, INIT_FEATURES_SUFFIX};
-use rooster_common::kmod::normalize_mod_name;
-use std::collections::HashSet;
 use std::fs as stdfs;
 #[cfg(any(feature = "luks2", feature = "ab"))]
 use std::fs::OpenOptions;
@@ -154,7 +152,11 @@ fn read_init_config() -> InitConfig {
         .unwrap_or_default()
 }
 
-fn scan_existing_block_devices(spec: &RootSpec, logger: &Logger) -> Option<DeviceProbe> {
+fn scan_existing_block_devices(
+    spec: &RootSpec,
+    probe_opts: ProbeOpts,
+    logger: &Logger,
+) -> Option<DeviceProbe> {
     let entries = stdfs::read_dir("/sys/class/block").ok()?;
     let block_dir = Path::new("/sys/class/block");
     let mut parts = Vec::new();
@@ -169,7 +171,7 @@ fn scan_existing_block_devices(spec: &RootSpec, logger: &Logger) -> Option<Devic
     }
 
     for name in parts.into_iter().chain(disks) {
-        if let Some(probe) = probe_block_device_for_spec(&name, spec) {
+        if let Some(probe) = probe_block_device_for_spec(&name, spec, probe_opts) {
             logger.debug(&format!(
                 "probed {}: fs={:?} partuuid={:?}",
                 probe.dev_path.display(),
@@ -211,17 +213,18 @@ fn assemble_storage(
 
 fn discover_block_device(
     spec: &RootSpec,
+    probe_opts: ProbeOpts,
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> Option<DeviceProbe> {
-    if let Some(found) = scan_existing_block_devices(spec, logger) {
+    if let Some(found) = scan_existing_block_devices(spec, probe_opts, logger) {
         return Some(found);
     }
     if assemble_storage(params, loader, logger)
-        && let Some(found) = scan_existing_block_devices(spec, logger)
+        && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
     {
         return Some(found);
     }
@@ -243,13 +246,13 @@ fn discover_block_device(
                     && let Some(ref devname) = ev.devname
                 {
                     let short = devname.rsplit('/').next().unwrap_or(devname);
-                    if let Some(probe) = probe_block_device_for_spec(short, spec)
+                    if let Some(probe) = probe_block_device_for_spec(short, spec, probe_opts)
                         && matches_root_spec(&probe, spec)
                     {
                         return Some(probe);
                     }
                     if assemble_storage(params, loader, logger)
-                        && let Some(found) = scan_existing_block_devices(spec, logger)
+                        && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
                     {
                         return Some(found);
                     }
@@ -258,7 +261,7 @@ fn discover_block_device(
             Ok(None) => {
                 // Periodic fallback scan in case a device node appeared slightly after uevent.
                 let _ = assemble_storage(params, loader, logger);
-                if let Some(found) = scan_existing_block_devices(spec, logger) {
+                if let Some(found) = scan_existing_block_devices(spec, probe_opts, logger) {
                     return Some(found);
                 }
             }
@@ -270,7 +273,7 @@ fn discover_block_device(
     }
 
     let _ = assemble_storage(params, loader, logger);
-    scan_existing_block_devices(spec, logger)
+    scan_existing_block_devices(spec, probe_opts, logger)
 }
 
 #[cfg(feature = "zfs")]
@@ -353,9 +356,6 @@ fn mount_root(
             )
         })?;
 
-    // Ensure filesystem driver is loaded (best-effort if builtin).
-    let _ = loader.load_module(fstype, Some(logger));
-
     let mut flags: libc::c_ulong = 0;
     if !params.rw {
         flags |= libc::MS_RDONLY as libc::c_ulong;
@@ -388,7 +388,7 @@ fn mount_root(
     };
 
     let dev_str = probe.dev_path.to_string_lossy();
-    logger.info(&format!(
+    logger.debug(&format!(
         "mounting {} as {} ({}) onto /newroot",
         dev_str,
         fstype,
@@ -399,13 +399,26 @@ fn mount_root(
         }
     ));
 
-    syscall::mount(
+    match syscall::mount(
         Some(&dev_str),
         "/newroot",
         Some(fstype),
         flags,
         data.as_deref(),
-    )?;
+    ) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
+            let _ = loader.load_module(fstype, Some(logger));
+            syscall::mount(
+                Some(&dev_str),
+                "/newroot",
+                Some(fstype),
+                flags,
+                data.as_deref(),
+            )?;
+        }
+        Err(e) => return Err(e),
+    }
     Ok(flags)
 }
 
@@ -924,6 +937,7 @@ fn unlock_passphrase_with_ssh(
 #[allow(clippy::too_many_arguments)]
 fn unlock_luks_mappings(
     mappings: &[LuksMapping],
+    probe_opts: ProbeOpts,
     params: &BootParams,
     enable_tpm2: bool,
     enable_fido2: bool,
@@ -948,14 +962,21 @@ fn unlock_luks_mappings(
             "waiting for encrypted device {:?} -> {}",
             mapping.device, mapping.name
         ));
-        let probe =
-            discover_block_device(&mapping.device, params, loader, listener, timeout, logger)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("timed out waiting for LUKS2 device ({:?})", mapping.device),
-                    )
-                })?;
+        let probe = discover_block_device(
+            &mapping.device,
+            probe_opts,
+            params,
+            loader,
+            listener,
+            timeout,
+            logger,
+        )
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out waiting for LUKS2 device ({:?})", mapping.device),
+            )
+        })?;
 
         let maj_min = probe.major_minor.ok_or_else(|| {
             io::Error::new(
@@ -1227,19 +1248,22 @@ fn activate_verity_and_mount(
     root_hash_raw: &str,
     hash_offset: u64,
     verity_options: &[String],
+    probe_opts: ProbeOpts,
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> io::Result<(PathBuf, libc::c_ulong)> {
-    let data_probe = discover_block_device(data_spec, params, loader, listener, timeout, logger)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("timed out waiting for dm-verity data device ({data_spec:?})"),
-            )
-        })?;
+    let data_probe = discover_block_device(
+        data_spec, probe_opts, params, loader, listener, timeout, logger,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("timed out waiting for dm-verity data device ({data_spec:?})"),
+        )
+    })?;
     let data_maj_min = data_probe.major_minor.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1253,14 +1277,15 @@ fn activate_verity_and_mount(
     let hash_probe = if hash_spec == data_spec {
         data_probe.clone()
     } else {
-        discover_block_device(hash_spec, params, loader, listener, timeout, logger).ok_or_else(
-            || {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("timed out waiting for dm-verity hash device ({hash_spec:?})"),
-                )
-            },
-        )?
+        discover_block_device(
+            hash_spec, probe_opts, params, loader, listener, timeout, logger,
+        )
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out waiting for dm-verity hash device ({hash_spec:?})"),
+            )
+        })?
     };
     let hash_maj_min = hash_probe.major_minor.ok_or_else(|| {
         io::Error::new(
@@ -1446,13 +1471,14 @@ fn slot_hash_offset(slot: Slot, params: &BootParams, config: &InitConfig) -> Opt
 #[cfg(feature = "ab")]
 fn read_ab_state_from_device(
     spec: &RootSpec,
+    probe_opts: ProbeOpts,
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> Option<(PathBuf, AbState)> {
-    let probe = discover_block_device(spec, params, loader, listener, timeout, logger)?;
+    let probe = discover_block_device(spec, probe_opts, params, loader, listener, timeout, logger)?;
     let mut file = match stdfs::File::open(&probe.dev_path) {
         Ok(f) => f,
         Err(e) => {
@@ -1507,6 +1533,7 @@ fn write_ab_state_to_device(path: &Path, state: &AbState, logger: &Logger) {
 fn mount_ab_root(
     params: &BootParams,
     config: &InitConfig,
+    probe_opts: ProbeOpts,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
@@ -1528,9 +1555,15 @@ fn mount_ab_root(
         .clone()
         .or_else(|| config.ab.state_device.as_deref().and_then(parse_root_spec))
     {
-        if let Some((path, state)) =
-            read_ab_state_from_device(&state_spec, params, loader, listener, timeout, logger)
-        {
+        if let Some((path, state)) = read_ab_state_from_device(
+            &state_spec,
+            probe_opts,
+            params,
+            loader,
+            listener,
+            timeout,
+            logger,
+        ) {
             let mut list = state.candidate_order(fallback);
             if list.is_empty() {
                 logger.warn("no bootable slots marked in A/B state; falling back to default slot");
@@ -1589,6 +1622,7 @@ fn mount_ab_root(
                     &root_hash,
                     hash_offset_opt.unwrap_or(0),
                     &verity_options,
+                    probe_opts,
                     params,
                     loader,
                     listener,
@@ -1620,17 +1654,18 @@ fn mount_ab_root(
             }
         } else {
             let attempt = (|| -> io::Result<libc::c_ulong> {
-                let probe =
-                    discover_block_device(&data_spec, params, loader, listener, timeout, logger)
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                format!(
-                                    "timed out waiting for slot '{}' root device ({data_spec:?})",
-                                    slot.as_str()
-                                ),
-                            )
-                        })?;
+                let probe = discover_block_device(
+                    &data_spec, probe_opts, params, loader, listener, timeout, logger,
+                )
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for slot '{}' root device ({data_spec:?})",
+                            slot.as_str()
+                        ),
+                    )
+                })?;
                 let flags = mount_root(&probe, params, false, loader, logger)?;
                 verify_mounted_init(&params.init)?;
                 Ok(flags)
@@ -1660,10 +1695,12 @@ fn mount_ab_root(
 }
 
 #[cfg(feature = "verity")]
+#[allow(clippy::too_many_arguments)]
 fn mount_single_verity_root(
     root_hash: &str,
     params: &BootParams,
     config: &InitConfig,
+    probe_opts: ProbeOpts,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
@@ -1723,6 +1760,7 @@ fn mount_single_verity_root(
         root_hash,
         hash_offset_opt.unwrap_or(0),
         &verity_options,
+        probe_opts,
         params,
         loader,
         listener,
@@ -1743,7 +1781,7 @@ fn run() -> io::Result<()> {
 
     let debug = config.debug || params.debug;
     let logger = Logger::new(debug);
-    logger.info("rooster-init starting");
+    logger.debug("rooster-init starting");
     let features_str = compiled_features_str();
     logger.debug(&format!(
         "features: {}",
@@ -1755,15 +1793,11 @@ fn run() -> io::Result<()> {
     ));
     logger.debug(&format!("cmdline: {}", cmdline_str.trim()));
 
-    let builtins: HashSet<String> = config
-        .builtin_modules
-        .iter()
-        .map(|s| normalize_mod_name(s))
-        .collect();
+    let probe_opts = ProbeOpts::for_boot(&params, &config);
 
     let mut loader = ModuleLoader::from_dir(
         PathBuf::from("/usr/lib/modules"),
-        builtins,
+        config.builtin_modules.clone(),
         params.blacklist.clone(),
         params.module_params.clone(),
         KernelBackend,
@@ -1842,6 +1876,7 @@ fn run() -> io::Result<()> {
     #[cfg(feature = "luks2")]
     let unlock_res = unlock_luks_mappings(
         &params.luks_mappings,
+        probe_opts,
         &params,
         params.luks_tpm2,
         params.luks_fido2,
@@ -1903,7 +1938,15 @@ fn run() -> io::Result<()> {
     let root_mount_flags = if ab_active {
         #[cfg(feature = "ab")]
         {
-            mount_ab_root(&params, &config, &mut loader, &listener, timeout, &logger)?
+            mount_ab_root(
+                &params,
+                &config,
+                probe_opts,
+                &mut loader,
+                &listener,
+                timeout,
+                &logger,
+            )?
         }
         #[cfg(not(feature = "ab"))]
         {
@@ -1916,6 +1959,7 @@ fn run() -> io::Result<()> {
                 root_hash,
                 &params,
                 &config,
+                probe_opts,
                 &mut loader,
                 &listener,
                 timeout,
@@ -1971,6 +2015,7 @@ fn run() -> io::Result<()> {
 
             let probe = discover_block_device(
                 &root_spec,
+                probe_opts,
                 &params,
                 &mut loader,
                 &listener,
@@ -2001,7 +2046,7 @@ fn run() -> io::Result<()> {
     }
 
     let init_args = vec![params.init.clone()];
-    logger.info(&format!("switching root to {}", params.init));
+    logger.debug(&format!("switching root to {}", params.init));
     listener.stop();
     switch_root::switch_root("/newroot", &params.init, &init_args)
 }

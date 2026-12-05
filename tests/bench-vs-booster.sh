@@ -7,7 +7,7 @@ ROOSTER_INIT_MIN_BIN="${ROOSTER_INIT_MIN_BIN:-}"
 BOOSTER_BIN="${BOOSTER_BIN:-booster}"
 BOOSTER_INIT_BIN="${BOOSTER_INIT_BIN:-/usr/lib/booster/init}"
 BOOSTER_VERSION="${BOOSTER_VERSION:-unknown}"
-ITERATIONS="${ITERATIONS:-5}"
+ITERATIONS="${ITERATIONS:-7}"
 WARMUP_ITERATIONS="${WARMUP_ITERATIONS:-1}"
 COMPRESSION="${COMPRESSION:-zstd}"
 OUTPUT_JSON="${OUTPUT_JSON:-}"
@@ -307,58 +307,96 @@ run_single_boot() {
     local log_file="$WORKDIR/qemu-${id}-${phase}-${iter}.log"
     local cmdline="console=ttyS0 root=UUID=$FIXED_UUID rw panic=1 printk.time=1"
 
-    local start_ns end_ns rc
-    start_ns="$(date +%s%N)"
-    set +e
-    timeout 90s qemu-system-x86_64 \
-        "${KVM_ARGS[@]}" \
-        -cpu max \
-        -m 1024M \
-        -kernel "$KIMAGE" \
-        -initrd "$img" \
-        -drive "file=$WORKDIR/disk.img,format=raw,if=virtio,snapshot=on" \
-        -append "$cmdline" \
-        -nographic \
-        -no-reboot \
-        >"$log_file" 2>&1
-    rc=$?
-    set -e
-    end_ns="$(date +%s%N)"
-
-    if ! grep -q "BENCH_BOOT_OK" "$log_file"; then
-        echo "error: QEMU boot failed for $id ($phase #$iter, exit=$rc). Serial log:" >&2
-        cat "$log_file" >&2
-        exit 1
-    fi
-
-    if [[ "$phase" == "timed" ]]; then
-        local wall_ms
-        wall_ms="$(awk -v s="$start_ns" -v e="$end_ns" 'BEGIN { printf "%.3f", (e - s) / 1000000.0 }')"
-        python3 - "$id" "$iter" "$wall_ms" "$log_file" >> "$BOOT_RUNS_TSV" <<'PYEOF'
+    local tsv_line
+    tsv_line="$(
+        python3 - \
+            "$id" "$phase" "$iter" "$log_file" \
+            "$KIMAGE" "$img" "$WORKDIR/disk.img" "$cmdline" "${KVM_ARGS[@]}" <<'PYEOF'
 import re
+import subprocess
 import sys
+import threading
+import time
 
-cand_id, iter_str, wall_ms, log_path = sys.argv[1:5]
-with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-    text = f.read()
+cand_id, phase, iter_str, log_path, kimage, initrd, disk_img, cmdline = sys.argv[1:9]
+kvm_args = sys.argv[9:]
 
-mono_match = re.search(r"BENCH_BOOT_OK\s+monotonic_ms=([0-9]+(?:\.[0-9]+)?)", text)
-if not mono_match:
-    sys.stderr.write(f"error: failed to parse monotonic_ms from {log_path}\n")
+cmd = [
+    "qemu-system-x86_64",
+    *kvm_args,
+    "-cpu", "max",
+    "-m", "1024M",
+    "-kernel", kimage,
+    "-initrd", initrd,
+    "-drive", f"file={disk_img},format=raw,if=virtio,snapshot=on",
+    "-append", cmdline,
+    "-nographic",
+    "-no-reboot",
+]
+
+t0 = time.monotonic()
+proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+timed_out = threading.Event()
+
+
+def on_timeout():
+    timed_out.set()
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+timer = threading.Timer(90.0, on_timeout)
+timer.start()
+
+boot_ok_time = None
+chunks = []
+try:
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        if boot_ok_time is None and b"BENCH_BOOT_OK" in raw_line:
+            boot_ok_time = time.monotonic()
+        chunks.append(raw_line)
+    rc = proc.wait()
+finally:
+    timer.cancel()
+
+raw_log = b"".join(chunks)
+with open(log_path, "wb") as lf:
+    lf.write(raw_log)
+
+text = raw_log.decode("utf-8", errors="replace")
+
+if timed_out.is_set() or boot_ok_time is None:
+    reason = "timed out after 90s" if timed_out.is_set() else f"exit={rc}"
+    sys.stderr.write(f"error: QEMU boot failed for {cand_id} ({phase} #{iter_str}, {reason}). Serial log:\n")
+    sys.stderr.write(text)
     sys.exit(1)
-monotonic_ms = float(mono_match.group(1))
 
-init_match = re.search(r"\[\s*([0-9]+(?:\.[0-9]+)?)\]\s+Run /init as init process", text)
-kmsg_match = re.search(r"\[\s*([0-9]+(?:\.[0-9]+)?)\]\s+BENCH_BOOT_KMSG", text)
-if init_match and kmsg_match:
-    run_init_ms = float(init_match.group(1)) * 1000.0
-    kmsg_ms = float(kmsg_match.group(1)) * 1000.0
-    initramfs_ms = f"{kmsg_ms - run_init_ms:.3f}"
-else:
-    initramfs_ms = "null"
+if phase == "timed":
+    wall_ms = (boot_ok_time - t0) * 1000.0
+    mono_match = re.search(r"BENCH_BOOT_OK\s+monotonic_ms=([0-9]+(?:\.[0-9]+)?)", text)
+    if not mono_match:
+        sys.stderr.write(f"error: failed to parse monotonic_ms from {log_path}\n")
+        sys.exit(1)
+    monotonic_ms = float(mono_match.group(1))
 
-print(f"{cand_id}\t{iter_str}\t{wall_ms}\t{monotonic_ms:.3f}\t{initramfs_ms}")
+    init_match = re.search(r"\[\s*([0-9]+(?:\.[0-9]+)?)\]\s+Run /init as init process", text)
+    kmsg_match = re.search(r"\[\s*([0-9]+(?:\.[0-9]+)?)\]\s+BENCH_BOOT_KMSG", text)
+    if init_match and kmsg_match:
+        run_init_ms = float(init_match.group(1)) * 1000.0
+        kmsg_ms = float(kmsg_match.group(1)) * 1000.0
+        initramfs_ms = f"{kmsg_ms - run_init_ms:.3f}"
+    else:
+        initramfs_ms = "null"
+
+    print(f"{cand_id}\t{iter_str}\t{wall_ms:.3f}\t{monotonic_ms:.3f}\t{initramfs_ms}")
 PYEOF
+    )"
+
+    if [[ "$phase" == "timed" && -n "$tsv_line" ]]; then
+        printf '%s\n' "$tsv_line" >> "$BOOT_RUNS_TSV"
     fi
 }
 
@@ -575,7 +613,7 @@ lines.extend([
     "",
     "### 3. QEMU Bootup Speed",
     "",
-    "| Candidate | Initramfs (`Run /init` -> `/sbin/init`) | vs Booster | Kernel-to-Init (`CLOCK_MONOTONIC`) | vs Booster | Total QEMU Wall Time | vs Booster |",
+    "| Candidate | Initramfs (`Run /init` -> `/sbin/init`) | vs Booster | Kernel-to-Init (`CLOCK_MONOTONIC`) | vs Booster | Host Boot Wall Time (QEMU -> `/sbin/init`) | vs Booster |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
 ])
 

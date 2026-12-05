@@ -1,7 +1,43 @@
-use rooster_common::cmdline::{RootSpec, normalize_uuid};
+use rooster_common::cmdline::{BootParams, RootSpec, normalize_uuid};
+use rooster_common::config::InitConfig;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeOpts {
+    pub check_md_tail: bool,
+    pub check_zfs: bool,
+}
+
+impl ProbeOpts {
+    #[cfg(any(
+        test,
+        feature = "verity",
+        feature = "lvm",
+        feature = "mdraid",
+        feature = "zfs"
+    ))]
+    pub const fn all() -> Self {
+        Self {
+            check_md_tail: true,
+            check_zfs: true,
+        }
+    }
+
+    pub fn for_boot(params: &BootParams, config: &InitConfig) -> Self {
+        Self {
+            check_md_tail: cfg!(feature = "mdraid")
+                && params.md_enabled
+                && (config.mdraid.enable || !params.md_uuids.is_empty()),
+            check_zfs: cfg!(feature = "zfs")
+                && params.zfs_enabled
+                && (config.zfs.enable
+                    || matches!(params.root, Some(RootSpec::Zfs(_)))
+                    || params.rootfstype.as_deref() == Some("zfs")),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsInfo {
@@ -161,21 +197,24 @@ fn parse_md_v1_sb(sb: &[u8]) -> Option<FsInfo> {
     })
 }
 
-fn probe_mdraid_member<R: Read + Seek>(
-    reader: &mut R,
-    head: &[u8],
-    dev_size: u64,
-) -> io::Result<Option<FsInfo>> {
-    const MD_SB_MAGIC: u32 = 0xa92b_4efc;
-
+fn probe_mdraid_head(head: &[u8]) -> Option<FsInfo> {
     // v1.2 at 4096, v1.1 at 0 (already in head)
     for off in [4096usize, 0usize] {
         if let Some(sb) = head.get(off..off + 256)
             && let Some(info) = parse_md_v1_sb(sb)
         {
-            return Ok(Some(info));
+            return Some(info);
         }
     }
+    None
+}
+
+fn probe_mdraid_tail<R: Read + Seek>(
+    reader: &mut R,
+    head: &[u8],
+    dev_size: u64,
+) -> io::Result<Option<FsInfo>> {
+    const MD_SB_MAGIC: u32 = 0xa92b_4efc;
 
     let mut sb = [0u8; 256];
     // v1.0 near end of device
@@ -255,21 +294,43 @@ fn probe_zfs_member<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>
     Ok(None)
 }
 
+#[cfg(test)]
 pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
-    let dev_size = reader.seek(SeekFrom::End(0))?;
+    probe_filesystem_with_opts(reader, ProbeOpts::all())
+}
+
+pub fn probe_filesystem_with_opts<R: Read + Seek>(
+    reader: &mut R,
+    opts: ProbeOpts,
+) -> io::Result<Option<FsInfo>> {
     let mut head_buf = [0u8; 8192];
     let head_len = read_at_up_to(reader, 0, &mut head_buf)?;
     let head = &head_buf[..head_len];
 
     // 0. Check container/volume signatures first (MD RAID, LVM2 PV, ZFS vdev) so
     // raw RAID/PV/ZFS member partitions are not misidentified as inner filesystems.
-    if let Some(info) = probe_mdraid_member(reader, head, dev_size)? {
+    if let Some(info) = probe_mdraid_head(head) {
+        return Ok(Some(info));
+    }
+
+    let dev_size = if opts.check_md_tail || opts.check_zfs {
+        Some(reader.seek(SeekFrom::End(0))?)
+    } else {
+        None
+    };
+
+    if opts.check_md_tail
+        && let Some(sz) = dev_size
+        && let Some(info) = probe_mdraid_tail(reader, head, sz)?
+    {
         return Ok(Some(info));
     }
     if let Some(info) = probe_lvm2_pv_from_head(head) {
         return Ok(Some(info));
     }
-    if dev_size >= 0x20008
+    if opts.check_zfs
+        && let Some(sz) = dev_size
+        && sz >= 0x20008
         && let Some(info) = probe_zfs_member(reader)?
     {
         return Ok(Some(info));
@@ -629,9 +690,9 @@ fn probe_parent_partition(dev_name: &str, pnum: u32) -> Option<PartInfo> {
         .find(|p| p.part_num == pnum)
 }
 
-fn probe_dev_fs(dev_path: &Path) -> Option<FsInfo> {
+fn probe_dev_fs(dev_path: &Path, opts: ProbeOpts) -> Option<FsInfo> {
     let mut file = File::open(dev_path).ok()?;
-    probe_filesystem(&mut file).ok().flatten()
+    probe_filesystem_with_opts(&mut file, opts).ok().flatten()
 }
 
 #[cfg(any(
@@ -645,7 +706,7 @@ pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
         return None;
     }
     let dev_path = PathBuf::from("/dev").join(dev_name);
-    let fs = probe_dev_fs(&dev_path);
+    let fs = probe_dev_fs(&dev_path, ProbeOpts::all());
     let (major_minor, partn, mut part_label) = read_uevent_info(dev_name);
 
     let mut part_uuid = None;
@@ -667,7 +728,11 @@ pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
     })
 }
 
-pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<DeviceProbe> {
+pub fn probe_block_device_for_spec(
+    dev_name: &str,
+    spec: &RootSpec,
+    opts: ProbeOpts,
+) -> Option<DeviceProbe> {
     if is_zero_size_block_dev(dev_name) {
         return None;
     }
@@ -680,7 +745,7 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
                 return None;
             }
             let (major_minor, _, _) = read_uevent_info(dev_name);
-            let fs = probe_dev_fs(&dev_path);
+            let fs = probe_dev_fs(&dev_path, opts);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -694,7 +759,7 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
             if major_minor != Some((*maj, *min)) {
                 return None;
             }
-            let fs = probe_dev_fs(&dev_path);
+            let fs = probe_dev_fs(&dev_path, opts);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -707,7 +772,7 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
             let (major_minor, partn, mut part_label) = read_uevent_info(dev_name);
             let pnum = partn?;
             if part_label.as_deref() == Some(lbl.as_str()) {
-                let fs = probe_dev_fs(&dev_path);
+                let fs = probe_dev_fs(&dev_path, opts);
                 return Some(DeviceProbe {
                     dev_path,
                     fs,
@@ -724,7 +789,7 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
                 return None;
             }
             part_label = info.part_label;
-            let fs = probe_dev_fs(&dev_path);
+            let fs = probe_dev_fs(&dev_path, opts);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -740,7 +805,7 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
             if !info.part_uuid.eq_ignore_ascii_case(u) {
                 return None;
             }
-            let fs = probe_dev_fs(&dev_path);
+            let fs = probe_dev_fs(&dev_path, opts);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -750,7 +815,7 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
             })
         }
         RootSpec::Uuid(u) => {
-            let fs = probe_dev_fs(&dev_path)?;
+            let fs = probe_dev_fs(&dev_path, opts)?;
             if !fs
                 .uuid
                 .as_ref()
@@ -768,7 +833,7 @@ pub fn probe_block_device_for_spec(dev_name: &str, spec: &RootSpec) -> Option<De
             })
         }
         RootSpec::Label(l) => {
-            let fs = probe_dev_fs(&dev_path)?;
+            let fs = probe_dev_fs(&dev_path, opts)?;
             if fs.label.as_deref() != Some(l.as_str()) {
                 return None;
             }
@@ -1091,5 +1156,67 @@ mod tests {
         zfs[0x20800..0x20808].copy_from_slice(&0x00ba_b10cu64.to_le_bytes());
         let zfs_info = probe_filesystem(&mut Cursor::new(zfs)).unwrap().unwrap();
         assert_eq!(zfs_info.fs_type, "zfs_member");
+    }
+
+    #[test]
+    fn probe_opts_skips_tail_and_zfs_seeks_when_disabled() {
+        struct CountingSeekReader {
+            inner: Cursor<Vec<u8>>,
+            end_seeks: usize,
+        }
+
+        impl Read for CountingSeekReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+
+        impl Seek for CountingSeekReader {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                if matches!(pos, SeekFrom::End(_)) {
+                    self.end_seeks += 1;
+                }
+                self.inner.seek(pos)
+            }
+        }
+
+        let fast_opts = ProbeOpts {
+            check_md_tail: false,
+            check_zfs: false,
+        };
+
+        // Ext4 superblock detected with zero SeekFrom::End calls.
+        let mut ext4 = vec![0u8; 0x40000];
+        ext4[0x438..0x43A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        ext4[0x460..0x464].copy_from_slice(&0x0040u32.to_le_bytes());
+        let mut reader = CountingSeekReader {
+            inner: Cursor::new(ext4),
+            end_seeks: 0,
+        };
+        let info = probe_filesystem_with_opts(&mut reader, fast_opts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.fs_type, "ext4");
+        assert_eq!(reader.end_seeks, 0);
+
+        // MD v1.2 at offset 4096 is still detected from head buffer even with check_md_tail=false.
+        let mut md12 = vec![0u8; 8192];
+        md12[4096..4100].copy_from_slice(&0xa92b_4efcu32.to_le_bytes());
+        md12[4100..4104].copy_from_slice(&1u32.to_le_bytes());
+        md12[4096 + 92..4096 + 96].copy_from_slice(&2u32.to_le_bytes());
+        let md_info = probe_filesystem_with_opts(&mut Cursor::new(md12), fast_opts)
+            .unwrap()
+            .unwrap();
+        assert_eq!(md_info.fs_type, "linux_raid_member");
+
+        // ZFS is skipped when check_zfs=false.
+        let mut zfs = vec![0u8; 0x40000];
+        zfs[0x4000..0x4004].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        zfs[0x20800..0x20808].copy_from_slice(&0x00ba_b10cu64.to_le_bytes());
+        assert!(
+            probe_filesystem_with_opts(&mut Cursor::new(zfs), fast_opts)
+                .unwrap()
+                .is_none()
+        );
     }
 }
