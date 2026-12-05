@@ -16,6 +16,14 @@ clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 flate2 = "1"
 zstd = "0.12"
+argon2 = "0.5"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+xts-mode = "0.5"
+base64 = "0.22"
+zeroize = "1"
 
 [profile.release]
 opt-level = "z"

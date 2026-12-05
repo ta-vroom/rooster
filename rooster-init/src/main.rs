@@ -1,6 +1,8 @@
 mod blkid;
+mod dm;
 mod fs;
 mod log;
+mod luks2;
 mod modules;
 mod switch_root;
 mod syscall;
@@ -10,15 +12,17 @@ use crate::blkid::{matches_root_spec, probe_block_device, DeviceProbe};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 use crate::uevent::{trigger_coldplug, UeventListener};
-use rooster_common::cmdline::{parse_cmdline, BootParams, RootSpec};
+use rooster_common::cmdline::{parse_cmdline, BootParams, LuksMapping, RootSpec};
 use rooster_common::config::InitConfig;
 use rooster_common::kmod::normalize_mod_name;
 use std::collections::HashSet;
-use std::fs as stdfs;
-use std::io;
+use std::fs::{self as stdfs, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 fn read_init_config() -> InitConfig {
     stdfs::read_to_string("/etc/rooster.init.json")
@@ -46,7 +50,7 @@ fn scan_existing_block_devices(spec: &RootSpec, logger: &Logger) -> Option<Devic
     None
 }
 
-fn discover_root(
+fn discover_block_device(
     spec: &RootSpec,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
@@ -167,6 +171,206 @@ fn mount_root(
     )
 }
 
+struct TermiosGuard {
+    fd: i32,
+    orig: libc::termios,
+}
+
+impl TermiosGuard {
+    fn disable_echo(fd: i32) -> Option<Self> {
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+            return None;
+        }
+        let mut raw = orig;
+        raw.c_lflag &= !(libc::ECHO as libc::tcflag_t);
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return None;
+        }
+        Some(Self { fd, orig })
+    }
+}
+
+impl Drop for TermiosGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
+fn read_line_unbuffered<R: Read>(reader: &mut R) -> io::Result<Zeroizing<String>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if byte[0] != b'\r' {
+                    buf.push(byte[0]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let s = String::from_utf8_lossy(&buf).into_owned();
+    Ok(Zeroizing::new(s))
+}
+
+fn read_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
+    if let Ok(mut console) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/console")
+    {
+        let _guard = TermiosGuard::disable_echo(console.as_raw_fd());
+        console.write_all(prompt.as_bytes())?;
+        console.flush()?;
+        let line = read_line_unbuffered(&mut console)?;
+        let _ = console.write_all(b"\n");
+        let _ = console.flush();
+        return Ok(line);
+    }
+
+    let mut stdout = io::stdout();
+    stdout.write_all(prompt.as_bytes())?;
+    stdout.flush()?;
+    let stdin = io::stdin();
+    let _guard = TermiosGuard::disable_echo(stdin.as_raw_fd());
+    let mut lock = stdin.lock();
+    let line = read_line_unbuffered(&mut lock)?;
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
+    Ok(line)
+}
+
+fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
+    for mod_name in ["dm_mod", "dm_crypt"] {
+        if let Err(e) = loader.load_module(mod_name, Some(logger)) {
+            logger.debug(&format!(
+                "module '{mod_name}' not loaded (may be built-in): {e}"
+            ));
+        }
+    }
+
+    for tok in cipher.split(['-', ':']).filter(|s| !s.is_empty()) {
+        loader.load_by_modalias(&format!("crypto-{tok}"), Some(logger));
+    }
+
+    for alias in ["crypto-skcipher", "crypto-cryptd", "crypto-gf128mul"] {
+        loader.load_by_modalias(alias, Some(logger));
+    }
+
+    for mod_name in [
+        "xts",
+        "aes_generic",
+        "aesni_intel",
+        "cbc",
+        "essiv",
+        "sha256_generic",
+        "cryptd",
+        "crypto_simd",
+    ] {
+        let _ = loader.load_module(mod_name, Some(logger));
+    }
+}
+
+fn unlock_luks_mappings(
+    mappings: &[LuksMapping],
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<()> {
+    for mapping in mappings {
+        logger.info(&format!(
+            "waiting for encrypted device {:?} -> {}",
+            mapping.device, mapping.name
+        ));
+        let probe = discover_block_device(&mapping.device, loader, listener, timeout, logger)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out waiting for LUKS2 device ({:?})", mapping.device),
+                )
+            })?;
+
+        let maj_min = probe.major_minor.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "missing major:minor for LUKS2 backing device {}",
+                    probe.dev_path.display()
+                ),
+            )
+        })?;
+
+        let mut dev_file = stdfs::File::open(&probe.dev_path)?;
+        let header = luks2::parse_luks2_header(&mut dev_file)?;
+        logger.debug(&format!(
+            "LUKS2 header on {}: uuid={} label={:?}",
+            probe.dev_path.display(),
+            header.uuid,
+            header.label
+        ));
+
+        let mut unlocked = None;
+        for attempt in 1..=3 {
+            let prompt = format!(
+                "Enter passphrase for {} ({}): ",
+                mapping.name,
+                probe.dev_path.display()
+            );
+            let passphrase = read_passphrase(&prompt)?;
+            match luks2::unlock_luks2(&mut dev_file, &header, passphrase.as_bytes())? {
+                Some(vol) => {
+                    unlocked = Some(vol);
+                    break;
+                }
+                None => {
+                    logger.warn(&format!(
+                        "incorrect passphrase for {} (attempt {attempt}/3)",
+                        mapping.name
+                    ));
+                }
+            }
+        }
+
+        let vol = unlocked.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("failed to unlock LUKS2 volume {}", mapping.name),
+            )
+        })?;
+
+        load_dm_crypt_modules(&vol.cipher, loader, logger);
+
+        let ctrl_path = Path::new("/dev/mapper/control");
+        let ctrl_deadline = Instant::now() + Duration::from_secs(2);
+        while !ctrl_path.exists() {
+            if Instant::now() >= ctrl_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "/dev/mapper/control not found (is dm-mod loaded or built in?)",
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let mapper_path = dm::activate_crypt_device(mapping, &probe.dev_path, maj_min, &vol)?;
+        logger.info(&format!(
+            "unlocked LUKS2 volume {} -> {}",
+            probe.dev_path.display(),
+            mapper_path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn run() -> io::Result<()> {
     fs::mount_virtual_filesystems()?;
 
@@ -210,6 +414,15 @@ fn run() -> io::Result<()> {
         }
     }
 
+    let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));
+    unlock_luks_mappings(
+        &params.luks_mappings,
+        &mut loader,
+        &listener,
+        timeout,
+        &logger,
+    )?;
+
     let root_spec = params.root.clone().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -217,9 +430,8 @@ fn run() -> io::Result<()> {
         )
     })?;
 
-    let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));
-    let probe =
-        discover_root(&root_spec, &mut loader, &listener, timeout, &logger).ok_or_else(|| {
+    let probe = discover_block_device(&root_spec, &mut loader, &listener, timeout, &logger)
+        .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("timed out waiting for root device ({root_spec:?})"),

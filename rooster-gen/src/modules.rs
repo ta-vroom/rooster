@@ -30,7 +30,9 @@ const BOOT_PREFIXES: &[&str] = &[
     "kernel/fs/nls/",
     "kernel/fs/erofs/",
     "kernel/fs/squashfs/",
-    "kernel/crypto/crc32c",
+    "kernel/crypto/",
+    "kernel/arch/x86/crypto/",
+    "kernel/lib/crypto/",
     "kernel/lib/crc",
 ];
 

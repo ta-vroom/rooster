@@ -12,6 +12,15 @@ pub enum RootSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuksMapping {
+    pub device: RootSpec,
+    pub name: String,
+    pub allow_discards: bool,
+    pub no_read_workqueue: bool,
+    pub no_write_workqueue: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootParams {
     pub root: Option<RootSpec>,
     pub rootfstype: Option<String>,
@@ -22,6 +31,7 @@ pub struct BootParams {
     pub debug: bool,
     pub module_params: HashMap<String, Vec<String>>,
     pub blacklist: HashSet<String>,
+    pub luks_mappings: Vec<LuksMapping>,
 }
 
 impl Default for BootParams {
@@ -36,6 +46,7 @@ impl Default for BootParams {
             debug: false,
             module_params: HashMap::new(),
             blacklist: HashSet::new(),
+            luks_mappings: Vec::new(),
         }
     }
 }
@@ -107,8 +118,54 @@ fn parse_root_spec(val: &str) -> Option<RootSpec> {
     Some(RootSpec::Path(val.to_string()))
 }
 
+pub fn normalize_uuid(uuid: &str) -> String {
+    uuid.chars()
+        .filter(|&c| c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn parse_luks_device_spec(spec: &str) -> Option<RootSpec> {
+    if spec.is_empty() {
+        return None;
+    }
+    if spec.starts_with('/')
+        || spec.starts_with("UUID=")
+        || spec.starts_with("PARTUUID=")
+        || spec.starts_with("LABEL=")
+        || spec.starts_with("PARTLABEL=")
+    {
+        parse_root_spec(spec)
+    } else {
+        Some(RootSpec::Uuid(spec.to_string()))
+    }
+}
+
+fn apply_luks_options(mapping: &mut LuksMapping, opts: &str) {
+    for opt in opts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match opt {
+            "discard" | "allow-discards" => mapping.allow_discards = true,
+            "no-read-workqueue" => mapping.no_read_workqueue = true,
+            "no-write-workqueue" => mapping.no_write_workqueue = true,
+            _ => {}
+        }
+    }
+}
+
+fn mapping_matches_uuid(mapping: &LuksMapping, uuid: &str) -> bool {
+    let target = normalize_uuid(uuid);
+    if target.is_empty() {
+        return false;
+    }
+    match &mapping.device {
+        RootSpec::Uuid(u) | RootSpec::PartUuid(u) => normalize_uuid(u) == target,
+        _ => false,
+    }
+}
+
 pub fn parse_cmdline(input: &str) -> BootParams {
     let mut params = BootParams::default();
+    let mut pending_luks_options: Vec<String> = Vec::new();
 
     for token in split_cmdline_tokens(input) {
         if token == "ro" {
@@ -162,6 +219,74 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                     params.blacklist.insert(normalize_mod_name(m));
                 }
             }
+            "rd.luks.name" => {
+                if let Some((spec_str, name)) = val.rsplit_once('=') {
+                    if !name.is_empty() {
+                        if let Some(device) = parse_luks_device_spec(spec_str) {
+                            if let RootSpec::Uuid(ref u) = device {
+                                if let Some(existing) = params
+                                    .luks_mappings
+                                    .iter_mut()
+                                    .find(|m| mapping_matches_uuid(m, u))
+                                {
+                                    existing.name = name.to_string();
+                                    continue;
+                                }
+                            }
+                            params.luks_mappings.push(LuksMapping {
+                                device,
+                                name: name.to_string(),
+                                allow_discards: false,
+                                no_read_workqueue: false,
+                                no_write_workqueue: false,
+                            });
+                        }
+                    }
+                }
+            }
+            "rd.luks.uuid" => {
+                let uuid = val.strip_prefix("luks-").unwrap_or(val);
+                if !uuid.is_empty()
+                    && !params
+                        .luks_mappings
+                        .iter()
+                        .any(|m| mapping_matches_uuid(m, uuid))
+                {
+                    params.luks_mappings.push(LuksMapping {
+                        device: RootSpec::Uuid(uuid.to_string()),
+                        name: format!("luks-{uuid}"),
+                        allow_discards: false,
+                        no_read_workqueue: false,
+                        no_write_workqueue: false,
+                    });
+                }
+            }
+            "rd.luks.options" => {
+                if !val.is_empty() {
+                    pending_luks_options.push(val.to_string());
+                }
+            }
+            "cryptdevice" => {
+                let mut parts = val.splitn(3, ':');
+                let spec_str = parts.next().unwrap_or("");
+                let name = parts.next().unwrap_or("");
+                let opts = parts.next().unwrap_or("");
+                if !name.is_empty() {
+                    if let Some(device) = parse_root_spec(spec_str) {
+                        let mut mapping = LuksMapping {
+                            device,
+                            name: name.to_string(),
+                            allow_discards: false,
+                            no_read_workqueue: false,
+                            no_write_workqueue: false,
+                        };
+                        if !opts.is_empty() {
+                            apply_luks_options(&mut mapping, opts);
+                        }
+                        params.luks_mappings.push(mapping);
+                    }
+                }
+            }
             other => {
                 if let Some((mod_name, param_name)) = other.split_once('.') {
                     // Ignore rooster.* / rd.* / systemd.* namespace keys; treat kernel module params `<mod>.<param>=<val>`.
@@ -177,6 +302,21 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                             .push(format!("{param_name}={val}"));
                     }
                 }
+            }
+        }
+    }
+
+    for entry in pending_luks_options {
+        if let Some((uuid_prefix, opts)) = entry.split_once('=') {
+            let uuid = uuid_prefix.strip_prefix("luks-").unwrap_or(uuid_prefix);
+            for mapping in &mut params.luks_mappings {
+                if mapping_matches_uuid(mapping, uuid) {
+                    apply_luks_options(mapping, opts);
+                }
+            }
+        } else {
+            for mapping in &mut params.luks_mappings {
+                apply_luks_options(mapping, &entry);
             }
         }
     }
@@ -225,5 +365,75 @@ mod tests {
 
         let p3 = parse_cmdline("root=0802");
         assert_eq!(p3.root, Some(RootSpec::MajorMinor(8, 2)));
+    }
+
+    #[test]
+    fn parse_luks_params() {
+        let p1 = parse_cmdline(
+            "rd.luks.options=discard rd.luks.name=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee=cryptroot root=/dev/mapper/cryptroot",
+        );
+        assert_eq!(
+            p1.luks_mappings,
+            vec![LuksMapping {
+                device: RootSpec::Uuid("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_string()),
+                name: "cryptroot".to_string(),
+                allow_discards: true,
+                no_read_workqueue: false,
+                no_write_workqueue: false,
+            }]
+        );
+
+        let p2 = parse_cmdline(
+            "rd.luks.name=UUID=11112222-3333-4444-5555-666677778888=root_crypt rd.luks.options=11112222333344445555666677778888=allow-discards,no-read-workqueue",
+        );
+        assert_eq!(
+            p2.luks_mappings,
+            vec![LuksMapping {
+                device: RootSpec::Uuid("11112222-3333-4444-5555-666677778888".to_string()),
+                name: "root_crypt".to_string(),
+                allow_discards: true,
+                no_read_workqueue: true,
+                no_write_workqueue: false,
+            }]
+        );
+
+        let p3 =
+            parse_cmdline("rd.luks.uuid=luks-deadbeef-0001 rd.luks.options=no-write-workqueue");
+        assert_eq!(
+            p3.luks_mappings,
+            vec![LuksMapping {
+                device: RootSpec::Uuid("deadbeef-0001".to_string()),
+                name: "luks-deadbeef-0001".to_string(),
+                allow_discards: false,
+                no_read_workqueue: false,
+                no_write_workqueue: true,
+            }]
+        );
+
+        let p4 = parse_cmdline(
+            "cryptdevice=PARTUUID=9999-8888:encroot:allow-discards,no-read-workqueue,no-write-workqueue",
+        );
+        assert_eq!(
+            p4.luks_mappings,
+            vec![LuksMapping {
+                device: RootSpec::PartUuid("9999-8888".to_string()),
+                name: "encroot".to_string(),
+                allow_discards: true,
+                no_read_workqueue: true,
+                no_write_workqueue: true,
+            }]
+        );
+
+        let p5 = parse_cmdline("cryptdevice=UUID=aaaa-bbbb:plaincrypt");
+        assert_eq!(
+            p5.luks_mappings,
+            vec![LuksMapping {
+                device: RootSpec::Uuid("aaaa-bbbb".to_string()),
+                name: "plaincrypt".to_string(),
+                allow_discards: false,
+                no_read_workqueue: false,
+                no_write_workqueue: false,
+            }]
+        );
     }
 }

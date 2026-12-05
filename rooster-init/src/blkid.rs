@@ -1,4 +1,4 @@
-use rooster_common::cmdline::RootSpec;
+use rooster_common::cmdline::{normalize_uuid, RootSpec};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -93,9 +93,20 @@ fn is_all_zero(b: &[u8]) -> bool {
 }
 
 pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
-    // 1. Check offset 0x00 (XFS, Squashfs, VFAT boot sector)
+    // 1. Check offset 0x00 (LUKS2, XFS, Squashfs, VFAT boot sector)
     let mut sec0 = [0u8; 512];
     if read_at(reader, 0, &mut sec0)? {
+        // LUKS2: magic "LUKS\xba\xbe" at 0x00, version 2 (BE) at 0x06,
+        // label at 0x18 (48 bytes), uuid at 0xA8 (40 bytes)
+        if &sec0[0..6] == b"LUKS\xba\xbe" && u16::from_be_bytes([sec0[6], sec0[7]]) == 2 {
+            let label = parse_c_str(&sec0[24..72]);
+            let uuid = parse_c_str(&sec0[168..208]);
+            return Ok(Some(FsInfo {
+                fs_type: "crypto_LUKS",
+                uuid,
+                label,
+            }));
+        }
         // XFS: "XFSB" at 0x00, UUID at 0x20, label at 0x6C (12 bytes)
         if &sec0[0..4] == b"XFSB" {
             let uuid: [u8; 16] = sec0[0x20..0x30].try_into().unwrap();
@@ -416,7 +427,7 @@ pub fn matches_root_spec(probe: &DeviceProbe, spec: &RootSpec) -> bool {
             .fs
             .as_ref()
             .and_then(|f| f.uuid.as_ref())
-            .is_some_and(|found| found.eq_ignore_ascii_case(u)),
+            .is_some_and(|found| normalize_uuid(found) == normalize_uuid(u)),
         RootSpec::Label(l) => probe
             .fs
             .as_ref()
@@ -590,5 +601,34 @@ mod tests {
         ));
         assert!(matches_root_spec(&probe, &RootSpec::MajorMinor(254, 2)));
         assert!(!matches_root_spec(&probe, &RootSpec::MajorMinor(8, 1)));
+    }
+
+    #[test]
+    fn probes_luks2_header_and_matches_unhyphenated_uuid() {
+        let mut luks = vec![0u8; 4096];
+        luks[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        luks[6..8].copy_from_slice(&2u16.to_be_bytes());
+        luks[24..36].copy_from_slice(b"rooster-luks");
+        luks[168..204].copy_from_slice(b"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+
+        let info = probe_filesystem(&mut Cursor::new(luks)).unwrap().unwrap();
+        assert_eq!(info.fs_type, "crypto_LUKS");
+        assert_eq!(
+            info.uuid.as_deref(),
+            Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        );
+        assert_eq!(info.label.as_deref(), Some("rooster-luks"));
+
+        let probe = DeviceProbe {
+            dev_path: PathBuf::from("/dev/vda2"),
+            fs: Some(info),
+            part_uuid: None,
+            part_label: None,
+            major_minor: Some((254, 2)),
+        };
+        assert!(matches_root_spec(
+            &probe,
+            &RootSpec::Uuid("AAAAAAAABBBB4CCC8DDDEEEEEEEEEEEE".into())
+        ));
     }
 }

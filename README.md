@@ -16,7 +16,8 @@ The workspace consists of three crates:
   - Reads `/etc/rooster.init.json` and `/proc/cmdline`.
   - Force-loads configured modules, scans `/sys/devices/**/modalias`, opens a `NETLINK_KOBJECT_UEVENT` socket, and triggers kernel coldplug uevents.
   - Resolves `modules.dep` hard dependencies and `modules.softdep` pre/post dependencies, loading uncompressed `.ko` modules via `finit_module(2)`.
-  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, plus GPT & MBR partition tables) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, or `major:minor`.
+  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `crypto_LUKS` LUKS2, plus GPT & MBR partition tables) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, or `major:minor`.
+  - Unlocks LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) and activates `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
 - **`rooster-gen`**: Host CLI (`rooster`) to build and inspect initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
@@ -100,6 +101,10 @@ rooster inspect /boot/initramfs-rooster.img --list
 | `rooster.debug` / `rd.debug` | Enable verbose debug logging to `/dev/kmsg` |
 | `module_blacklist=<a,b>` / `rd.driver.blacklist=<a,b>` | Comma-separated list of modules not to load |
 | `<mod>.<param>=<val>` | Module parameters passed to `finit_module(2)` |
+| `rd.luks.name=<spec>=<name>` | Unlock LUKS2 device (`<uuid>`, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, or path) as `/dev/mapper/<name>` |
+| `rd.luks.uuid=<uuid>` | Unlock LUKS2 device by UUID as `/dev/mapper/luks-<uuid>` |
+| `rd.luks.options=[<uuid>=]<opts>` | Comma-separated LUKS2 dm-crypt options (`discard`/`allow-discards`, `no-read-workqueue`, `no-write-workqueue`) |
+| `cryptdevice=<spec>:<name>[:<opts>]` | Unlock LUKS2 device as `/dev/mapper/<name>` with optional comma-separated dm-crypt options |
 
 ## Testing & CI
 
@@ -111,19 +116,20 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the end-to-end QEMU boot test (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, and a readable kernel image in `/boot/vmlinuz-*`):
+Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, and a readable kernel image in `/boot/vmlinuz-*`):
 
 ```sh
 cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
 cargo build --release -p rooster-gen
 ./tests/qemu-boot.sh
+./tests/qemu-luks2.sh
 ```
 
 GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
 
 ## Roadmap / Planned Features
 
-- **LUKS2 / `dm-crypt` unlocking**: Passphrase unlock (Argon2id key derivation) and device-mapper (`dm-crypt`) volume activation.
+- ~~**LUKS2 / `dm-crypt` unlocking**~~ *(implemented)*: Passphrase unlock (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) and device-mapper (`dm-crypt`) volume activation via `/dev/mapper/control`.
 - **TPM2 auto-unlock**: PCR-bound / sealed LUKS2 token unlocking via TPM2.
 - **Network bring-up & remote SSH unlock**: Early NIC link-up, DHCP, and remote SSH unlocking of encrypted volumes (e.g., `ssh-var-luks`).
 - **`dm-verity` / A/B verified rootfs**: Verified read-only rootfs mounting and A/B slot selection.

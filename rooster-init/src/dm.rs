@@ -1,0 +1,374 @@
+use crate::luks2::UnlockedVolume;
+use rooster_common::cmdline::LuksMapping;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+const DM_VERSION_MAJOR: u32 = 4;
+const DM_VERSION_MINOR: u32 = 0;
+const DM_VERSION_PATCHLEVEL: u32 = 0;
+
+const DM_DEV_CREATE: u64 = 0xC138_FD03;
+const DM_DEV_REMOVE: u64 = 0xC138_FD04;
+const DM_DEV_SUSPEND: u64 = 0xC138_FD06;
+const DM_TABLE_LOAD: u64 = 0xC138_FD09;
+const BLKGETSIZE64: u64 = 0x8008_1272;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DmIoctl {
+    pub version: [u32; 3],
+    pub data_size: u32,
+    pub data_start: u32,
+    pub target_count: u32,
+    pub open_count: i32,
+    pub flags: u32,
+    pub event_nr: u32,
+    pub padding: u32,
+    pub dev: u64,
+    pub name: [u8; 128],
+    pub uuid: [u8; 129],
+    pub data: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DmTargetSpec {
+    pub sector_start: u64,
+    pub length: u64,
+    pub status: i32,
+    pub next: u32,
+    pub target_type: [u8; 16],
+}
+
+impl Default for DmIoctl {
+    fn default() -> Self {
+        Self {
+            version: [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL],
+            data_size: std::mem::size_of::<Self>() as u32,
+            data_start: std::mem::size_of::<Self>() as u32,
+            target_count: 0,
+            open_count: 0,
+            flags: 0,
+            event_nr: 0,
+            padding: 0,
+            dev: 0,
+            name: [0u8; 128],
+            uuid: [0u8; 129],
+            data: [0u8; 7],
+        }
+    }
+}
+
+fn copy_cstr_field(dst: &mut [u8], val: &str) -> io::Result<()> {
+    let bytes = val.as_bytes();
+    if bytes.len() >= dst.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("device-mapper field too long: {val}"),
+        ));
+    }
+    dst.fill(0);
+    dst[..bytes.len()].copy_from_slice(bytes);
+    Ok(())
+}
+
+fn dm_ioctl_call(fd: i32, req: u64, buf: &mut [u8]) -> io::Result<()> {
+    let rc = unsafe { libc::ioctl(fd, req as _, buf.as_mut_ptr()) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn query_block_size_bytes(dev_path: &Path) -> io::Result<u64> {
+    let file = File::open(dev_path)?;
+    let mut size_bytes: u64 = 0;
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            BLKGETSIZE64 as _,
+            &mut size_bytes as *mut u64,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(size_bytes)
+}
+
+fn encode_hex(bytes: &[u8]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn format_dm_crypt_params(
+    mapping: &LuksMapping,
+    backing_maj_min: (u32, u32),
+    vol: &UnlockedVolume,
+) -> Zeroizing<String> {
+    let key_hex = encode_hex(&vol.volume_key);
+    let offset_sectors = vol.data_offset_bytes / 512;
+
+    let mut opts = Vec::new();
+    if vol.sector_size != 512 {
+        opts.push(format!("sector_size:{}", vol.sector_size));
+    }
+    if mapping.allow_discards {
+        opts.push("allow_discards".to_string());
+    }
+    if mapping.no_read_workqueue {
+        opts.push("no_read_workqueue".to_string());
+    }
+    if mapping.no_write_workqueue {
+        opts.push("no_write_workqueue".to_string());
+    }
+
+    let mut params = Zeroizing::new(format!(
+        "{} {} {} {}:{} {}",
+        vol.cipher,
+        key_hex.as_str(),
+        vol.iv_tweak,
+        backing_maj_min.0,
+        backing_maj_min.1,
+        offset_sectors
+    ));
+
+    if !opts.is_empty() {
+        params.push_str(&format!(" {} {}", opts.len(), opts.join(" ")));
+    }
+    params
+}
+
+fn dm_dev_remove(ctrl_fd: i32, name: &str) {
+    let mut hdr = DmIoctl::default();
+    if copy_cstr_field(&mut hdr.name, name).is_err() {
+        return;
+    }
+    let mut buf = vec![0u8; std::mem::size_of::<DmIoctl>()];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&hdr as *const DmIoctl) as *const u8,
+            buf.as_mut_ptr(),
+            std::mem::size_of::<DmIoctl>(),
+        );
+    }
+    let _ = dm_ioctl_call(ctrl_fd, DM_DEV_REMOVE, &mut buf);
+}
+
+pub fn activate_crypt_device(
+    mapping: &LuksMapping,
+    backing_dev: &Path,
+    backing_maj_min: (u32, u32),
+    vol: &UnlockedVolume,
+) -> io::Result<PathBuf> {
+    let dev_bytes = query_block_size_bytes(backing_dev)?;
+    if dev_bytes <= vol.data_offset_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "backing device {} ({} bytes) is smaller than LUKS2 data offset ({})",
+                backing_dev.display(),
+                dev_bytes,
+                vol.data_offset_bytes
+            ),
+        ));
+    }
+
+    let offset_sectors = vol.data_offset_bytes / 512;
+    let length_sectors = match vol.data_size_bytes {
+        Some(sz) => sz / 512,
+        None => (dev_bytes - vol.data_offset_bytes) / 512,
+    };
+    if length_sectors == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LUKS2 data segment has zero sectors",
+        ));
+    }
+    let _ = offset_sectors;
+
+    let ctrl = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/mapper/control")?;
+    let ctrl_fd = ctrl.as_raw_fd();
+
+    let hdr_size = std::mem::size_of::<DmIoctl>();
+    let spec_size = std::mem::size_of::<DmTargetSpec>();
+
+    // 1. DM_DEV_CREATE
+    let dm_uuid = format!(
+        "CRYPT-LUKS2-{}-{}",
+        vol.luks_uuid.replace('-', ""),
+        mapping.name
+    );
+    let mut create_hdr = DmIoctl::default();
+    copy_cstr_field(&mut create_hdr.name, &mapping.name)?;
+    copy_cstr_field(&mut create_hdr.uuid, &dm_uuid)?;
+
+    let mut create_buf = vec![0u8; hdr_size];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&create_hdr as *const DmIoctl) as *const u8,
+            create_buf.as_mut_ptr(),
+            hdr_size,
+        );
+    }
+    dm_ioctl_call(ctrl_fd, DM_DEV_CREATE, &mut create_buf)?;
+
+    let created_hdr: DmIoctl =
+        unsafe { std::ptr::read_unaligned(create_buf.as_ptr() as *const DmIoctl) };
+    let minor = libc::minor(created_hdr.dev as libc::dev_t);
+
+    // From this point on, clean up the DM device on error.
+    let res = (|| -> io::Result<()> {
+        // 2. DM_TABLE_LOAD
+        let params = format_dm_crypt_params(mapping, backing_maj_min, vol);
+        let params_len = params.len() + 1; // include NUL
+        let total_unaligned = hdr_size + spec_size + params_len;
+        let total_aligned = (total_unaligned + 7) & !7;
+        let buf_len = total_aligned.max(4096);
+
+        let mut load_hdr = DmIoctl {
+            data_size: buf_len as u32,
+            data_start: hdr_size as u32,
+            target_count: 1,
+            ..DmIoctl::default()
+        };
+        copy_cstr_field(&mut load_hdr.name, &mapping.name)?;
+
+        let mut spec = DmTargetSpec {
+            sector_start: 0,
+            length: length_sectors,
+            status: 0,
+            next: 0,
+            target_type: [0u8; 16],
+        };
+        copy_cstr_field(&mut spec.target_type, "crypt")?;
+
+        let mut load_buf = Zeroizing::new(vec![0u8; buf_len]);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&load_hdr as *const DmIoctl) as *const u8,
+                load_buf.as_mut_ptr(),
+                hdr_size,
+            );
+            std::ptr::copy_nonoverlapping(
+                (&spec as *const DmTargetSpec) as *const u8,
+                load_buf.as_mut_ptr().add(hdr_size),
+                spec_size,
+            );
+        }
+        load_buf[hdr_size + spec_size..hdr_size + spec_size + params.len()]
+            .copy_from_slice(params.as_bytes());
+        load_buf[hdr_size + spec_size + params.len()] = 0;
+
+        dm_ioctl_call(ctrl_fd, DM_TABLE_LOAD, &mut load_buf)?;
+
+        // 3. DM_DEV_SUSPEND with flags = 0 (resume)
+        let mut resume_hdr = DmIoctl {
+            flags: 0,
+            ..DmIoctl::default()
+        };
+        copy_cstr_field(&mut resume_hdr.name, &mapping.name)?;
+        let mut resume_buf = vec![0u8; hdr_size];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&resume_hdr as *const DmIoctl) as *const u8,
+                resume_buf.as_mut_ptr(),
+                hdr_size,
+            );
+        }
+        dm_ioctl_call(ctrl_fd, DM_DEV_SUSPEND, &mut resume_buf)?;
+
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        dm_dev_remove(ctrl_fd, &mapping.name);
+        return Err(e);
+    }
+
+    let dm_node = PathBuf::from(format!("/dev/dm-{minor}"));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !dm_node.exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out waiting for {}", dm_node.display()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    fs::create_dir_all("/dev/mapper")?;
+    let mapper_path = PathBuf::from(format!("/dev/mapper/{}", mapping.name));
+    if mapper_path.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&mapper_path);
+    }
+    symlink(&dm_node, &mapper_path)?;
+
+    Ok(mapper_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dm_ioctl_struct_sizes_match_kernel_abi() {
+        assert_eq!(std::mem::size_of::<DmIoctl>(), 312);
+        assert_eq!(std::mem::size_of::<DmTargetSpec>(), 40);
+    }
+
+    #[test]
+    fn formats_dm_crypt_table_params() {
+        let vol = UnlockedVolume {
+            volume_key: Zeroizing::new(vec![0xab, 0xcd, 0xef, 0x01]),
+            luks_uuid: "1234-5678".to_string(),
+            cipher: "aes-xts-plain64".to_string(),
+            data_offset_bytes: 16 * 1024 * 1024,
+            data_size_bytes: None,
+            iv_tweak: 0,
+            sector_size: 512,
+        };
+        let plain = LuksMapping {
+            device: rooster_common::cmdline::RootSpec::Path("/dev/vda2".into()),
+            name: "cryptroot".to_string(),
+            allow_discards: false,
+            no_read_workqueue: false,
+            no_write_workqueue: false,
+        };
+        assert_eq!(
+            format_dm_crypt_params(&plain, (254, 2), &vol).as_str(),
+            "aes-xts-plain64 abcdef01 0 254:2 32768"
+        );
+
+        let vol_4k = UnlockedVolume {
+            sector_size: 4096,
+            ..vol
+        };
+        let opts = LuksMapping {
+            allow_discards: true,
+            no_read_workqueue: true,
+            no_write_workqueue: true,
+            ..plain
+        };
+        assert_eq!(
+            format_dm_crypt_params(&opts, (8, 2), &vol_4k).as_str(),
+            "aes-xts-plain64 abcdef01 0 8:2 32768 4 sector_size:4096 allow_discards no_read_workqueue no_write_workqueue"
+        );
+    }
+}
