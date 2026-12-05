@@ -1,0 +1,152 @@
+name: Benchmark vs Booster
+
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Number of timed QEMU boot iterations per candidate
+        required: false
+        default: "5"
+        type: string
+      booster_ref:
+        description: Booster git tag/branch or "latest" for the latest GitHub release
+        required: false
+        default: "latest"
+        type: string
+      compression:
+        description: Initramfs compression algorithm
+        required: false
+        default: "zstd"
+        type: choice
+        options:
+          - zstd
+          - gzip
+          - none
+  push:
+    branches: [main, master]
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: Benchmark Size & Boot Speed vs Booster
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install QEMU, kernel, and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            musl-tools \
+            e2fsprogs \
+            fdisk \
+            zstd \
+            jq \
+            file \
+            python3
+          if ! ls /boot/vmlinuz-* >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends linux-image-virtual
+          fi
+          sudo chmod a+r /boot/vmlinuz-*
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+
+      - name: Install Rust toolchain with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Build rooster binaries (full and minimal)
+        run: |
+          mkdir -p bench-bins
+          cargo build --release -p rooster-gen
+          cp target/release/rooster bench-bins/rooster
+
+          cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
+          cp target/x86_64-unknown-linux-musl/release/rooster-init bench-bins/rooster-init-full
+
+          cargo build --release --target x86_64-unknown-linux-musl -p rooster-init --no-default-features
+          cp target/x86_64-unknown-linux-musl/release/rooster-init bench-bins/rooster-init-minimal
+
+      - name: Resolve and build latest anatol/booster
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_BOOSTER_REF: ${{ github.event.inputs.booster_ref || 'latest' }}
+        run: |
+          set -euo pipefail
+          booster_ref="$INPUT_BOOSTER_REF"
+          if [ -z "$booster_ref" ] || [ "$booster_ref" = "latest" ]; then
+            booster_ref="$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/anatol/booster/releases/latest" \
+              | jq -r '.tag_name // empty' || true)"
+            if [ -z "$booster_ref" ] || [ "$booster_ref" = "null" ]; then
+              booster_ref="$(git ls-remote --tags --sort=-v:refname https://github.com/anatol/booster.git \
+                | awk '{print $2}' \
+                | sed 's|^refs/tags/||; s|\^{}$||' \
+                | head -n1 || true)"
+            fi
+            if [ -z "$booster_ref" ]; then
+              booster_ref="master"
+            fi
+          fi
+
+          echo "Building anatol/booster at ref: $booster_ref"
+          rm -rf /tmp/booster
+          git clone --depth 1 --branch "$booster_ref" https://github.com/anatol/booster.git /tmp/booster
+
+          (
+            cd /tmp/booster
+            go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/bench-bins/booster" ./generator
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/bench-bins/booster-init" ./init
+          )
+
+          file "$GITHUB_WORKSPACE/bench-bins/booster-init"
+          echo "BOOSTER_VERSION=$booster_ref" >> "$GITHUB_ENV"
+
+      - name: Run benchmark vs booster
+        env:
+          ROOSTER_BIN: ${{ github.workspace }}/bench-bins/rooster
+          ROOSTER_INIT_FULL_BIN: ${{ github.workspace }}/bench-bins/rooster-init-full
+          ROOSTER_INIT_MIN_BIN: ${{ github.workspace }}/bench-bins/rooster-init-minimal
+          BOOSTER_BIN: ${{ github.workspace }}/bench-bins/booster
+          BOOSTER_INIT_BIN: ${{ github.workspace }}/bench-bins/booster-init
+          ITERATIONS: ${{ github.event.inputs.iterations || '5' }}
+          COMPRESSION: ${{ github.event.inputs.compression || 'zstd' }}
+          OUTPUT_MD: benchmark-report.md
+          OUTPUT_JSON: benchmark-results.json
+        run: ./tests/bench-vs-booster.sh
+
+      - name: Publish benchmark summary
+        if: always() && hashFiles('benchmark-report.md') != ''
+        run: cat benchmark-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-vs-booster
+          path: |
+            benchmark-report.md
+            benchmark-results.json
+          if-no-files-found: warn
