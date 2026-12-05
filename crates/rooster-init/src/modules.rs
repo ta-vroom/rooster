@@ -30,7 +30,9 @@ impl ModuleBackend for KernelBackend {
 pub struct ModuleLoader<B: ModuleBackend> {
     modules_dir: PathBuf,
     deps: HashMap<String, ModuleDep>,
-    aliases: Vec<(String, String)>,
+    aliases_by_prefix: HashMap<String, Vec<(String, String)>>,
+    wildcard_aliases: Vec<(String, String)>,
+    seen_modaliases: HashSet<String>,
     softdeps: HashMap<String, SoftDep>,
     builtins: HashSet<String>,
     blacklist: HashSet<String>,
@@ -38,6 +40,10 @@ pub struct ModuleLoader<B: ModuleBackend> {
     loaded: HashSet<String>,
     loading: HashSet<String>,
     backend: B,
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
 }
 
 impl<B: ModuleBackend> ModuleLoader<B> {
@@ -51,17 +57,34 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         let deps = fs::read_to_string(modules_dir.join("modules.dep"))
             .map(|s| parse_modules_dep(&s))
             .unwrap_or_default();
-        let aliases = fs::read_to_string(modules_dir.join("modules.alias"))
+        let raw_aliases = fs::read_to_string(modules_dir.join("modules.alias"))
             .map(|s| parse_modules_alias(&s))
             .unwrap_or_default();
         let softdeps = fs::read_to_string(modules_dir.join("modules.softdep"))
             .map(|s| parse_modules_softdep(&s))
             .unwrap_or_default();
 
+        let mut aliases_by_prefix: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut wildcard_aliases: Vec<(String, String)> = Vec::new();
+        for (pattern, mod_name) in raw_aliases {
+            if let Some((prefix, _)) = pattern.split_once(':')
+                && !has_glob_meta(prefix)
+            {
+                aliases_by_prefix
+                    .entry(prefix.to_string())
+                    .or_default()
+                    .push((pattern, mod_name));
+            } else {
+                wildcard_aliases.push((pattern, mod_name));
+            }
+        }
+
         Self {
             modules_dir,
             deps,
-            aliases,
+            aliases_by_prefix,
+            wildcard_aliases,
+            seen_modaliases: HashSet::new(),
             softdeps,
             builtins,
             blacklist,
@@ -150,8 +173,20 @@ impl<B: ModuleBackend> ModuleLoader<B> {
     }
 
     pub fn load_by_modalias(&mut self, modalias: &str, logger: Option<&Logger>) {
+        if !self.seen_modaliases.insert(modalias.to_string()) {
+            return;
+        }
+
+        let prefix_bucket = modalias
+            .split_once(':')
+            .and_then(|(prefix, _)| self.aliases_by_prefix.get(prefix));
+
         let mut matched: Vec<String> = Vec::new();
-        for (pattern, mod_name) in &self.aliases {
+        for (pattern, mod_name) in prefix_bucket
+            .into_iter()
+            .flatten()
+            .chain(self.wildcard_aliases.iter())
+        {
             if glob_match(pattern, modalias) && !matched.contains(mod_name) {
                 matched.push(mod_name.clone());
             }
@@ -161,32 +196,6 @@ impl<B: ModuleBackend> ModuleLoader<B> {
                 && let Some(l) = logger
             {
                 l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
-            }
-        }
-    }
-
-    pub fn scan_sysfs_modaliases(&mut self, sys_devices: &Path, logger: Option<&Logger>) {
-        let mut stack = vec![sys_devices.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_dir() {
-                    stack.push(path);
-                } else if ft.is_file()
-                    && entry.file_name() == "modalias"
-                    && let Ok(content) = fs::read_to_string(&path)
-                {
-                    let modalias = content.trim();
-                    if !modalias.is_empty() {
-                        self.load_by_modalias(modalias, logger);
-                    }
-                }
             }
         }
     }
@@ -271,6 +280,63 @@ kernel/bad_mod.ko:
             vec!["pre_mod.ko", "c.ko", "b.ko", "a.ko", "post_mod.ko"]
         );
         assert_eq!(calls[3].1, "foo=1 bar=2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexes_aliases_by_prefix_supports_wildcards_and_deduplicates_modaliases() {
+        let dir = setup_temp_moddir("alias_index");
+        fs::write(
+            dir.join("modules.dep"),
+            "\
+kernel/pci_drv.ko:
+kernel/usb_drv.ko:
+kernel/wild_drv.ko:
+kernel/crypto_drv.ko:
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("modules.alias"),
+            "\
+alias pci:v00001AF4d00001001* pci_drv
+alias usb:v1234p5678* usb_drv
+alias *:v9999* wild_drv
+alias crypto-aes* crypto_drv
+",
+        )
+        .unwrap();
+
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            HashSet::new(),
+            HashSet::new(),
+            HashMap::new(),
+            MockBackend::new(),
+        );
+
+        assert!(loader.aliases_by_prefix.contains_key("pci"));
+        assert!(loader.aliases_by_prefix.contains_key("usb"));
+        assert_eq!(loader.wildcard_aliases.len(), 2);
+
+        // Prefix-indexed lookup + duplicate suppression on repeated modalias.
+        loader.load_by_modalias("pci:v00001AF4d00001001sv00001AF4", None);
+        loader.load_by_modalias("pci:v00001AF4d00001001sv00001AF4", None);
+        // Wildcard prefix lookup (glob in prefix before ':').
+        loader.load_by_modalias("acpi:v9999foo", None);
+        // Alias without ':' (e.g. crypto-*).
+        loader.load_by_modalias("crypto-aes-xts", None);
+
+        let calls = loader.backend.calls.borrow();
+        let loaded_paths: Vec<String> = calls
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            loaded_paths,
+            vec!["pci_drv.ko", "wild_drv.ko", "crypto_drv.ko"]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

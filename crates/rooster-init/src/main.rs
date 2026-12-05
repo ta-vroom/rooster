@@ -70,6 +70,8 @@ use std::net::SocketAddr;
 #[cfg(feature = "luks2")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(feature = "luks2")]
@@ -1763,8 +1765,11 @@ fn run() -> io::Result<()> {
     }
 
     let listener = UeventListener::open()?;
-    loader.scan_sysfs_modaliases(Path::new("/sys/devices"), Some(&logger));
-    trigger_coldplug(Path::new("/sys"));
+    let stop_coldplug = Arc::new(AtomicBool::new(false));
+    let coldplug_stop = Arc::clone(&stop_coldplug);
+    thread::spawn(move || {
+        trigger_coldplug(Path::new("/sys"), &coldplug_stop);
+    });
 
     if let Some(delay) = params.rootdelay
         && delay > 0
@@ -1774,8 +1779,6 @@ fn run() -> io::Result<()> {
     }
 
     let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));
-
-    assemble_storage(&params, &mut loader, &logger);
 
     #[cfg(feature = "ssh")]
     let ssh_cfg = resolve_effective_ssh(&params, &config);
@@ -1992,6 +1995,7 @@ fn run() -> io::Result<()> {
 
     let init_args = vec![params.init.clone()];
     logger.info(&format!("switching root to {}", params.init));
+    stop_coldplug.store(true, Ordering::Relaxed);
     switch_root::switch_root("/newroot", &params.init, &init_args)
 }
 
