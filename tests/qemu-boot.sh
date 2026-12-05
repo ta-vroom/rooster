@@ -50,52 +50,52 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Build a minimal static C /sbin/init binary that verifies boot and powers off QEMU.
-cat > "$WORKDIR/test_init.c" <<'EOF'
-#include <fcntl.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/reboot.h>
-#include <unistd.h>
+# 1. Build a minimal static Rust /sbin/init binary that verifies boot and powers off QEMU.
+cat > "$WORKDIR/test_init.rs" <<'EOF'
+use std::fs;
+use std::io::{self, Write};
 
-static void emit(const char *s) {
-    size_t len = strlen(s);
-    (void)write(STDOUT_FILENO, s, len);
-    (void)write(STDERR_FILENO, s, len);
+const RB_POWER_OFF: i32 = 0x4321_fedc;
+
+extern "C" {
+    fn sync();
+    fn reboot(cmd: i32) -> i32;
 }
 
-int main(void) {
+fn emit(s: &str) {
+    let mut out = io::stdout();
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.flush();
+    let mut err = io::stderr();
+    let _ = err.write_all(s.as_bytes());
+    let _ = err.flush();
+}
+
+fn main() {
     emit("\nROOSTER_BOOT_OK\n");
 
-    int fd = open("/proc/cmdline", O_RDONLY);
-    if (fd >= 0) {
-        char buf[512];
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            buf[n] = '\0';
-            emit("CMDLINE: ");
-            emit(buf);
-            emit("\n");
-        }
-        close(fd);
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
+        emit(&format!("CMDLINE: {cmdline}\n"));
     }
 
-    sync();
-    reboot(RB_POWER_OFF);
-    return 0;
+    unsafe {
+        sync();
+        reboot(RB_POWER_OFF);
+    }
 }
 EOF
 
 mkdir -p "$WORKDIR/rootfs/sbin" "$WORKDIR/rootfs/dev" "$WORKDIR/rootfs/proc" "$WORKDIR/rootfs/sys" "$WORKDIR/rootfs/run"
 
-if command -v musl-gcc >/dev/null 2>&1; then
-    musl-gcc -Os -static -o "$WORKDIR/rootfs/sbin/init" "$WORKDIR/test_init.c"
-elif command -v gcc >/dev/null 2>&1; then
-    gcc -Os -static -o "$WORKDIR/rootfs/sbin/init" "$WORKDIR/test_init.c"
-else
-    echo "error: neither musl-gcc nor gcc found to build test /sbin/init" >&2
-    exit 1
-fi
+rustc \
+    --edition 2021 \
+    --target x86_64-unknown-linux-musl \
+    -C opt-level=z \
+    -C panic=abort \
+    -C strip=symbols \
+    -C target-feature=+crt-static \
+    -o "$WORKDIR/rootfs/sbin/init" \
+    "$WORKDIR/test_init.rs"
 chmod 0755 "$WORKDIR/rootfs/sbin/init"
 
 # 2. Build a 32 MiB GPT disk image with a 30 MiB ext4 partition (no root/loopback needed).
@@ -137,6 +137,7 @@ run_qemu_case() {
     set +e
     timeout 90s qemu-system-x86_64 \
         "${KVM_ARGS[@]}" \
+        -cpu max \
         -m 512M \
         -kernel "$KIMAGE" \
         -initrd "$WORKDIR/initramfs.img" \
