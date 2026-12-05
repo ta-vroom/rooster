@@ -116,6 +116,7 @@ pub struct VerityConfig {
     pub data_device: Option<String>,
     pub hash_device: Option<String>,
     pub root_hash: Option<String>,
+    pub root_hash_sig: Option<String>,
     pub hash_offset: Option<u64>,
     pub options: Vec<String>,
 }
@@ -128,6 +129,7 @@ impl Default for VerityConfig {
             data_device: None,
             hash_device: None,
             root_hash: None,
+            root_hash_sig: None,
             hash_offset: None,
             options: Vec::new(),
         }
@@ -140,6 +142,7 @@ pub struct AbSlotConfig {
     pub data_device: Option<String>,
     pub hash_device: Option<String>,
     pub root_hash: Option<String>,
+    pub root_hash_sig: Option<String>,
     pub hash_offset: Option<u64>,
 }
 
@@ -351,6 +354,7 @@ mod tests {
                 data_device: Some("PARTLABEL=root_a".to_string()),
                 hash_device: Some("PARTLABEL=verity_a".to_string()),
                 root_hash: Some("deadbeef".to_string()),
+                root_hash_sig: Some("/etc/rooster/verity_root.p7s".to_string()),
                 hash_offset: Some(4096),
                 options: vec!["ignore_corruption".to_string()],
             },
@@ -363,12 +367,14 @@ mod tests {
                     data_device: Some("PARTLABEL=root_a".to_string()),
                     hash_device: Some("PARTLABEL=verity_a".to_string()),
                     root_hash: Some("aaaa".to_string()),
+                    root_hash_sig: Some("base64:AQID".to_string()),
                     hash_offset: None,
                 },
                 slot_b: AbSlotConfig {
                     data_device: Some("PARTLABEL=root_b".to_string()),
                     hash_device: Some("PARTLABEL=verity_b".to_string()),
                     root_hash: Some("bbbb".to_string()),
+                    root_hash_sig: Some("key:verity_b".to_string()),
                     hash_offset: Some(8192),
                 },
             },

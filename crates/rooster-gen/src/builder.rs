@@ -67,8 +67,11 @@ fn validate_init_features(
     }
     if config.verity.enable
         || config.verity.root_hash.is_some()
+        || config.verity.root_hash_sig.is_some()
         || config.ab.slot_a.root_hash.is_some()
+        || config.ab.slot_a.root_hash_sig.is_some()
         || config.ab.slot_b.root_hash.is_some()
+        || config.ab.slot_b.root_hash_sig.is_some()
     {
         required.push("verity");
     }
@@ -130,6 +133,41 @@ fn ensure_cpio_parent_dirs<W: Write>(
             writer.add_dir(&accum, 0o755)?;
         }
     }
+    Ok(())
+}
+
+fn bundle_verity_sig<W: Write>(
+    sig_spec: Option<&mut String>,
+    archive_path: &str,
+    writer: &mut CpioWriter<W>,
+    created_dirs: &mut HashSet<String>,
+    added_files: &mut HashSet<String>,
+    entry_count: &mut usize,
+) -> io::Result<()> {
+    let Some(spec_mut) = sig_spec else {
+        return Ok(());
+    };
+    let trimmed = spec_mut.trim();
+    if trimmed.is_empty() || trimmed.starts_with("base64:") || trimmed.starts_with("key:") {
+        return Ok(());
+    }
+    let data = fs::read(trimmed).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to read dm-verity root_hash_sig {trimmed}: {e}"),
+        )
+    })?;
+    if add_file_dedup(
+        writer,
+        created_dirs,
+        added_files,
+        archive_path,
+        0o644,
+        &data,
+    )? {
+        *entry_count += 1;
+    }
+    *spec_mut = format!("/{archive_path}");
     Ok(())
 }
 
@@ -323,7 +361,11 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     })?;
 
     let network_enabled = opts.config.network.enable || opts.config.ssh.enable;
-    let verity_enabled = opts.config.verity.enable || opts.config.ab.enable;
+    let verity_enabled = opts.config.verity.enable
+        || opts.config.verity.root_hash_sig.is_some()
+        || opts.config.ab.enable
+        || opts.config.ab.slot_a.root_hash_sig.is_some()
+        || opts.config.ab.slot_b.root_hash_sig.is_some();
     let lvm_enabled = opts.config.lvm.enable;
     let mdraid_enabled = opts.config.mdraid.enable;
     let zfs_enabled = opts.config.zfs.enable;
@@ -490,6 +532,33 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             }
         }
 
+        let mut init_verity = opts.config.verity.clone();
+        let mut init_ab = opts.config.ab.clone();
+        bundle_verity_sig(
+            init_verity.root_hash_sig.as_mut(),
+            "etc/rooster/verity_root.p7s",
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
+            &mut entry_count,
+        )?;
+        bundle_verity_sig(
+            init_ab.slot_a.root_hash_sig.as_mut(),
+            "etc/rooster/verity_slot_a.p7s",
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
+            &mut entry_count,
+        )?;
+        bundle_verity_sig(
+            init_ab.slot_b.root_hash_sig.as_mut(),
+            "etc/rooster/verity_slot_b.p7s",
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
+            &mut entry_count,
+        )?;
+
         let init_cfg = InitConfig {
             modules_force_load: opts.config.modules_force_load.clone(),
             builtin_modules: selection.builtin_modules.clone(),
@@ -497,8 +566,8 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             debug: opts.config.debug,
             network: init_network,
             ssh: init_ssh,
-            verity: opts.config.verity.clone(),
-            ab: opts.config.ab.clone(),
+            verity: init_verity,
+            ab: init_ab,
             lvm: opts.config.lvm.clone(),
             mdraid: opts.config.mdraid.clone(),
             zfs: init_zfs,
@@ -1010,6 +1079,81 @@ kernel/crypto/sha256_generic.ko:
         assert!(names.contains(&"usr/lib/modules/kernel/drivers/md/dm-mod.ko"));
         assert!(names.contains(&"usr/lib/modules/kernel/drivers/md/dm-bufio.ko"));
         assert!(names.contains(&"usr/lib/modules/kernel/crypto/sha256_generic.ko"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_bundles_verity_sig_files_and_preserves_inline_specs() {
+        use rooster_common::config::{AbConfig, AbSlotConfig, VerityConfig};
+
+        let dir = make_temp_dir("verity_sig");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::write(mod_dir.join("modules.dep"), "").unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"ELF\0ROOSTER_INIT_FEATURES:ab,verity;\0").unwrap();
+
+        let sig_root = dir.join("root.p7s");
+        let sig_a = dir.join("slot_a.p7s");
+        fs::write(&sig_root, b"PKCS7_ROOT_DER").unwrap();
+        fs::write(&sig_a, b"PKCS7_A_DER").unwrap();
+
+        let out = dir.join("verity_sig.img");
+        build_image(&BuildOptions {
+            output: out.clone(),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                universal: false,
+                verity: VerityConfig {
+                    enable: true,
+                    root_hash_sig: Some(sig_root.to_string_lossy().into_owned()),
+                    ..VerityConfig::default()
+                },
+                ab: AbConfig {
+                    enable: true,
+                    slot_a: AbSlotConfig {
+                        root_hash_sig: Some(sig_a.to_string_lossy().into_owned()),
+                        ..AbSlotConfig::default()
+                    },
+                    slot_b: AbSlotConfig {
+                        root_hash_sig: Some("base64:AQIDBA==".to_string()),
+                        ..AbSlotConfig::default()
+                    },
+                    ..AbConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+
+        let report = inspect_image(&out).unwrap();
+        let cfg = report.init_config.unwrap();
+        assert_eq!(
+            cfg.verity.root_hash_sig.as_deref(),
+            Some("/etc/rooster/verity_root.p7s")
+        );
+        assert_eq!(
+            cfg.ab.slot_a.root_hash_sig.as_deref(),
+            Some("/etc/rooster/verity_slot_a.p7s")
+        );
+        assert_eq!(
+            cfg.ab.slot_b.root_hash_sig.as_deref(),
+            Some("base64:AQIDBA==")
+        );
+
+        let names: Vec<&str> = report.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"etc/rooster/verity_root.p7s"));
+        assert!(names.contains(&"etc/rooster/verity_slot_a.p7s"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -113,3 +113,55 @@ pub fn is_initramfs_root(path: &str) -> io::Result<bool> {
     let f_type = stat.f_type as i64;
     Ok(f_type == RAMFS_MAGIC || f_type == TMPFS_MAGIC)
 }
+
+#[cfg(feature = "verity")]
+pub const KEY_SPEC_THREAD_KEYRING: i32 = -1;
+
+#[cfg(feature = "verity")]
+const KEYCTL_UNLINK: libc::c_long = 9;
+
+#[cfg(feature = "verity")]
+pub fn add_key(key_type: &str, description: &str, payload: &[u8], keyring: i32) -> io::Result<i32> {
+    if payload.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "kernel key payload cannot be empty",
+        ));
+    }
+    let c_type = to_cstring(key_type)?;
+    let c_desc = to_cstring(description)?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_add_key,
+            c_type.as_ptr(),
+            c_desc.as_ptr(),
+            payload.as_ptr() as *const libc::c_void,
+            payload.len(),
+            keyring as libc::c_long,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc as i32)
+    }
+}
+
+#[cfg(feature = "verity")]
+pub fn keyctl_unlink(key_id: i32, keyring: i32) -> io::Result<()> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            KEYCTL_UNLINK,
+            key_id as libc::c_long,
+            keyring as libc::c_long,
+            0 as libc::c_long,
+            0 as libc::c_long,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}

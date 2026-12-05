@@ -347,6 +347,7 @@ pub fn format_dm_verity_params(
     hash_start_block: u64,
     root_hash: &str,
     options: &[String],
+    root_hash_sig_key_desc: Option<&str>,
 ) -> String {
     let salt_hex = if sb.salt.is_empty() {
         "-".to_string()
@@ -370,13 +371,23 @@ pub fn format_dm_verity_params(
         salt_hex
     );
 
-    if !options.is_empty() {
-        params.push_str(&format!(" {} {}", options.len(), options.join(" ")));
+    let mut opt_tokens: Vec<&str> = options
+        .iter()
+        .flat_map(|opt| opt.split_whitespace())
+        .collect();
+    if let Some(key_desc) = root_hash_sig_key_desc {
+        opt_tokens.push("root_hash_sig_key_desc");
+        opt_tokens.push(key_desc);
+    }
+
+    if !opt_tokens.is_empty() {
+        params.push_str(&format!(" {} {}", opt_tokens.len(), opt_tokens.join(" ")));
     }
     params
 }
 
 #[cfg(feature = "verity")]
+#[allow(clippy::too_many_arguments)]
 pub fn activate_verity_device(
     name: &str,
     data_maj_min: (u32, u32),
@@ -385,6 +396,7 @@ pub fn activate_verity_device(
     hash_start_block: u64,
     root_hash: &str,
     options: &[String],
+    root_hash_sig_key_desc: Option<&str>,
 ) -> io::Result<(PathBuf, String)> {
     let sectors_per_block = u64::from(sb.data_block_size / 512);
     let length_sectors = sb
@@ -436,6 +448,7 @@ pub fn activate_verity_device(
             hash_start_block,
             root_hash,
             options,
+            root_hash_sig_key_desc,
         );
         let params_len = params.len() + 1;
         let total_unaligned = hdr_size + spec_size + params_len;
@@ -767,7 +780,7 @@ mod tests {
             salt: vec![0xaa, 0xbb, 0xcc, 0xdd],
         };
         assert_eq!(
-            format_dm_verity_params((254, 1), (254, 2), &sb, 1, "00112233", &[]),
+            format_dm_verity_params((254, 1), (254, 2), &sb, 1, "00112233", &[], None),
             "1 254:1 254:2 4096 4096 4096 1 sha256 00112233 aabbccdd"
         );
 
@@ -785,9 +798,34 @@ mod tests {
                 &[
                     "ignore_corruption".to_string(),
                     "check_at_most_once".to_string()
-                ]
+                ],
+                None
             ),
             "1 8:2 8:3 4096 4096 4096 2 sha256 deadbeef - 2 ignore_corruption check_at_most_once"
+        );
+        assert_eq!(
+            format_dm_verity_params(
+                (8, 2),
+                (8, 3),
+                &sb_no_salt,
+                2,
+                "deadbeef",
+                &[],
+                Some("verity:root")
+            ),
+            "1 8:2 8:3 4096 4096 4096 2 sha256 deadbeef - 2 root_hash_sig_key_desc verity:root"
+        );
+        assert_eq!(
+            format_dm_verity_params(
+                (8, 2),
+                (8, 3),
+                &sb_no_salt,
+                2,
+                "deadbeef",
+                &["ignore_corruption".to_string()],
+                Some("verity:root")
+            ),
+            "1 8:2 8:3 4096 4096 4096 2 sha256 deadbeef - 3 ignore_corruption root_hash_sig_key_desc verity:root"
         );
     }
 

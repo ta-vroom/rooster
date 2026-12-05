@@ -211,7 +211,14 @@ pub fn select_modules(
     }
 
     if include_verity {
-        for mod_name in ["dm_mod", "dm_verity", "dm_bufio", "sha256_generic"] {
+        for mod_name in [
+            "dm_mod",
+            "dm_verity",
+            "dm_bufio",
+            "sha256_generic",
+            "pkcs7_message",
+            "rsa_generic",
+        ] {
             if deps_map.contains_key(mod_name) {
                 seeds.insert(mod_name.to_string());
             }

@@ -22,7 +22,7 @@ The workspace consists of three crates:
   - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `crypto_LUKS` LUKS2, `LVM2_member`, `linux_raid_member`, `zfs_member`, plus GPT & MBR partition tables) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, or `ZFS=`.
   - Assembles software RAID arrays (`md` v1.x via kernel `md` ioctls) and LVM2 volume groups/logical volumes (`linear` and `striped` targets via `/dev/mapper/control`), and imports/mounts ZFS pools and datasets (`zpool`/`zfs`).
   - Unlocks LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) with optional PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*`, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
-  - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`) and supports A/B slot selection (`PARTLABEL=root_a`/`root_b`, `verity_a`/`verity_b`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
+  - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`), including signed root hashes (`dm-verity-sig` / `root_hash_sig_key_desc` loaded into the kernel keyring via `add_key`), and supports A/B slot selection (`PARTLABEL=root_a`/`root_b`, `verity_a`/`verity_b`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
 - **`rooster-gen`**: Host CLI (`rooster`) to build and inspect initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
@@ -103,6 +103,7 @@ rooster build \
   --ssh-host-key /etc/ssh/ssh_host_ed25519_key \
   --ssh-port 22 \
   --enable-verity \
+  --verity-root-hash-sig /etc/rooster/root.p7s \
   --enable-ab \
   --enable-lvm \
   --enable-mdraid \
@@ -158,6 +159,7 @@ name = "root"
 # data_device = "PARTLABEL=root_a"
 # hash_device = "PARTLABEL=verity_a"
 # root_hash = "<hex>"
+# root_hash_sig = "/etc/rooster/root.p7s" # or "base64:<b64>" or "key:<desc>"
 # hash_offset = 0
 options = ["ignore_corruption"]
 
@@ -170,6 +172,7 @@ fallback = true
 [ab.slot_a]
 data_device = "PARTLABEL=root_a"
 hash_device = "PARTLABEL=verity_a"
+# root_hash_sig = "/etc/rooster/slot_a.p7s"
 
 [ab.slot_b]
 data_device = "PARTLABEL=root_b"
@@ -222,10 +225,11 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 | `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server (`ssh-ed25519`, `ecdsa-sha2-nistp256`) |
 | `rd.ssh.port=<port>` / `rooster.ssh.port=<port>` | Override SSH unlock server TCP listening port (default `22`) |
 | `roothash=<hex>` | `dm-verity` root digest (forces read-only verified mount) |
+| `systemd.verity_root_hash_sig=<spec>` / `verity.roothashsig=<spec>` / `rooster.verity.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 root hash signature (`base64:<b64>`, `key:<desc>`, or path inside initramfs) |
 | `systemd.verity=0\|1` / `rd.verity=0\|1` / `rooster.verity=0\|1` | Enable or disable `dm-verity` verification |
 | `systemd.verity_root_data=<spec>` / `verity.datadev=<spec>` | `dm-verity` data device specification |
 | `systemd.verity_root_hash=<spec>` / `verity.hashdev=<spec>` | `dm-verity` hash tree device specification |
-| `systemd.verity_root_options=<opts>` / `verity.options=<opts>` | Comma-separated `dm-verity` options (`ignore-corruption`, `restart-on-corruption`, `panic-on-corruption`, `ignore-zero-blocks`, `check-at-most-once`, `hash-offset=<bytes>`) |
+| `systemd.verity_root_options=<opts>` / `verity.options=<opts>` | Comma-separated `dm-verity` options (`ignore-corruption`, `restart-on-corruption`, `panic-on-corruption`, `ignore-zero-blocks`, `check-at-most-once`, `hash-offset=<bytes>`, `root-hash-signature=<spec>`, `root-hash-sig-key-desc=<desc>`) |
 | `verity.name=<name>` / `rooster.verity.name=<name>` | Device-mapper target name for `dm-verity` (default `root`) |
 | `verity.hashoffset=<bytes>` | Byte offset of `dm-verity` superblock/hash tree on hash device |
 | `rooster.ab=0\|1` | Enable or disable A/B rootfs slot selection |
@@ -235,6 +239,7 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 | `rooster.slot.<a\|b>=<spec>` | Override slot A or B root data device (defaults to `PARTLABEL=root_a` / `PARTLABEL=root_b`) |
 | `rooster.slot.<a\|b>.hash=<spec>` | Override slot A or B verity hash device (defaults to `PARTLABEL=verity_a` / `PARTLABEL=verity_b`) |
 | `rooster.slot.<a\|b>.roothash=<hex>` | `dm-verity` root hash for slot A or B |
+| `rooster.slot.<a\|b>.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 signature (`base64:<b64>`, `key:<desc>`, or path) for slot A or B |
 | `rd.lvm=0\|1` | Enable (default `1`) or disable (`0`) LVM2 assembly |
 | `rd.lvm.vg=<vg>` | Restrict LVM2 assembly to the specified volume group(s) |
 | `rd.lvm.lv=<vg>/<lv>` | Restrict LVM2 assembly to the specified logical volume(s) |
