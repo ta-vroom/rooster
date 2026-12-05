@@ -486,10 +486,10 @@ fn load_sealed_object<T: Tpm2Transport>(
     in_public: &[u8],
 ) -> io::Result<(Option<u32>, u32)> {
     // 1. Try persistent SRK at 0x81000001 if present.
-    if tpm2_read_public(transport, TPM_SRK_PERSISTENT_HANDLE)? {
-        if let Ok(obj) = tpm2_load(transport, TPM_SRK_PERSISTENT_HANDLE, in_private, in_public) {
-            return Ok((None, obj));
-        }
+    if tpm2_read_public(transport, TPM_SRK_PERSISTENT_HANDLE)?
+        && let Ok(obj) = tpm2_load(transport, TPM_SRK_PERSISTENT_HANDLE, in_private, in_public)
+    {
+        return Ok((None, obj));
     }
 
     // 2. Try transient primary SRK templates (with/without noDA, Empty/ZeroPadded unique).

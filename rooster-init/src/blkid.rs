@@ -1,4 +1,4 @@
-use rooster_common::cmdline::{normalize_uuid, RootSpec};
+use rooster_common::cmdline::{RootSpec, normalize_uuid};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -43,8 +43,22 @@ fn read_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result
 fn format_uuid_be(b: &[u8; 16]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -61,11 +75,7 @@ fn format_gpt_guid(b: &[u8; 16]) -> String {
 fn parse_c_str(bytes: &[u8]) -> Option<String> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let s = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 fn parse_utf16le_str(bytes: &[u8]) -> Option<String> {
@@ -81,11 +91,7 @@ fn parse_utf16le_str(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let s = String::from_utf16_lossy(&units).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 fn is_all_zero(b: &[u8]) -> bool {
@@ -394,24 +400,24 @@ pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
     let (major_minor, partn, mut part_label) = parse_sysfs_uevent(&uevent_txt);
 
     let mut part_uuid = None;
-    if let Some(pnum) = partn {
-        if let Some(parent_disk) = find_parent_disk_name(dev_name) {
-            let parent_dev = PathBuf::from("/dev").join(parent_disk);
-            if let Ok(mut disk_file) = File::open(parent_dev) {
-                let gpt = probe_gpt_partitions(&mut disk_file).unwrap_or_default();
-                let found = if !gpt.is_empty() {
-                    gpt.into_iter().find(|p| p.part_num == pnum)
-                } else {
-                    probe_mbr_partitions(&mut disk_file)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|p| p.part_num == pnum)
-                };
-                if let Some(info) = found {
-                    part_uuid = Some(info.part_uuid);
-                    if part_label.is_none() {
-                        part_label = info.part_label;
-                    }
+    if let Some(pnum) = partn
+        && let Some(parent_disk) = find_parent_disk_name(dev_name)
+    {
+        let parent_dev = PathBuf::from("/dev").join(parent_disk);
+        if let Ok(mut disk_file) = File::open(parent_dev) {
+            let gpt = probe_gpt_partitions(&mut disk_file).unwrap_or_default();
+            let found = if !gpt.is_empty() {
+                gpt.into_iter().find(|p| p.part_num == pnum)
+            } else {
+                probe_mbr_partitions(&mut disk_file)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.part_num == pnum)
+            };
+            if let Some(info) = found {
+                part_uuid = Some(info.part_uuid);
+                if part_label.is_none() {
+                    part_label = info.part_label;
                 }
             }
         }
@@ -557,7 +563,7 @@ mod tests {
 
         let e0 = 1024;
         gpt[e0..e0 + 16].copy_from_slice(&[0xAA; 16]); // non-zero type GUID
-                                                       // Unique GUID mixed-endian: 01020304-0506-0708-090a-0b0c0d0e0f10
+        // Unique GUID mixed-endian: 01020304-0506-0708-090a-0b0c0d0e0f10
         gpt[e0 + 16..e0 + 20].copy_from_slice(&0x01020304u32.to_le_bytes());
         gpt[e0 + 20..e0 + 22].copy_from_slice(&0x0506u16.to_le_bytes());
         gpt[e0 + 22..e0 + 24].copy_from_slice(&0x0708u16.to_le_bytes());

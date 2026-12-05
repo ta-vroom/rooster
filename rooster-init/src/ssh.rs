@@ -8,18 +8,18 @@
 
 use crate::ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
 use crate::log::Logger;
-use crate::p256::{ecdsa_sign, ecdsa_verify, SecretKey as P256SecretKey};
+use crate::p256::{SecretKey as P256SecretKey, ecdsa_sign, ecdsa_verify};
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
@@ -340,23 +340,24 @@ pub fn parse_authorized_keys(contents: &str) -> Vec<AuthorizedKey> {
         }
 
         if key_type == "ssh-ed25519" {
-            if let Ok(pk) = r.read_string() {
-                if let Ok(pk_arr) = <[u8; 32]>::try_from(pk) {
-                    keys.push(AuthorizedKey::Ed25519 {
-                        pubkey: pk_arr,
-                        blob,
-                    });
-                }
+            if let Ok(pk) = r.read_string()
+                && let Ok(pk_arr) = <[u8; 32]>::try_from(pk)
+            {
+                keys.push(AuthorizedKey::Ed25519 {
+                    pubkey: pk_arr,
+                    blob,
+                });
             }
-        } else if key_type == "ecdsa-sha2-nistp256" {
-            if let (Ok(curve), Ok(point)) = (r.read_str(), r.read_string()) {
-                if curve == "nistp256" && point.len() == 65 && point[0] == 0x04 {
-                    keys.push(AuthorizedKey::EcdsaP256 {
-                        pub_point: point.to_vec(),
-                        blob,
-                    });
-                }
-            }
+        } else if key_type == "ecdsa-sha2-nistp256"
+            && let (Ok(curve), Ok(point)) = (r.read_str(), r.read_string())
+            && curve == "nistp256"
+            && point.len() == 65
+            && point[0] == 0x04
+        {
+            keys.push(AuthorizedKey::EcdsaP256 {
+                pub_point: point.to_vec(),
+                blob,
+            });
         }
     }
     keys
@@ -678,7 +679,7 @@ impl SshTransport {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "unexpected EOF reading SSH packet",
-                    ))
+                    ));
                 }
                 Ok(n) => read += n,
                 Err(e)
@@ -805,7 +806,7 @@ impl SshTransport {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "SSH peer closed connection",
-                    ))
+                    ));
                 }
                 ReadPacketResult::Packet(pkt) => {
                     if matches!(pkt.first().copied(), Some(SSH_MSG_IGNORE | SSH_MSG_DEBUG)) {
@@ -892,7 +893,7 @@ fn read_banner(stream: &mut TcpStream) -> io::Result<String> {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "EOF waiting for SSH client banner",
-                    ))
+                    ));
                 }
                 Ok(_) => {
                     if byte[0] == b'\n' {
@@ -1005,7 +1006,7 @@ fn parse_client_kexinit(payload: &[u8], host_key_alg: &str) -> io::Result<KexSel
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "no common c2s cipher",
-            ))
+            ));
         }
     };
     let c_s2c = match negotiate_alg(enc_s2c, &["aes256-ctr", "aes128-ctr"]).as_deref() {
@@ -1015,7 +1016,7 @@ fn parse_client_kexinit(payload: &[u8], host_key_alg: &str) -> io::Result<KexSel
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "no common s2c cipher",
-            ))
+            ));
         }
     };
 
@@ -1991,14 +1992,16 @@ mod tests {
         );
 
         let expected_pass = "super-secret-luks";
-        let handler = thread::spawn(move || loop {
-            if let Some(attempt) = server.recv_attempt_timeout(Duration::from_millis(50)) {
-                if *attempt.passphrase == expected_pass {
-                    let _ = attempt.responder.send(UnlockOutcome::Unlocked);
-                    server.finish_and_shutdown();
-                    return true;
-                } else {
-                    let _ = attempt.responder.send(UnlockOutcome::Incorrect);
+        let handler = thread::spawn(move || {
+            loop {
+                if let Some(attempt) = server.recv_attempt_timeout(Duration::from_millis(50)) {
+                    if *attempt.passphrase == expected_pass {
+                        let _ = attempt.responder.send(UnlockOutcome::Unlocked);
+                        server.finish_and_shutdown();
+                        return true;
+                    } else {
+                        let _ = attempt.responder.send(UnlockOutcome::Incorrect);
+                    }
                 }
             }
         });

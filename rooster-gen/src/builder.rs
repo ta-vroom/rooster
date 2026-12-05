@@ -3,7 +3,7 @@ use crate::modules::{default_modules_dir, read_decompressed_module, select_modul
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use rooster_common::config::{Compression, GeneratorConfig, InitConfig};
-use rooster_common::cpio::{read_cpio_entries, CpioEntry, CpioWriter};
+use rooster_common::cpio::{CpioEntry, CpioWriter, read_cpio_entries};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -238,10 +238,10 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         total
     };
 
-    if let Some(parent) = opts.output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = opts.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
 
     let out_file = File::create(&opts.output)?;

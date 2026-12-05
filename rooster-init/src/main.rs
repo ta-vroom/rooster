@@ -16,19 +16,19 @@ mod tpm2;
 mod uevent;
 mod verity;
 
-use crate::blkid::{matches_root_spec, probe_block_device, DeviceProbe};
+use crate::blkid::{DeviceProbe, matches_root_spec, probe_block_device};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 use crate::ssh::{
-    parse_authorized_keys, parse_openssh_private_key, HostKey, SshUnlockServer, UnlockOutcome,
+    HostKey, SshUnlockServer, UnlockOutcome, parse_authorized_keys, parse_openssh_private_key,
 };
-use crate::uevent::{trigger_coldplug, UeventListener};
-use base64::engine::general_purpose::STANDARD as BASE64;
+use crate::uevent::{UeventListener, trigger_coldplug};
 use base64::Engine;
-use rooster_common::ab::{AbState, Slot, AB_STATE_SIZE};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use rooster_common::ab::{AB_STATE_SIZE, AbState, Slot};
 use rooster_common::cmdline::{
-    parse_cmdline, parse_ipv4, parse_ipv4_cidr, parse_root_spec, BootParams, IpConfig, LuksMapping,
-    RootSpec,
+    BootParams, IpConfig, LuksMapping, RootSpec, parse_cmdline, parse_ipv4, parse_ipv4_cidr,
+    parse_root_spec,
 };
 use rooster_common::config::InitConfig;
 use rooster_common::kmod::normalize_mod_name;
@@ -91,14 +91,15 @@ fn discover_block_device(
                 if let Some(ref modalias) = ev.modalias {
                     loader.load_by_modalias(modalias, Some(logger));
                 }
-                if ev.subsystem == "block" && (ev.action == "add" || ev.action == "change") {
-                    if let Some(ref devname) = ev.devname {
-                        let short = devname.rsplit('/').next().unwrap_or(devname);
-                        if let Some(probe) = probe_block_device(short) {
-                            if matches_root_spec(&probe, spec) {
-                                return Some(probe);
-                            }
-                        }
+                if ev.subsystem == "block"
+                    && (ev.action == "add" || ev.action == "change")
+                    && let Some(ref devname) = ev.devname
+                {
+                    let short = devname.rsplit('/').next().unwrap_or(devname);
+                    if let Some(probe) = probe_block_device(short)
+                        && matches_root_spec(&probe, spec)
+                    {
+                        return Some(probe);
                     }
                 }
             }
@@ -831,20 +832,19 @@ fn resolve_effective_network(
         return None;
     }
 
-    if !config.network.dhcp {
-        if let Some(ref static_ip) = config.network.static_ip {
-            if let Some((address, prefix_len)) = parse_ipv4_cidr(static_ip) {
-                let gateway = config.network.gateway.as_deref().and_then(parse_ipv4);
-                return Some(IpConfig::Static {
-                    address,
-                    prefix_len,
-                    gateway,
-                    dns: None,
-                    hostname: None,
-                    interface: config.network.interface.clone(),
-                });
-            }
-        }
+    if !config.network.dhcp
+        && let Some(ref static_ip) = config.network.static_ip
+        && let Some((address, prefix_len)) = parse_ipv4_cidr(static_ip)
+    {
+        let gateway = config.network.gateway.as_deref().and_then(parse_ipv4);
+        return Some(IpConfig::Static {
+            address,
+            prefix_len,
+            gateway,
+            dns: None,
+            hostname: None,
+            interface: config.network.interface.clone(),
+        });
     }
 
     Some(IpConfig::Dhcp {
@@ -906,15 +906,13 @@ fn verify_mounted_init(init_path: &str) -> io::Result<()> {
     let rel = init_path.trim_start_matches('/');
     let mut candidate = Path::new("/newroot").join(rel);
 
-    if let Ok(meta) = stdfs::symlink_metadata(&candidate) {
-        if meta.file_type().is_symlink() {
-            if let Ok(target) = stdfs::read_link(&candidate) {
-                if target.is_absolute() {
-                    let target_rel = target.to_string_lossy().trim_start_matches('/').to_string();
-                    candidate = Path::new("/newroot").join(target_rel);
-                }
-            }
-        }
+    if let Ok(meta) = stdfs::symlink_metadata(&candidate)
+        && meta.file_type().is_symlink()
+        && let Ok(target) = stdfs::read_link(&candidate)
+        && target.is_absolute()
+    {
+        let target_rel = target.to_string_lossy().trim_start_matches('/').to_string();
+        candidate = Path::new("/newroot").join(target_rel);
     }
 
     let mut file = stdfs::File::open(&candidate).map_err(|e| {
@@ -1485,11 +1483,11 @@ fn run() -> io::Result<()> {
     loader.scan_sysfs_modaliases(Path::new("/sys/devices"), Some(&logger));
     trigger_coldplug(Path::new("/sys"));
 
-    if let Some(delay) = params.rootdelay {
-        if delay > 0 {
-            logger.info(&format!("sleeping rootdelay={delay}s"));
-            thread::sleep(Duration::from_secs(delay));
-        }
+    if let Some(delay) = params.rootdelay
+        && delay > 0
+    {
+        logger.info(&format!("sleeping rootdelay={delay}s"));
+        thread::sleep(Duration::from_secs(delay));
     }
 
     let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));

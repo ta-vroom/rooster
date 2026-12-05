@@ -391,13 +391,13 @@ fn run_relabel_plan(newroot: &Path, plan: &RelabelPlan, logger: &Logger) -> Rela
 
     match execute_setfiles(newroot, &plan.invocation) {
         Ok(status) if status.success() => {
-            if let Err(e) = fs::remove_file(&plan.marker_path) {
-                if e.kind() != io::ErrorKind::NotFound {
-                    logger.warn(&format!(
-                        "failed to remove {}: {e}",
-                        plan.marker_path.display()
-                    ));
-                }
+            if let Err(e) = fs::remove_file(&plan.marker_path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                logger.warn(&format!(
+                    "failed to remove {}: {e}",
+                    plan.marker_path.display()
+                ));
             }
             unsafe {
                 libc::sync();
@@ -607,24 +607,28 @@ mod tests {
         );
 
         // selinux=0 skips even with marker
-        assert!(plan_relabel(
-            &newroot,
-            &[host_bin.as_path()],
-            &parse_cmdline("selinux=0"),
-            false,
-            &logger
-        )
-        .is_none());
+        assert!(
+            plan_relabel(
+                &newroot,
+                &[host_bin.as_path()],
+                &parse_cmdline("selinux=0"),
+                false,
+                &logger
+            )
+            .is_none()
+        );
 
         // autorelabel=0 skips even with marker
-        assert!(plan_relabel(
-            &newroot,
-            &[host_bin.as_path()],
-            &parse_cmdline("autorelabel=0"),
-            false,
-            &logger
-        )
-        .is_none());
+        assert!(
+            plan_relabel(
+                &newroot,
+                &[host_bin.as_path()],
+                &parse_cmdline("autorelabel=0"),
+                false,
+                &logger
+            )
+            .is_none()
+        );
 
         // SELINUX=disabled in config skips
         fs::write(
@@ -632,14 +636,16 @@ mod tests {
             "SELINUX=disabled\nSELINUXTYPE=targeted\n",
         )
         .unwrap();
-        assert!(plan_relabel(
-            &newroot,
-            &[host_bin.as_path()],
-            &default_params,
-            false,
-            &logger
-        )
-        .is_none());
+        assert!(
+            plan_relabel(
+                &newroot,
+                &[host_bin.as_path()],
+                &default_params,
+                false,
+                &logger
+            )
+            .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

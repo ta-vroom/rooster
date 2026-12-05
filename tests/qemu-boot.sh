@@ -57,7 +57,7 @@ use std::io::{self, Write};
 
 const RB_POWER_OFF: i32 = 0x4321_fedc;
 
-extern "C" {
+unsafe extern "C" {
     fn sync();
     fn reboot(cmd: i32) -> i32;
 }
@@ -88,7 +88,7 @@ EOF
 mkdir -p "$WORKDIR/rootfs/sbin" "$WORKDIR/rootfs/dev" "$WORKDIR/rootfs/proc" "$WORKDIR/rootfs/sys" "$WORKDIR/rootfs/run"
 
 rustc \
-    --edition 2021 \
+    --edition 2024 \
     --target x86_64-unknown-linux-musl \
     -C opt-level=z \
     -C panic=abort \

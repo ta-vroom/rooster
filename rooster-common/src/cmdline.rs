@@ -166,15 +166,16 @@ pub fn parse_root_spec(val: &str) -> Option<RootSpec> {
         return Some(RootSpec::PartLabel(l.to_string()));
     }
     if !val.starts_with('/') {
-        if let Some((maj, min)) = val.split_once(':') {
-            if let (Ok(maj), Ok(min)) = (maj.parse::<u32>(), min.parse::<u32>()) {
-                return Some(RootSpec::MajorMinor(maj, min));
-            }
+        if let Some((maj, min)) = val.split_once(':')
+            && let (Ok(maj), Ok(min)) = (maj.parse::<u32>(), min.parse::<u32>())
+        {
+            return Some(RootSpec::MajorMinor(maj, min));
         }
-        if val.len() == 4 && val.chars().all(|c| c.is_ascii_hexdigit()) {
-            if let Ok(dev) = u32::from_str_radix(val, 16) {
-                return Some(RootSpec::MajorMinor(dev >> 8, dev & 0xff));
-            }
+        if val.len() == 4
+            && val.chars().all(|c| c.is_ascii_hexdigit())
+            && let Ok(dev) = u32::from_str_radix(val, 16)
+        {
+            return Some(RootSpec::MajorMinor(dev >> 8, dev & 0xff));
         }
     }
     Some(RootSpec::Path(val.to_string()))
@@ -255,11 +256,7 @@ pub fn netmask_to_prefix(mask: [u8; 4]) -> Option<u8> {
     }
     let ones = bits.leading_ones() as u8;
     let expected = !0u32 << (32 - ones);
-    if bits == expected {
-        Some(ones)
-    } else {
-        None
-    }
+    if bits == expected { Some(ones) } else { None }
 }
 
 pub fn parse_ipv4_cidr(s: &str) -> Option<([u8; 4], u8)> {
@@ -514,28 +511,26 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                 }
             }
             "rd.luks.name" => {
-                if let Some((spec_str, name)) = val.rsplit_once('=') {
-                    if !name.is_empty() {
-                        if let Some(device) = parse_luks_device_spec(spec_str) {
-                            if let RootSpec::Uuid(ref u) = device {
-                                if let Some(existing) = params
-                                    .luks_mappings
-                                    .iter_mut()
-                                    .find(|m| mapping_matches_uuid(m, u))
-                                {
-                                    existing.name = name.to_string();
-                                    continue;
-                                }
-                            }
-                            params.luks_mappings.push(LuksMapping {
-                                device,
-                                name: name.to_string(),
-                                allow_discards: false,
-                                no_read_workqueue: false,
-                                no_write_workqueue: false,
-                            });
-                        }
+                if let Some((spec_str, name)) = val.rsplit_once('=')
+                    && !name.is_empty()
+                    && let Some(device) = parse_luks_device_spec(spec_str)
+                {
+                    if let RootSpec::Uuid(ref u) = device
+                        && let Some(existing) = params
+                            .luks_mappings
+                            .iter_mut()
+                            .find(|m| mapping_matches_uuid(m, u))
+                    {
+                        existing.name = name.to_string();
+                        continue;
                     }
+                    params.luks_mappings.push(LuksMapping {
+                        device,
+                        name: name.to_string(),
+                        allow_discards: false,
+                        no_read_workqueue: false,
+                        no_write_workqueue: false,
+                    });
                 }
             }
             "rd.luks.uuid" => {
@@ -596,10 +591,10 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                 }
             }
             "rd.ssh.port" | "rooster.ssh.port" => {
-                if let Ok(port) = val.parse::<u16>() {
-                    if port > 0 {
-                        params.ssh_port = Some(port);
-                    }
+                if let Ok(port) = val.parse::<u16>()
+                    && port > 0
+                {
+                    params.ssh_port = Some(port);
                 }
             }
             "roothash" => {
@@ -676,20 +671,20 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                 let spec_str = parts.next().unwrap_or("");
                 let name = parts.next().unwrap_or("");
                 let opts = parts.next().unwrap_or("");
-                if !name.is_empty() {
-                    if let Some(device) = parse_root_spec(spec_str) {
-                        let mut mapping = LuksMapping {
-                            device,
-                            name: name.to_string(),
-                            allow_discards: false,
-                            no_read_workqueue: false,
-                            no_write_workqueue: false,
-                        };
-                        if !opts.is_empty() {
-                            apply_luks_options(&mut mapping, opts);
-                        }
-                        params.luks_mappings.push(mapping);
+                if !name.is_empty()
+                    && let Some(device) = parse_root_spec(spec_str)
+                {
+                    let mut mapping = LuksMapping {
+                        device,
+                        name: name.to_string(),
+                        allow_discards: false,
+                        no_read_workqueue: false,
+                        no_write_workqueue: false,
+                    };
+                    if !opts.is_empty() {
+                        apply_luks_options(&mut mapping, opts);
                     }
+                    params.luks_mappings.push(mapping);
                 }
             }
             other => {

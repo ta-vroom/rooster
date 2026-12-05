@@ -234,10 +234,10 @@ fn list_ethernet_interfaces() -> Vec<String> {
             continue;
         }
         let type_path = entry.path().join("type");
-        if let Ok(t) = fs::read_to_string(type_path) {
-            if t.trim() == "1" {
-                ifaces.push(name);
-            }
+        if let Ok(t) = fs::read_to_string(type_path)
+            && t.trim() == "1"
+        {
+            ifaces.push(name);
         }
     }
     ifaces.sort();
@@ -275,10 +275,10 @@ fn find_network_interface(
                 if let Some(ref modalias) = ev.modalias {
                     loader.load_by_modalias(modalias, Some(logger));
                 }
-                if ev.subsystem == "net" {
-                    if let Some(found) = pick(&list_ethernet_interfaces()) {
-                        return Ok(found);
-                    }
+                if ev.subsystem == "net"
+                    && let Some(found) = pick(&list_ethernet_interfaces())
+                {
+                    return Ok(found);
                 }
             }
             Ok(None) => {
@@ -305,17 +305,17 @@ fn wait_for_carrier(sock: &OwnedFd, iface: &str, timeout: Duration, logger: &Log
     let carrier_path = Path::new("/sys/class/net").join(iface).join("carrier");
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(val) = fs::read_to_string(&carrier_path) {
-            if val.trim() == "1" {
-                logger.debug(&format!("interface {iface} link carrier is up"));
-                return;
-            }
+        if let Ok(val) = fs::read_to_string(&carrier_path)
+            && val.trim() == "1"
+        {
+            logger.debug(&format!("interface {iface} link carrier is up"));
+            return;
         }
-        if let Ok(flags) = get_iface_flags(sock, iface) {
-            if (flags & libc::IFF_RUNNING as i16) != 0 {
-                logger.debug(&format!("interface {iface} IFF_RUNNING is set"));
-                return;
-            }
+        if let Ok(flags) = get_iface_flags(sock, iface)
+            && (flags & libc::IFF_RUNNING as i16) != 0
+        {
+            logger.debug(&format!("interface {iface} IFF_RUNNING is set"));
+            return;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -362,11 +362,7 @@ fn udp_ipv4_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_segment: &[u8]) -> u1
         sum = (sum & 0xffff) + (sum >> 16);
     }
     let csum = !(sum as u16);
-    if csum == 0 {
-        0xffff
-    } else {
-        csum
-    }
+    if csum == 0 { 0xffff } else { csum }
 }
 
 fn build_dhcp_packet(
@@ -690,11 +686,12 @@ fn run_dhcpv4(
         ));
         send_packet_broadcast(&pkt_fd, ifindex, &discover_pkt)?;
         let step_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
-        if let Some(reply) = poll_dhcp_reply(&pkt_fd, xid, mac, step_deadline)? {
-            if reply.msg_type == DHCP_MSG_OFFER && reply.yiaddr != [0, 0, 0, 0] {
-                offer = Some(reply);
-                break;
-            }
+        if let Some(reply) = poll_dhcp_reply(&pkt_fd, xid, mac, step_deadline)?
+            && reply.msg_type == DHCP_MSG_OFFER
+            && reply.yiaddr != [0, 0, 0, 0]
+        {
+            offer = Some(reply);
+            break;
         }
     }
 
@@ -815,7 +812,7 @@ pub fn bring_up_network(
             if let Some(gw) = gateway {
                 add_default_gateway(&inet_sock, &iface, *gw)?;
             }
-            if let Some(ref host) = hostname {
+            if let Some(host) = hostname {
                 set_system_hostname(host, logger);
             }
             ConfiguredNetwork {

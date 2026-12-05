@@ -1,14 +1,14 @@
 use aes::cipher::KeyInit;
 use aes::{Aes128, Aes256};
 use argon2::{Algorithm, Argon2, Params, Version};
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use pbkdf2::pbkdf2_hmac;
 use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
-use xts_mode::{get_tweak_default, Xts128};
+use xts_mode::{Xts128, get_tweak_default};
 use zeroize::{Zeroize, Zeroizing};
 
 const LUKS2_MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
@@ -287,11 +287,7 @@ pub struct UnlockedVolume {
 fn parse_c_str(bytes: &[u8]) -> Option<String> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let s = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -609,10 +605,11 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
     let mut last_err: Option<io::Error> = None;
 
     for (slot_id, slot) in &header.metadata.keyslots {
-        if let Some(allowed) = allowed_keyslots {
-            if !allowed.is_empty() && !allowed.iter().any(|id| id == slot_id) {
-                continue;
-            }
+        if let Some(allowed) = allowed_keyslots
+            && !allowed.is_empty()
+            && !allowed.iter().any(|id| id == slot_id)
+        {
+            continue;
         }
         if slot.kind != "luks2" {
             continue;

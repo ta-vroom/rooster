@@ -74,7 +74,7 @@ use std::path::Path;
 
 const RB_POWER_OFF: i32 = 0x4321_fedc;
 
-extern "C" {
+unsafe extern "C" {
     fn sync();
     fn reboot(cmd: i32) -> i32;
     fn lgetxattr(
@@ -166,7 +166,7 @@ mkdir -p \
     "$WORKDIR/rootfs/var/data"
 
 rustc \
-    --edition 2021 \
+    --edition 2024 \
     --target x86_64-unknown-linux-musl \
     -C opt-level=z \
     -C panic=abort \

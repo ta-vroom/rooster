@@ -179,7 +179,7 @@ impl AbState {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("invalid active slot index {other}"),
-                ))
+                ));
             }
         };
         let flags = block[13];

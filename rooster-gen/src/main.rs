@@ -2,9 +2,9 @@ mod builder;
 mod host;
 mod modules;
 
-use crate::builder::{build_image, inspect_image, BuildOptions};
+use crate::builder::{BuildOptions, build_image, inspect_image};
 use clap::{Parser, Subcommand};
-use rooster_common::ab::{AbState, Slot, SlotMeta, AB_STATE_SIZE};
+use rooster_common::ab::{AB_STATE_SIZE, AbState, Slot, SlotMeta};
 use rooster_common::config::{Compression, GeneratorConfig};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -140,12 +140,12 @@ fn resolve_init_bin(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(p) = explicit {
         return p;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let sibling = parent.join("rooster-init");
-            if sibling.exists() {
-                return sibling;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join("rooster-init");
+        if sibling.exists() {
+            return sibling;
         }
     }
     let system_bin = Path::new("/usr/lib/rooster/rooster-init");

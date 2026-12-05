@@ -56,12 +56,13 @@ fn collect_sysfs_modaliases(sys_devices: &Path) -> Vec<String> {
             };
             if ft.is_dir() {
                 stack.push(path);
-            } else if ft.is_file() && entry.file_name() == "modalias" {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    let m = content.trim().to_string();
-                    if !m.is_empty() && seen.insert(m.clone()) {
-                        out.push(m);
-                    }
+            } else if ft.is_file()
+                && entry.file_name() == "modalias"
+                && let Ok(content) = fs::read_to_string(&path)
+            {
+                let m = content.trim().to_string();
+                if !m.is_empty() && seen.insert(m.clone()) {
+                    out.push(m);
                 }
             }
         }

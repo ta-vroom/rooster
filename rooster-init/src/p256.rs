@@ -105,11 +105,7 @@ const fn sub_limbs(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], u64) {
 
 const fn reduce_p(a: [u64; 4], carry: u64) -> [u64; 4] {
     let (subbed, borrow) = sub_limbs(&a, &P);
-    if carry != 0 || borrow == 0 {
-        subbed
-    } else {
-        a
-    }
+    if carry != 0 || borrow == 0 { subbed } else { a }
 }
 
 const fn fe_add_raw(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
@@ -436,11 +432,7 @@ impl SecretKey {
 
 fn reduce_n(a: [u64; 4], carry: u64) -> [u64; 4] {
     let (subbed, borrow) = sub_limbs(&a, &N);
-    if carry != 0 || borrow == 0 {
-        subbed
-    } else {
-        a
-    }
+    if carry != 0 || borrow == 0 { subbed } else { a }
 }
 
 fn add_mod_n(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
@@ -516,17 +508,17 @@ pub fn ecdsa_sign(priv_key: &[u8; 32], msg_hash: &[u8; 32]) -> io::Result<([u8; 
         v = hmac_sha256_chunks(&*k_hmac, &[&v]);
 
         let mut k_cand_bytes = Zeroizing::new(v);
-        if let Ok(k_sk) = SecretKey::from_bytes(&k_cand_bytes) {
-            if let Some((rx, _)) = g.scalar_mul(&k_sk.scalar).to_affine_bytes() {
-                let r = reduce_be_32_mod_n(&rx);
-                if !is_zero_limbs(&r) {
-                    let k_inv = inv_mod_n(&k_sk.scalar);
-                    let rd = mul_mod_n(&r, &d_sk.scalar);
-                    let z_plus_rd = add_mod_n(&z, &rd);
-                    let s = mul_mod_n(&k_inv, &z_plus_rd);
-                    if !is_zero_limbs(&s) {
-                        return Ok((limbs_to_be_bytes(&r), limbs_to_be_bytes(&s)));
-                    }
+        if let Ok(k_sk) = SecretKey::from_bytes(&k_cand_bytes)
+            && let Some((rx, _)) = g.scalar_mul(&k_sk.scalar).to_affine_bytes()
+        {
+            let r = reduce_be_32_mod_n(&rx);
+            if !is_zero_limbs(&r) {
+                let k_inv = inv_mod_n(&k_sk.scalar);
+                let rd = mul_mod_n(&r, &d_sk.scalar);
+                let z_plus_rd = add_mod_n(&z, &rd);
+                let s = mul_mod_n(&k_inv, &z_plus_rd);
+                if !is_zero_limbs(&s) {
+                    return Ok((limbs_to_be_bytes(&r), limbs_to_be_bytes(&s)));
                 }
             }
         }

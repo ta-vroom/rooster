@@ -1,8 +1,8 @@
 use crate::log::Logger;
 use crate::syscall;
 use rooster_common::kmod::{
-    glob_match, normalize_mod_name, parse_modules_alias, parse_modules_dep, parse_modules_softdep,
-    ModuleDep, SoftDep,
+    ModuleDep, SoftDep, glob_match, normalize_mod_name, parse_modules_alias, parse_modules_dep,
+    parse_modules_softdep,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -95,10 +95,10 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         // Best-effort pre softdeps.
         if let Some(sd) = self.softdeps.get(&norm).cloned() {
             for pre in sd.pre {
-                if let Err(e) = self.load_module(&pre, logger) {
-                    if let Some(l) = logger {
-                        l.debug(&format!("softdep pre '{pre}' for '{norm}' skipped: {e}"));
-                    }
+                if let Err(e) = self.load_module(&pre, logger)
+                    && let Some(l) = logger
+                {
+                    l.debug(&format!("softdep pre '{pre}' for '{norm}' skipped: {e}"));
                 }
             }
         }
@@ -138,10 +138,10 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         // Best-effort post softdeps.
         if let Some(sd) = self.softdeps.get(&norm).cloned() {
             for post in sd.post {
-                if let Err(e) = self.load_module(&post, logger) {
-                    if let Some(l) = logger {
-                        l.debug(&format!("softdep post '{post}' for '{norm}' skipped: {e}"));
-                    }
+                if let Err(e) = self.load_module(&post, logger)
+                    && let Some(l) = logger
+                {
+                    l.debug(&format!("softdep post '{post}' for '{norm}' skipped: {e}"));
                 }
             }
         }
@@ -157,10 +157,10 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             }
         }
         for mod_name in matched {
-            if let Err(e) = self.load_module(&mod_name, logger) {
-                if let Some(l) = logger {
-                    l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
-                }
+            if let Err(e) = self.load_module(&mod_name, logger)
+                && let Some(l) = logger
+            {
+                l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
             }
         }
     }
@@ -178,12 +178,13 @@ impl<B: ModuleBackend> ModuleLoader<B> {
                 };
                 if ft.is_dir() {
                     stack.push(path);
-                } else if ft.is_file() && entry.file_name() == "modalias" {
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        let modalias = content.trim();
-                        if !modalias.is_empty() {
-                            self.load_by_modalias(modalias, logger);
-                        }
+                } else if ft.is_file()
+                    && entry.file_name() == "modalias"
+                    && let Ok(content) = fs::read_to_string(&path)
+                {
+                    let modalias = content.trim();
+                    if !modalias.is_empty() {
+                        self.load_by_modalias(modalias, logger);
                     }
                 }
             }

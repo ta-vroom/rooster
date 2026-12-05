@@ -1,7 +1,7 @@
 use crate::luks2::Fido2Token;
 use crate::p256::SecretKey;
-use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::Aes256;
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -345,10 +345,10 @@ impl CborValue {
     pub fn map_get_str(&self, key: &str) -> Option<&CborValue> {
         let entries = self.as_map()?;
         for (k, v) in entries {
-            if let Self::Text(s) = k {
-                if s == key {
-                    return Some(v);
-                }
+            if let Self::Text(s) = k
+                && s == key
+            {
+                return Some(v);
             }
         }
         None
@@ -451,10 +451,10 @@ pub fn is_fido2_report_descriptor(desc: &[u8]) -> bool {
 
 fn read_hidraw_report_descriptor(sysfs_entry: &Path, dev_path: &Path) -> Option<Vec<u8>> {
     let sysfs_desc = sysfs_entry.join("device/report_descriptor");
-    if let Ok(bytes) = fs::read(sysfs_desc) {
-        if !bytes.is_empty() {
-            return Some(bytes);
-        }
+    if let Ok(bytes) = fs::read(sysfs_desc)
+        && !bytes.is_empty()
+    {
+        return Some(bytes);
     }
 
     let file = File::open(dev_path).ok()?;
@@ -500,10 +500,10 @@ fn scan_fido2_hidraw_devices() -> Vec<PathBuf> {
         if !dev_path.exists() {
             continue;
         }
-        if let Some(desc) = read_hidraw_report_descriptor(&sysfs_path, &dev_path) {
-            if is_fido2_report_descriptor(&desc) {
-                found.push(dev_path);
-            }
+        if let Some(desc) = read_hidraw_report_descriptor(&sysfs_path, &dev_path)
+            && is_fido2_report_descriptor(&desc)
+        {
+            found.push(dev_path);
         }
     }
     found
@@ -1253,10 +1253,10 @@ pub fn unlock_token_with_transport<T: CtapTransport>(
         CborValue::Text("up".to_string()),
         CborValue::Bool(token.up_required),
     )];
-    if pin_uv_auth_token.is_none() {
-        if let Some(uv) = token.uv_required {
-            option_entries.push((CborValue::Text("uv".to_string()), CborValue::Bool(uv)));
-        }
+    if pin_uv_auth_token.is_none()
+        && let Some(uv) = token.uv_required
+    {
+        option_entries.push((CborValue::Text("uv".to_string()), CborValue::Bool(uv)));
     }
 
     let mut ga_entries = vec![

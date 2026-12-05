@@ -1,8 +1,8 @@
 use crate::host::HostInfo;
 use flate2::read::GzDecoder;
 use rooster_common::kmod::{
-    glob_match, normalize_ko_path, normalize_mod_name, parse_modules_alias, parse_modules_builtin,
-    parse_modules_dep, parse_modules_softdep, ModuleDep, SoftDep,
+    ModuleDep, SoftDep, glob_match, normalize_ko_path, normalize_mod_name, parse_modules_alias,
+    parse_modules_builtin, parse_modules_dep, parse_modules_softdep,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -179,10 +179,10 @@ pub fn select_modules(
         }
     } else {
         for loaded in &host.loaded_modules {
-            if let Some(entry) = deps_map.get(loaded) {
-                if is_boot_relevant_path(&entry.path, include_network) {
-                    seeds.insert(loaded.clone());
-                }
+            if let Some(entry) = deps_map.get(loaded)
+                && is_boot_relevant_path(&entry.path, include_network)
+            {
+                seeds.insert(loaded.clone());
             }
         }
         if let Some(ref fstype) = host.root_fstype {
@@ -193,12 +193,11 @@ pub fn select_modules(
         }
         for modalias in &host.modaliases {
             for (pattern, mod_name) in &aliases {
-                if let Some(entry) = deps_map.get(mod_name) {
-                    if is_boot_relevant_path(&entry.path, include_network)
-                        && glob_match(pattern, modalias)
-                    {
-                        seeds.insert(mod_name.clone());
-                    }
+                if let Some(entry) = deps_map.get(mod_name)
+                    && is_boot_relevant_path(&entry.path, include_network)
+                    && glob_match(pattern, modalias)
+                {
+                    seeds.insert(mod_name.clone());
                 }
             }
         }
@@ -233,10 +232,10 @@ pub fn select_modules(
             let dst_rel_path = normalize_ko_path(&entry.path);
             let mut dep_paths = Vec::new();
             for dep in &entry.deps {
-                if included.contains(dep) {
-                    if let Some(dep_entry) = deps_map.get(dep) {
-                        dep_paths.push(normalize_ko_path(&dep_entry.path));
-                    }
+                if included.contains(dep)
+                    && let Some(dep_entry) = deps_map.get(dep)
+                {
+                    dep_paths.push(normalize_ko_path(&dep_entry.path));
                 }
             }
             dep_lines.push(if dep_paths.is_empty() {

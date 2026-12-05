@@ -36,12 +36,11 @@ impl Logger {
 
     fn write_line(&self, level: u8, msg: &str) {
         let formatted = format!("<{level}>rooster: {msg}\n");
-        if let Ok(mut guard) = self.kmsg.lock() {
-            if let Some(ref mut file) = *guard {
-                if file.write_all(formatted.as_bytes()).is_ok() {
-                    return;
-                }
-            }
+        if let Ok(mut guard) = self.kmsg.lock()
+            && let Some(ref mut file) = *guard
+            && file.write_all(formatted.as_bytes()).is_ok()
+        {
+            return;
         }
         let _ = std::io::stderr().write_all(format!("rooster: {msg}\n").as_bytes());
     }
