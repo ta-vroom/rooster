@@ -57,7 +57,7 @@ By default, `rooster-init` compiles with all optional subsystems enabled. You ca
 | `fido2` | `luks2` | FIDO2 (`systemd-fido2`) CTAP2/CTAPHID unlock over `/dev/hidraw*` |
 | `clevis` | `net`, `luks2` | Clevis Tang (NBDE) auto-unlock for LUKS1 (LUKSMeta) and LUKS2 tokens |
 | `net` | — | Early IPv4 / DHCPv4 network bring-up (`ip=`, `rd.neednet=`) |
-| `ssh` | `net`, `luks2` | Initramfs SSH-2.0 server for remote LUKS2 passphrase unlock |
+| `ssh` | `net` | Initramfs SSH-2.0 server for remote LUKS2 and encrypted ZFS unlock |
 | `verity` | — | `dm-verity` verified read-only rootfs mounting |
 | `ab` | — | A/B slot selection (`ab_state` partition and slot fallback) |
 | `selinux` | — | First-boot SELinux `setfiles` relabeling (`/.autorelabel`) |
@@ -244,7 +244,7 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 | `rd.selinux.relabel=0\|1` / `rooster.selinux.relabel=0\|1` | Alias for `autorelabel` to force or suppress first-boot SELinux relabeling |
 | `ip=<spec>` | Early IPv4 network configuration: `off`/`none`, `dhcp` (`[<iface>:]dhcp`), `<ip>/<prefix>`, or `<client>:<server>:<gw>:<mask>:<host>:<dev>:<autoconf>` |
 | `rd.neednet=0\|1` | Force early network bring-up (defaults to `ip=dhcp` if `ip=` is unset) |
-| `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384` KEX, `ecdsa-sha2-nistp384` keys; deprecated 256-bit `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdh-sha2-nistp256` emit warnings) |
+| `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server for LUKS1/LUKS2 and encrypted ZFS roots (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384` KEX, `ecdsa-sha2-nistp384` keys; deprecated 256-bit `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdh-sha2-nistp256` emit warnings) |
 | `rd.ssh.port=<port>` / `rooster.ssh.port=<port>` | Override SSH unlock server TCP listening port (default `22`) |
 | `roothash=<hex>` | `dm-verity` root digest (forces read-only verified mount) |
 | `systemd.verity_root_hash_sig=<spec>` / `verity.roothashsig=<spec>` / `rooster.verity.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 root hash signature (`base64:<b64>`, `key:<desc>`, or path inside initramfs) |
@@ -310,5 +310,5 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**Additional storage, firmware & module formats**~~ *(implemented)*: Firmware bundling (`/lib/firmware` from `.modinfo` and explicit/glob configs), `.ko.xz` module decompression, pure-Rust LVM2 & software RAID (`md`) assembly, and ZFS pool import/root mounting (`root=ZFS=...`).
 - ~~**Coordinated prompts, smoother FIDO2 boot, GPT autodiscovery & hibernation resume**~~ *(implemented)*: Silent CTAP2 FIDO2 credential pre-checking before PIN/touch prompts, concurrent cancellable unlock prompts across TPM2/FIDO2/console/SSH (including `CTAPHID_CANCEL`), Discoverable Partitions Spec GPT root autodiscovery (`root=gpt-auto`), and hibernation resume (`resume=`, `resume_offset=`, `noresume`).
 - ~~**LUKS1, keyfiles, detached headers & Clevis bindings**~~ *(implemented)*: Legacy LUKS1 volume unlocking (`PBKDF2-HMAC-{SHA1,SHA256,SHA512}`, `AES-XTS`, `AES-CBC` plain/plain64/ESSIV), keyfile-based unlocking (`rd.luks.key=`, `cryptkey=`, `keyfile-offset=`, `keyfile-size=`), detached LUKS1/LUKS2 headers (`header=`, `rd.luks.header=`, `cryptheader=`), and pure-Rust Clevis Tang (NBDE) automatic unlock bindings (`ECDH-ES` + `ECMR` + `A128GCM`/`A256GCM`) across LUKS2 tokens and LUKS1 LUKSMeta.
-- **Remote SSH unlock for native encrypted ZFS roots**: Wire the initramfs SSH-2.0 unlock server into `zfs load-key` so encrypted ZFS root datasets can be unlocked remotely over SSH in addition to local passphrases and bundled keyfiles.
+- ~~**Remote SSH unlock for native encrypted ZFS roots**~~ *(implemented)*: Wire the initramfs SSH-2.0 unlock server into `zfs load-key` so encrypted ZFS root datasets can be unlocked remotely over SSH in addition to local passphrases and bundled keyfiles.
 - **Image file reading & unpacking commands**: Extend the `rooster` CLI beyond `inspect` / `--list` with built-in subcommands to read (`cat`) individual files from and unpack/extract initramfs images.

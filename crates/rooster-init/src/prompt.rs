@@ -2,10 +2,13 @@
 use crate::clevis;
 #[cfg(feature = "fido2")]
 use crate::fido2::{self, Fido2UnlockResult, PrecheckResult};
+#[cfg(feature = "luks2")]
 use crate::log::Logger;
+#[cfg(feature = "luks2")]
 use crate::luks2;
+#[cfg(feature = "luks2")]
 use crate::modules::{KernelBackend, ModuleLoader};
-#[cfg(feature = "ssh")]
+#[cfg(all(feature = "luks2", feature = "ssh"))]
 use crate::ssh::{SshUnlockServer, UnlockOutcome};
 #[cfg(feature = "tpm2")]
 use crate::tpm2;
@@ -13,19 +16,26 @@ use crate::tpm2;
 use base64::Engine;
 #[cfg(any(feature = "tpm2", feature = "fido2"))]
 use base64::engine::general_purpose::STANDARD as BASE64;
+#[cfg(feature = "luks2")]
 use rooster_common::cmdline::LuksMapping;
-use std::fs::{self as stdfs, OpenOptions};
+#[cfg(any(feature = "luks2", test))]
+use std::fs as stdfs;
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 #[cfg(feature = "clevis")]
 use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
+#[cfg(feature = "luks2")]
 use std::path::Path;
 #[cfg(feature = "tpm2")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "luks2")]
 use std::sync::mpsc;
+#[cfg(any(feature = "luks2", test))]
 use std::thread;
+#[cfg(any(feature = "luks2", test))]
 use std::time::Duration;
 #[cfg(feature = "tpm2")]
 use std::time::Instant;
@@ -340,6 +350,7 @@ fn try_unlock_with_secret(
     None
 }
 
+#[cfg(feature = "luks2")]
 #[allow(clippy::too_many_arguments)]
 pub fn coordinate_luks_unlock(
     data_dev_path: &Path,
