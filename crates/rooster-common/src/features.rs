@@ -45,11 +45,11 @@ mod tests {
     #[test]
     fn parses_populated_marker_in_binary() {
         let mut data = vec![0x7f, b'E', b'L', b'F', 0, 1, 2, 3];
-        data.extend_from_slice(b"ROOSTER_INIT_FEATURES:ab,luks2,net,tpm2;");
+        data.extend_from_slice(b"ROOSTER_INIT_FEATURES:luks2,net,tpm2,verity;");
         data.extend_from_slice(&[0u8; 64]);
 
         let parsed = parse_init_features_from_binary(&data).unwrap();
-        assert_eq!(parsed, vec!["ab", "luks2", "net", "tpm2"]);
+        assert_eq!(parsed, vec!["luks2", "net", "tpm2", "verity"]);
     }
 
     #[test]

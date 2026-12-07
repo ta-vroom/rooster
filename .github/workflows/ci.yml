@@ -48,8 +48,6 @@ jobs:
             ssh \
             luks2,ssh \
             verity \
-            ab \
-            verity,ab \
             selinux \
             lvm \
             mdraid \
@@ -164,8 +162,8 @@ jobs:
       - name: Run QEMU network & SSH unlock boot tests
         run: ./tests/qemu-ssh.sh
 
-      - name: Run QEMU dm-verity & A/B boot tests
-        run: ./tests/qemu-verity-ab.sh
+      - name: Run QEMU dm-verity boot tests
+        run: ./tests/qemu-verity.sh
 
       - name: Run QEMU LVM2 boot tests
         run: ./tests/qemu-lvm.sh

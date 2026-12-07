@@ -1,4 +1,3 @@
-use crate::ab::Slot;
 use crate::kmod::normalize_mod_name;
 use std::collections::{HashMap, HashSet};
 
@@ -87,22 +86,6 @@ pub struct VerityParams {
     pub options: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct AbParams {
-    pub enabled: Option<bool>,
-    pub slot: Option<Slot>,
-    pub fallback: Option<bool>,
-    pub state_device: Option<RootSpec>,
-    pub slot_a_data: Option<RootSpec>,
-    pub slot_b_data: Option<RootSpec>,
-    pub slot_a_hash: Option<RootSpec>,
-    pub slot_b_hash: Option<RootSpec>,
-    pub slot_a_roothash: Option<String>,
-    pub slot_b_roothash: Option<String>,
-    pub slot_a_roothash_sig: Option<String>,
-    pub slot_b_roothash_sig: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootParams {
     pub root: Option<RootSpec>,
@@ -125,7 +108,6 @@ pub struct BootParams {
     pub ssh_enabled: Option<bool>,
     pub ssh_port: Option<u16>,
     pub verity: VerityParams,
-    pub ab: AbParams,
     pub lvm_enabled: bool,
     pub lvm_vgs: Vec<String>,
     pub lvm_lvs: Vec<String>,
@@ -163,7 +145,6 @@ impl Default for BootParams {
             ssh_enabled: None,
             ssh_port: None,
             verity: VerityParams::default(),
-            ab: AbParams::default(),
             lvm_enabled: true,
             lvm_vgs: Vec::new(),
             lvm_lvs: Vec::new(),
@@ -970,56 +951,6 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                     params.verity.hash_offset = Some(off);
                 }
             }
-            "rooster.ab" => {
-                if let Some(enabled) = parse_bool_flag(val) {
-                    params.ab.enabled = Some(enabled);
-                }
-            }
-            "rooster.ab.fallback" => {
-                if let Some(enabled) = parse_bool_flag(val) {
-                    params.ab.fallback = Some(enabled);
-                }
-            }
-            "rooster.ab.state" => {
-                params.ab.state_device = parse_root_spec(val);
-            }
-            "rooster.slot" | "rauc.slot" | "androidboot.slot_suffix" => {
-                if let Some(slot) = Slot::parse(val) {
-                    params.ab.slot = Some(slot);
-                }
-            }
-            "rooster.slot.a" => {
-                params.ab.slot_a_data = parse_root_spec(val);
-            }
-            "rooster.slot.b" => {
-                params.ab.slot_b_data = parse_root_spec(val);
-            }
-            "rooster.slot.a.hash" => {
-                params.ab.slot_a_hash = parse_root_spec(val);
-            }
-            "rooster.slot.b.hash" => {
-                params.ab.slot_b_hash = parse_root_spec(val);
-            }
-            "rooster.slot.a.roothash" => {
-                if !val.is_empty() {
-                    params.ab.slot_a_roothash = Some(val.to_string());
-                }
-            }
-            "rooster.slot.b.roothash" => {
-                if !val.is_empty() {
-                    params.ab.slot_b_roothash = Some(val.to_string());
-                }
-            }
-            "rooster.slot.a.roothashsig" => {
-                if !val.is_empty() {
-                    params.ab.slot_a_roothash_sig = Some(val.to_string());
-                }
-            }
-            "rooster.slot.b.roothashsig" => {
-                if !val.is_empty() {
-                    params.ab.slot_b_roothash_sig = Some(val.to_string());
-                }
-            }
             "rd.lvm" => {
                 if let Some(enabled) = parse_bool_flag(val) {
                     params.lvm_enabled = enabled;
@@ -1101,13 +1032,10 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             }
             other => {
                 if let Some((mod_name, param_name)) = other.split_once('.') {
-                    // Ignore rooster.* / rd.* / systemd.* / verity.* / rauc.* / androidboot.* namespace keys; treat kernel module params `<mod>.<param>=<val>`.
+                    // Ignore rooster.* / rd.* / systemd.* / verity.* namespace keys; treat kernel module params `<mod>.<param>=<val>`.
                     if !mod_name.is_empty()
                         && !param_name.is_empty()
-                        && !matches!(
-                            mod_name,
-                            "rooster" | "rd" | "systemd" | "verity" | "rauc" | "androidboot"
-                        )
+                        && !matches!(mod_name, "rooster" | "rd" | "systemd" | "verity")
                     {
                         let norm = normalize_mod_name(mod_name);
                         params
@@ -1557,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_verity_and_ab_params() {
+    fn parse_verity_params() {
         let cmd = "roothash=0123456789abcdef systemd.verity_root_hash_sig=base64:AQID== systemd.verity=1 systemd.verity_root_data=PARTLABEL=root_a systemd.verity_root_hash=PARTLABEL=verity_a systemd.verity_root_options=ignore-corruption,hash-offset=8192,check-at-most-once verity.name=verityroot";
         let p = parse_cmdline(cmd);
         assert_eq!(p.verity.enabled, Some(true));
@@ -1579,41 +1507,8 @@ mod tests {
         );
         assert!(p.module_params.is_empty());
 
-        let ab_cmd = "rooster.ab=1 rooster.ab.fallback=0 rooster.ab.state=PARTLABEL=ab_state androidboot.slot_suffix=_b rooster.slot.a=PARTLABEL=root_a rooster.slot.b=PARTLABEL=root_b rooster.slot.a.hash=PARTLABEL=verity_a rooster.slot.b.hash=PARTLABEL=verity_b rooster.slot.a.roothash=aaaa rooster.slot.b.roothash=bbbb rooster.slot.a.roothashsig=/etc/sig_a.p7s rooster.slot.b.roothashsig=key:verity_b";
-        let p2 = parse_cmdline(ab_cmd);
-        assert_eq!(p2.ab.enabled, Some(true));
-        assert_eq!(p2.ab.fallback, Some(false));
-        assert_eq!(
-            p2.ab.state_device,
-            Some(RootSpec::PartLabel("ab_state".to_string()))
-        );
-        assert_eq!(p2.ab.slot, Some(Slot::B));
-        assert_eq!(
-            p2.ab.slot_a_data,
-            Some(RootSpec::PartLabel("root_a".to_string()))
-        );
-        assert_eq!(
-            p2.ab.slot_b_data,
-            Some(RootSpec::PartLabel("root_b".to_string()))
-        );
-        assert_eq!(
-            p2.ab.slot_a_hash,
-            Some(RootSpec::PartLabel("verity_a".to_string()))
-        );
-        assert_eq!(
-            p2.ab.slot_b_hash,
-            Some(RootSpec::PartLabel("verity_b".to_string()))
-        );
-        assert_eq!(p2.ab.slot_a_roothash.as_deref(), Some("aaaa"));
-        assert_eq!(p2.ab.slot_b_roothash.as_deref(), Some("bbbb"));
-        assert_eq!(p2.ab.slot_a_roothash_sig.as_deref(), Some("/etc/sig_a.p7s"));
-        assert_eq!(p2.ab.slot_b_roothash_sig.as_deref(), Some("key:verity_b"));
-        assert!(p2.module_params.is_empty());
-
-        let p3 = parse_cmdline(
-            "rauc.slot=a verity.hashoffset=4096 rd.verity=0 verity.roothashsig=/etc/root.p7s",
-        );
-        assert_eq!(p3.ab.slot, Some(Slot::A));
+        let p3 =
+            parse_cmdline("verity.hashoffset=4096 rd.verity=0 verity.roothashsig=/etc/root.p7s");
         assert_eq!(p3.verity.hash_offset, Some(4096));
         assert_eq!(p3.verity.enabled, Some(false));
         assert_eq!(p3.verity.root_hash_sig.as_deref(), Some("/etc/root.p7s"));

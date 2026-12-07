@@ -22,7 +22,7 @@ The workspace consists of three crates:
   - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `swap`/`swsuspend`, `crypto_LUKS` LUKS2, `LVM2_member`, `linux_raid_member`, `zfs_member`, plus GPT & MBR partition tables and Discoverable Partitions Spec GPT root autodiscovery) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, `gpt-auto`, or `ZFS=`, and triggers hibernation resume via `resume=` / `resume_offset=`.
   - Assembles software RAID arrays (`md` v1.x via kernel `md` ioctls) and LVM2 volume groups/logical volumes (`linear` and `striped` targets via `/dev/mapper/control`), and imports/mounts ZFS pools and datasets (`zpool`/`zfs`).
   - Unlocks LUKS1 and LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2-HMAC-{SHA1,SHA256,SHA512}`, `AES-XTS`, `AES-CBC` plain/plain64/ESSIV, LUKS1 AF-merge) with keyfiles (`rd.luks.key=`, `cryptkey=`), detached LUKS headers (`header=`, `rd.luks.header=`, `cryptheader=`), and coordinated, cancellable prompts across Clevis Tang (NBDE) bindings over HTTP/1.1 (`ECDH-ES` + `ECMR` + `A128GCM`/`A256GCM` via LUKS2 tokens or LUKS1 LUKSMeta), PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*` (with silent credential pre-checking before prompting for PIN/touch and `CTAPHID_CANCEL` support), local console passphrase, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
-  - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`), including signed root hashes (`dm-verity-sig` / `root_hash_sig_key_desc` loaded into the kernel keyring via `add_key`), and supports A/B slot selection (`PARTLABEL=root_a`/`root_b`, `verity_a`/`verity_b`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
+  - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`), including signed root hashes (`dm-verity-sig` / `root_hash_sig_key_desc` loaded into the kernel keyring via `add_key`).
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
 - **`rooster-gen`**: Host CLI (`rooster`) to build, inspect, read (`cat`), and unpack (`extract`) initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
@@ -59,7 +59,6 @@ By default, `rooster-init` compiles with all optional subsystems enabled. You ca
 | `net` | — | Early IPv4 / DHCPv4 network bring-up (`ip=`, `rd.neednet=`) |
 | `ssh` | `net` | Initramfs SSH-2.0 server for remote LUKS2 and encrypted ZFS unlock |
 | `verity` | — | `dm-verity` verified read-only rootfs mounting |
-| `ab` | — | A/B slot selection (`ab_state` partition and slot fallback) |
 | `selinux` | — | First-boot SELinux `setfiles` relabeling (`/.autorelabel`) |
 | `lvm` | — | Pure-Rust LVM2 volume group / logical volume assembly via `/dev/mapper/control` |
 | `mdraid` | — | Pure-Rust Linux software RAID (`md` v1.x) array assembly |
@@ -68,7 +67,7 @@ By default, `rooster-init` compiles with all optional subsystems enabled. You ca
 Example minimal build (plain block/filesystem root only) or tailored LUKS2 + TPM2 build:
 
 ```sh
-# Bare-bones init (no crypto, network, verity, A/B, or SELinux)
+# Bare-bones init (no crypto, network, verity, or SELinux)
 cargo build --release --target x86_64-unknown-linux-musl -p rooster-init --no-default-features
 
 # LUKS2 + TPM2 only
@@ -105,7 +104,6 @@ rooster build \
   --ssh-port 22 \
   --enable-verity \
   --verity-root-hash-sig /etc/rooster/root.p7s \
-  --enable-ab \
   --enable-lvm \
   --enable-mdraid \
   --enable-zfs \
@@ -166,27 +164,12 @@ host_key = "/etc/ssh/ssh_host_ecdsa_key" # recommended: ecdsa-sha2-nistp384 (`ss
 [verity]
 enable = true
 name = "root"
-# data_device = "PARTLABEL=root_a"
-# hash_device = "PARTLABEL=verity_a"
+# data_device = "PARTLABEL=root"
+# hash_device = "PARTLABEL=verity"
 # root_hash = "<hex>"
 # root_hash_sig = "/etc/rooster/root.p7s" # or "base64:<b64>" or "key:<desc>"
 # hash_offset = 0
 options = ["ignore_corruption"]
-
-[ab]
-enable = true
-default_slot = "a"
-state_device = "PARTLABEL=ab_state"
-fallback = true
-
-[ab.slot_a]
-data_device = "PARTLABEL=root_a"
-hash_device = "PARTLABEL=verity_a"
-# root_hash_sig = "/etc/rooster/slot_a.p7s"
-
-[ab.slot_b]
-data_device = "PARTLABEL=root_b"
-hash_device = "PARTLABEL=verity_b"
 ```
 
 ```sh
@@ -206,14 +189,6 @@ rooster inspect /boot/initramfs-rooster.img --list
 rooster cat /boot/initramfs-rooster.img etc/rooster.init.json
 rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked
 rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/rooster.init.json usr/lib/modules
-```
-
-### Manage A/B boot-control state
-
-```sh
-rooster ab init /dev/disk/by-partlabel/ab_state --active a --priority-a 15 --priority-b 14 --successful-a
-rooster ab inspect /dev/disk/by-partlabel/ab_state
-rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 ```
 
 ## Supported Kernel Command Line Options
@@ -259,14 +234,6 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 | `systemd.verity_root_options=<opts>` / `verity.options=<opts>` | Comma-separated `dm-verity` options (`ignore-corruption`, `restart-on-corruption`, `panic-on-corruption`, `ignore-zero-blocks`, `check-at-most-once`, `hash-offset=<bytes>`, `root-hash-signature=<spec>`, `root-hash-sig-key-desc=<desc>`) |
 | `verity.name=<name>` / `rooster.verity.name=<name>` | Device-mapper target name for `dm-verity` (default `root`) |
 | `verity.hashoffset=<bytes>` | Byte offset of `dm-verity` superblock/hash tree on hash device |
-| `rooster.ab=0\|1` | Enable or disable A/B rootfs slot selection |
-| `rooster.slot=<a\|b>` / `rauc.slot=<a\|b>` / `androidboot.slot_suffix=<_a\|_b>` | Explicitly select A/B slot (`a` or `b`) |
-| `rooster.ab.state=<spec>` | Block device/partition holding the 512-byte CRC32-protected A/B state |
-| `rooster.ab.fallback=0\|1` | Enable (default `1`) or disable (`0`) automatic fallback to the other slot on failure |
-| `rooster.slot.<a\|b>=<spec>` | Override slot A or B root data device (defaults to `PARTLABEL=root_a` / `PARTLABEL=root_b`) |
-| `rooster.slot.<a\|b>.hash=<spec>` | Override slot A or B verity hash device (defaults to `PARTLABEL=verity_a` / `PARTLABEL=verity_b`) |
-| `rooster.slot.<a\|b>.roothash=<hex>` | `dm-verity` root hash for slot A or B |
-| `rooster.slot.<a\|b>.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 signature (`base64:<b64>`, `key:<desc>`, or path) for slot A or B |
 | `rd.lvm=0\|1` | Enable (default `1`) or disable (`0`) LVM2 assembly |
 | `rd.lvm.vg=<vg>` | Restrict LVM2 assembly to the specified volume group(s) |
 | `rd.lvm.lv=<vg>/<lv>` | Restrict LVM2 assembly to the specified logical volume(s) |
@@ -297,7 +264,7 @@ cargo build --release -p rooster-gen
 ./tests/qemu-tpm2.sh
 ./tests/qemu-selinux.sh
 ./tests/qemu-ssh.sh
-./tests/qemu-verity-ab.sh
+./tests/qemu-verity.sh
 ./tests/qemu-lvm.sh
 ./tests/qemu-mdraid.sh
 ./tests/qemu-zfs.sh
@@ -312,7 +279,7 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**TPM2 auto-unlock**~~ *(implemented)*: PCR-bound / sealed LUKS2 `systemd-tpm2` token unlocking via `/dev/tpmrm0` with automatic passphrase fallback.
 - ~~**FIDO2 hardware key unlock**~~ *(implemented)*: Pure-Rust P-256 ECDH + CTAP2/CTAPHID `hmac-secret` unlocking for LUKS2 `systemd-fido2` tokens over `/dev/hidraw*` with PIN, touch prompt, and passphrase fallback.
 - ~~**Network bring-up & remote SSH unlock**~~ *(implemented)*: Early NIC link-up, pure-Rust DHCPv4 / static IPv4 (`ip=`, `rd.neednet=`), and pure-Rust SSH-2.0 remote unlocking (`mlkem768x25519-sha256`, `ecdh-sha2-nistp384`, `ecdsa-sha2-nistp384`, plus deprecated `ecdh-sha2-nistp256`/`ssh-ed25519`/`ecdsa-sha2-nistp256` with warnings, `aes*-ctr`, `hmac-sha2-256*`) of encrypted LUKS2 volumes (`ssh-var-luks`, etc.) with local console coexistence and interface teardown before `switch_root`.
-- ~~**`dm-verity` / A/B verified rootfs**~~ *(implemented)*: Verified read-only `dm-verity` rootfs mounting (superblock parsing, `DM_READONLY_FLAG`, `roothash=` / `systemd.verity*`) and A/B slot selection (`rooster.ab=`, `rooster.slot=`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
+- ~~**`dm-verity` verified rootfs**~~ *(implemented)*: Verified read-only `dm-verity` rootfs mounting (superblock parsing, `DM_READONLY_FLAG`, `roothash=` / `systemd.verity*`, and PKCS#7 `dm-verity-sig` keyring verification).
 - ~~**First-boot SELinux relabeling**~~ *(implemented)*: Running `setfiles` on first boot when `/.autorelabel` or `autorelabel` is active, remounting `ro` rootfs temporarily `rw` and removing `/.autorelabel` on success.
 - ~~**Additional storage, firmware & module formats**~~ *(implemented)*: Firmware bundling (`/lib/firmware` from `.modinfo` and explicit/glob configs), `.ko.xz` module decompression, pure-Rust LVM2 & software RAID (`md`) assembly, and ZFS pool import/root mounting (`root=ZFS=...`).
 - ~~**Coordinated prompts, smoother FIDO2 boot, GPT autodiscovery & hibernation resume**~~ *(implemented)*: Silent CTAP2 FIDO2 credential pre-checking before PIN/touch prompts, concurrent cancellable unlock prompts across TPM2/FIDO2/console/SSH (including `CTAPHID_CANCEL`), Discoverable Partitions Spec GPT root autodiscovery (`root=gpt-auto`), and hibernation resume (`resume=`, `resume_offset=`, `noresume`).
