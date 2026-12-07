@@ -60,7 +60,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 1. Build a minimal static Rust /sbin/init binary that prints slot, verity, marker, and ro state.
+# 1. Build a minimal static Rust /sbin/init binary that prints verity, marker, and ro state.
 cat > "$WORKDIR/test_init.rs" <<'EOF'
 use std::fs;
 use std::io::{self, Write};
@@ -110,9 +110,8 @@ fn is_root_mounted_ro() -> bool {
 
 fn main() {
     emit("\nROOSTER_BOOT_OK\n");
-    emit(&format!("ROOSTER_SLOT={}\n", read_trimmed("/run/rooster/slot")));
     emit(&format!("ROOSTER_VERITY={}\n", read_trimmed("/run/rooster/verity")));
-    emit(&format!("ROOSTER_MARKER={}\n", read_trimmed("/etc/slot-marker")));
+    emit(&format!("ROOSTER_MARKER={}\n", read_trimmed("/etc/verity-marker")));
     emit(&format!(
         "ROOSTER_ROOT_RO={}\n",
         if is_root_mounted_ro() { "1" } else { "0" }
@@ -137,66 +136,46 @@ rustc \
     "$WORKDIR/test_init.rs"
 chmod 0755 "$WORKDIR/bin/init"
 
-build_slot_rootfs() {
-    local slot_name="$1"
-    local marker="$2"
-    local dir="$WORKDIR/rootfs_${slot_name}"
-    local data_img="$WORKDIR/root_${slot_name}.ext4"
-    local hash_img="$WORKDIR/verity_${slot_name}.img"
+build_verity_rootfs() {
+    local marker="$1"
+    local dir="$WORKDIR/rootfs"
+    local data_img="$WORKDIR/root.ext4"
+    local hash_img="$WORKDIR/verity.img"
 
     mkdir -p "$dir/sbin" "$dir/etc" "$dir/dev" "$dir/proc" "$dir/sys" "$dir/run"
     cp "$WORKDIR/bin/init" "$dir/sbin/init"
-    printf '%s\n' "$marker" > "$dir/etc/slot-marker"
+    printf '%s\n' "$marker" > "$dir/etc/verity-marker"
 
     truncate -s 16M "$data_img"
-    mkfs.ext4 -q -F -L "root_${slot_name}" -d "$dir" "$data_img"
+    mkfs.ext4 -q -F -L "root_verity" -d "$dir" "$data_img"
 
     truncate -s 2M "$hash_img"
-    "$VERITYSETUP_BIN" format "$data_img" "$hash_img" > "$WORKDIR/verity_${slot_name}.out"
+    "$VERITYSETUP_BIN" format "$data_img" "$hash_img" > "$WORKDIR/verity.out"
 }
 
-build_slot_rootfs "a" "SLOT_A"
-build_slot_rootfs "b" "SLOT_B"
+build_verity_rootfs "VERITY_OK"
 
-ROOT_HASH_A="$(awk -F: '/Root hash:/ {gsub(/[ \t]/, "", $2); print $2}' "$WORKDIR/verity_a.out")"
-ROOT_HASH_B="$(awk -F: '/Root hash:/ {gsub(/[ \t]/, "", $2); print $2}' "$WORKDIR/verity_b.out")"
-echo "Root hash A: $ROOT_HASH_A"
-echo "Root hash B: $ROOT_HASH_B"
+ROOT_HASH="$(awk -F: '/Root hash:/ {gsub(/[ \t]/, "", $2); print $2}' "$WORKDIR/verity.out")"
+echo "Root hash: $ROOT_HASH"
 
-# 2. Initialize A/B state partition image (slot B higher priority, 2 tries remaining, slot A successful).
-truncate -s 1M "$WORKDIR/ab_state.img"
-"$ROOSTER_BIN" ab init "$WORKDIR/ab_state.img" \
-    --active b \
-    --priority-a 10 \
-    --priority-b 15 \
-    --tries-a 0 \
-    --tries-b 2 \
-    --successful-a
-
-# 3. Build 40 MiB GPT disk image with ab_state, root_a, verity_a, root_b, verity_b.
-truncate -s 40M "$WORKDIR/disk.img"
+# 2. Build 22 MiB GPT disk image with root and verity partitions.
+truncate -s 22M "$WORKDIR/disk.img"
 sfdisk --quiet "$WORKDIR/disk.img" <<EOF
 label: gpt
-start=2048,  size=2048,  type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="ab_state"
-start=4096,  size=32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root_a"
-start=36864, size=4096,  type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="verity_a"
-start=40960, size=32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root_b"
-start=73728, size=4096,  type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="verity_b"
+start=2048,  size=32768, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"
+start=34816, size=4096,  type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="verity"
 EOF
 
-dd if="$WORKDIR/ab_state.img" of="$WORKDIR/disk.img" bs=512 seek=2048  conv=notrunc status=none
-dd if="$WORKDIR/root_a.ext4"  of="$WORKDIR/disk.img" bs=512 seek=4096  conv=notrunc status=none
-dd if="$WORKDIR/verity_a.img" of="$WORKDIR/disk.img" bs=512 seek=36864 conv=notrunc status=none
-dd if="$WORKDIR/root_b.ext4"  of="$WORKDIR/disk.img" bs=512 seek=40960 conv=notrunc status=none
-dd if="$WORKDIR/verity_b.img" of="$WORKDIR/disk.img" bs=512 seek=73728 conv=notrunc status=none
+dd if="$WORKDIR/root.ext4"  of="$WORKDIR/disk.img" bs=512 seek=2048  conv=notrunc status=none
+dd if="$WORKDIR/verity.img" of="$WORKDIR/disk.img" bs=512 seek=34816 conv=notrunc status=none
 
-# 4. Build tampered copy where root_a has a corrupted byte inside block 0 (keeping ext4 magic intact).
+# 3. Build tampered copy where root has a corrupted byte inside block 0 (keeping ext4 magic intact).
 cp "$WORKDIR/disk.img" "$WORKDIR/disk-tampered.img"
 python3 - "$WORKDIR/disk-tampered.img" <<'PYEOF'
 import sys
 
 path = sys.argv[1]
-offset = 4096 * 512 + 0x500  # inside root_a block 0 after ext4 superblock magic/UUID/label
+offset = 2048 * 512 + 0x500  # inside root block 0 after ext4 superblock magic/UUID/label
 with open(path, "r+b") as f:
     f.seek(offset)
     b = f.read(1)
@@ -204,11 +183,10 @@ with open(path, "r+b") as f:
     f.write(bytes([b[0] ^ 0xFF]))
 PYEOF
 
-# 5. Build universal initramfs with verity & A/B enabled.
+# 4. Build universal initramfs with dm-verity enabled.
 "$ROOSTER_BIN" build \
     --universal \
     --enable-verity \
-    --enable-ab \
     --kernel "$KVER" \
     --init-bin "$ROOSTER_INIT_BIN" \
     --output "$WORKDIR/initramfs.img" \
@@ -229,7 +207,7 @@ run_qemu_case() {
     local expect_mode="$4" # "ok" or "fail"
     local log_file="$WORKDIR/qemu-${label}.log"
 
-    echo "=== Running QEMU dm-verity/A-B test: $label ==="
+    echo "=== Running QEMU dm-verity test: $label ==="
     echo "cmdline: $append_cmdline"
 
     python3 - "$KIMAGE" "$WORKDIR/initramfs.img" "$disk_path" "$append_cmdline" "$expect_mode" "$log_file" "$KVM_ARGS" <<'PYEOF'
@@ -301,7 +279,7 @@ if expect_mode == "fail":
         sys.exit(1)
 PYEOF
 
-    echo "=== Finished QEMU dm-verity/A-B test: $label ==="
+    echo "=== Finished QEMU dm-verity test: $label ==="
 }
 
 assert_log_contains() {
@@ -315,59 +293,20 @@ assert_log_contains() {
     fi
 }
 
-# Case 1: Single-slot dm-verity (rw on cmdline must still mount read-only)
+# Case 1: dm-verity verified mount (rw on cmdline must still mount read-only)
 run_qemu_case \
-    "verity-single" \
+    "verity-valid" \
     "$WORKDIR/disk.img" \
-    "console=ttyS0 roothash=$ROOT_HASH_A systemd.verity_root_data=PARTLABEL=root_a systemd.verity_root_hash=PARTLABEL=verity_a rw rooster.debug panic=1" \
+    "console=ttyS0 roothash=$ROOT_HASH systemd.verity_root_data=PARTLABEL=root systemd.verity_root_hash=PARTLABEL=verity rw rooster.debug panic=1" \
     "ok"
-assert_log_contains "verity-single" "ROOSTER_MARKER=SLOT_A"
-assert_log_contains "verity-single" "ROOSTER_ROOT_RO=1"
+assert_log_contains "verity-valid" "ROOSTER_MARKER=VERITY_OK"
+assert_log_contains "verity-valid" "ROOSTER_ROOT_RO=1"
 
-# Case 2: Tampered root_a must fail dm-verity verification
+# Case 2: Tampered rootfs must fail dm-verity verification
 run_qemu_case \
     "verity-tampered-fails" \
     "$WORKDIR/disk-tampered.img" \
-    "console=ttyS0 roothash=$ROOT_HASH_A systemd.verity_root_data=PARTLABEL=root_a systemd.verity_root_hash=PARTLABEL=verity_a ro rooster.debug panic=1" \
+    "console=ttyS0 roothash=$ROOT_HASH systemd.verity_root_data=PARTLABEL=root systemd.verity_root_hash=PARTLABEL=verity ro rooster.debug panic=1" \
     "fail"
 
-# Case 3: Explicit A/B slot B selection
-run_qemu_case \
-    "ab-explicit-slot-b" \
-    "$WORKDIR/disk.img" \
-    "console=ttyS0 rooster.ab=1 rooster.slot=b rooster.slot.a.roothash=$ROOT_HASH_A rooster.slot.b.roothash=$ROOT_HASH_B rooster.debug panic=1" \
-    "ok"
-assert_log_contains "ab-explicit-slot-b" "ROOSTER_SLOT=b"
-assert_log_contains "ab-explicit-slot-b" "ROOSTER_MARKER=SLOT_B"
-assert_log_contains "ab-explicit-slot-b" "ROOSTER_ROOT_RO=1"
-
-# Case 4: Tampered slot A with fallback=1 must fall back to verified slot B
-run_qemu_case \
-    "ab-tampered-a-fallback-b" \
-    "$WORKDIR/disk-tampered.img" \
-    "console=ttyS0 rooster.ab=1 rooster.slot=a rooster.ab.fallback=1 rooster.slot.a.roothash=$ROOT_HASH_A rooster.slot.b.roothash=$ROOT_HASH_B rooster.debug panic=1" \
-    "ok"
-assert_log_contains "ab-tampered-a-fallback-b" "ROOSTER_SLOT=b"
-assert_log_contains "ab-tampered-a-fallback-b" "ROOSTER_MARKER=SLOT_B"
-assert_log_contains "ab-tampered-a-fallback-b" "ROOSTER_ROOT_RO=1"
-
-# Case 5: Stateful A/B partition selects slot B and decrements tries_remaining from 2 -> 1
-run_qemu_case \
-    "ab-state-partition" \
-    "$WORKDIR/disk.img" \
-    "console=ttyS0 rooster.ab=1 rooster.ab.state=PARTLABEL=ab_state rooster.slot.a.roothash=$ROOT_HASH_A rooster.slot.b.roothash=$ROOT_HASH_B rooster.debug panic=1" \
-    "ok"
-assert_log_contains "ab-state-partition" "ROOSTER_SLOT=b"
-assert_log_contains "ab-state-partition" "ROOSTER_MARKER=SLOT_B"
-assert_log_contains "ab-state-partition" "ROOSTER_ROOT_RO=1"
-
-dd if="$WORKDIR/disk.img" of="$WORKDIR/ab_state_after.img" bs=512 skip=2048 count=1 status=none
-AB_INSPECT="$("$ROOSTER_BIN" ab inspect "$WORKDIR/ab_state_after.img")"
-echo "Post-boot A/B state:"
-echo "$AB_INSPECT"
-if ! echo "$AB_INSPECT" | grep -q "slot_b: priority=15 tries_remaining=1 successful=false"; then
-    echo "error: expected slot_b tries_remaining to decrement to 1" >&2
-    exit 1
-fi
-
-echo "All QEMU dm-verity & A/B boot tests passed."
+echo "All QEMU dm-verity tests passed."

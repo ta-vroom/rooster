@@ -88,16 +88,9 @@ fn validate_init_features(
     if network_enabled {
         required.push("net");
     }
-    if config.ab.enable {
-        required.push("ab");
-    }
     if config.verity.enable
         || config.verity.root_hash.is_some()
         || config.verity.root_hash_sig.is_some()
-        || config.ab.slot_a.root_hash.is_some()
-        || config.ab.slot_a.root_hash_sig.is_some()
-        || config.ab.slot_b.root_hash.is_some()
-        || config.ab.slot_b.root_hash_sig.is_some()
     {
         required.push("verity");
     }
@@ -391,11 +384,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
 
     let network_enabled =
         opts.config.network.enable || opts.config.ssh.enable || opts.config.clevis.enable;
-    let verity_enabled = opts.config.verity.enable
-        || opts.config.verity.root_hash_sig.is_some()
-        || opts.config.ab.enable
-        || opts.config.ab.slot_a.root_hash_sig.is_some()
-        || opts.config.ab.slot_b.root_hash_sig.is_some();
+    let verity_enabled = opts.config.verity.enable || opts.config.verity.root_hash_sig.is_some();
     let lvm_enabled = opts.config.lvm.enable;
     let mdraid_enabled = opts.config.mdraid.enable;
     let zfs_enabled = opts.config.zfs.enable;
@@ -569,26 +558,9 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         }
 
         let mut init_verity = opts.config.verity.clone();
-        let mut init_ab = opts.config.ab.clone();
         bundle_verity_sig(
             init_verity.root_hash_sig.as_mut(),
             "etc/rooster/verity_root.p7s",
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            &mut entry_count,
-        )?;
-        bundle_verity_sig(
-            init_ab.slot_a.root_hash_sig.as_mut(),
-            "etc/rooster/verity_slot_a.p7s",
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            &mut entry_count,
-        )?;
-        bundle_verity_sig(
-            init_ab.slot_b.root_hash_sig.as_mut(),
-            "etc/rooster/verity_slot_b.p7s",
             &mut writer,
             &mut created_dirs,
             &mut added_files,
@@ -603,7 +575,6 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             network: init_network,
             ssh: init_ssh,
             verity: init_verity,
-            ab: init_ab,
             lvm: opts.config.lvm.clone(),
             mdraid: opts.config.mdraid.clone(),
             zfs: init_zfs,
@@ -1533,10 +1504,10 @@ kernel/drivers/nvme/host/nvme.ko:
     }
 
     #[test]
-    fn build_includes_verity_modules_and_ab_config() {
-        use rooster_common::config::{AbConfig, VerityConfig};
+    fn build_includes_verity_modules_and_config() {
+        use rooster_common::config::VerityConfig;
 
-        let dir = make_temp_dir("verity_ab");
+        let dir = make_temp_dir("verity_config");
         let mod_dir = dir.join("mods");
         fs::create_dir_all(mod_dir.join("kernel/drivers/md")).unwrap();
         fs::create_dir_all(mod_dir.join("kernel/crypto")).unwrap();
@@ -1575,7 +1546,7 @@ kernel/crypto/sha256_generic.ko:
         let init_bin = dir.join("rooster-init");
         fs::write(&init_bin, b"MOCK_INIT_BINARY").unwrap();
 
-        let out = dir.join("verity_ab.img");
+        let out = dir.join("verity.img");
         build_image(&BuildOptions {
             output: out.clone(),
             init_bin,
@@ -1591,11 +1562,6 @@ kernel/crypto/sha256_generic.ko:
                     name: "verity_root".to_string(),
                     ..VerityConfig::default()
                 },
-                ab: AbConfig {
-                    enable: true,
-                    default_slot: "b".to_string(),
-                    ..AbConfig::default()
-                },
                 ..GeneratorConfig::default()
             },
         })
@@ -1605,8 +1571,6 @@ kernel/crypto/sha256_generic.ko:
         let cfg = report.init_config.unwrap();
         assert!(cfg.verity.enable);
         assert_eq!(cfg.verity.name, "verity_root");
-        assert!(cfg.ab.enable);
-        assert_eq!(cfg.ab.default_slot, "b");
 
         let names: Vec<&str> = report.entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"usr/lib/modules/kernel/drivers/md/dm-verity.ko"));
@@ -1619,7 +1583,7 @@ kernel/crypto/sha256_generic.ko:
 
     #[test]
     fn build_bundles_verity_sig_files_and_preserves_inline_specs() {
-        use rooster_common::config::{AbConfig, AbSlotConfig, VerityConfig};
+        use rooster_common::config::VerityConfig;
 
         let dir = make_temp_dir("verity_sig");
         let mod_dir = dir.join("mods");
@@ -1630,19 +1594,17 @@ kernel/crypto/sha256_generic.ko:
         fs::write(mod_dir.join("modules.builtin"), "").unwrap();
 
         let init_bin = dir.join("rooster-init");
-        fs::write(&init_bin, b"ELF\0ROOSTER_INIT_FEATURES:ab,verity;\0").unwrap();
+        fs::write(&init_bin, b"ELF\0ROOSTER_INIT_FEATURES:verity;\0").unwrap();
 
         let sig_root = dir.join("root.p7s");
-        let sig_a = dir.join("slot_a.p7s");
         fs::write(&sig_root, b"PKCS7_ROOT_DER").unwrap();
-        fs::write(&sig_a, b"PKCS7_A_DER").unwrap();
 
         let out = dir.join("verity_sig.img");
         build_image(&BuildOptions {
             output: out.clone(),
-            init_bin,
+            init_bin: init_bin.clone(),
             kernel: None,
-            modules_dir: Some(mod_dir),
+            modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
             zfs_tools_dir: None,
             config: GeneratorConfig {
@@ -1652,18 +1614,6 @@ kernel/crypto/sha256_generic.ko:
                     enable: true,
                     root_hash_sig: Some(sig_root.to_string_lossy().into_owned()),
                     ..VerityConfig::default()
-                },
-                ab: AbConfig {
-                    enable: true,
-                    slot_a: AbSlotConfig {
-                        root_hash_sig: Some(sig_a.to_string_lossy().into_owned()),
-                        ..AbSlotConfig::default()
-                    },
-                    slot_b: AbSlotConfig {
-                        root_hash_sig: Some("base64:AQIDBA==".to_string()),
-                        ..AbSlotConfig::default()
-                    },
-                    ..AbConfig::default()
                 },
                 ..GeneratorConfig::default()
             },
@@ -1676,27 +1626,47 @@ kernel/crypto/sha256_generic.ko:
             cfg.verity.root_hash_sig.as_deref(),
             Some("/etc/rooster/verity_root.p7s")
         );
-        assert_eq!(
-            cfg.ab.slot_a.root_hash_sig.as_deref(),
-            Some("/etc/rooster/verity_slot_a.p7s")
-        );
-        assert_eq!(
-            cfg.ab.slot_b.root_hash_sig.as_deref(),
-            Some("base64:AQIDBA==")
-        );
 
         let names: Vec<&str> = report.entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"etc/rooster/verity_root.p7s"));
-        assert!(names.contains(&"etc/rooster/verity_slot_a.p7s"));
+
+        let out_inline = dir.join("verity_sig_inline.img");
+        build_image(&BuildOptions {
+            output: out_inline.clone(),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                universal: false,
+                verity: VerityConfig {
+                    enable: true,
+                    root_hash_sig: Some("base64:AQIDBA==".to_string()),
+                    ..VerityConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+        let inline_report = inspect_image(&out_inline).unwrap();
+        assert_eq!(
+            inline_report
+                .init_config
+                .unwrap()
+                .verity
+                .root_hash_sig
+                .as_deref(),
+            Some("base64:AQIDBA==")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn build_validates_embedded_init_features() {
-        use rooster_common::config::{
-            AbConfig, AbSlotConfig, NetworkConfig, SshConfig, VerityConfig,
-        };
+        use rooster_common::config::{NetworkConfig, SshConfig, VerityConfig};
 
         let dir = make_temp_dir("feature_validation");
         let mod_dir = dir.join("mods");
@@ -1789,26 +1759,6 @@ kernel/crypto/sha256_generic.ko:
         assert_eq!(err_verity.kind(), io::ErrorKind::InvalidInput);
         assert!(err_verity.to_string().contains("verity"));
 
-        let err_ab = build_image(&BuildOptions {
-            output: dir.join("fail_ab.img"),
-            init_bin: minimal_init.clone(),
-            kernel: None,
-            modules_dir: Some(mod_dir.clone()),
-            firmware_dir: None,
-            zfs_tools_dir: None,
-            config: GeneratorConfig {
-                compression: Compression::None,
-                ab: AbConfig {
-                    enable: true,
-                    ..AbConfig::default()
-                },
-                ..GeneratorConfig::default()
-            },
-        })
-        .unwrap_err();
-        assert_eq!(err_ab.kind(), io::ErrorKind::InvalidInput);
-        assert!(err_ab.to_string().contains("ab"));
-
         let err_lvm = build_image(&BuildOptions {
             output: dir.join("fail_lvm.img"),
             init_bin: minimal_init.clone(),
@@ -1845,7 +1795,7 @@ kernel/crypto/sha256_generic.ko:
 
         let err_zfs = build_image(&BuildOptions {
             output: dir.join("fail_zfs.img"),
-            init_bin: minimal_init,
+            init_bin: minimal_init.clone(),
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
@@ -1863,35 +1813,9 @@ kernel/crypto/sha256_generic.ko:
         assert_eq!(err_zfs.kind(), io::ErrorKind::InvalidInput);
         assert!(err_zfs.to_string().contains("zfs"));
 
-        let ab_only_init = dir.join("rooster-init-ab");
-        fs::write(&ab_only_init, b"ELF\0ROOSTER_INIT_FEATURES:ab;\0").unwrap();
-        let err_ab_verity = build_image(&BuildOptions {
-            output: dir.join("fail_ab_verity.img"),
-            init_bin: ab_only_init,
-            kernel: None,
-            modules_dir: Some(mod_dir.clone()),
-            firmware_dir: None,
-            zfs_tools_dir: None,
-            config: GeneratorConfig {
-                compression: Compression::None,
-                ab: AbConfig {
-                    enable: true,
-                    slot_a: AbSlotConfig {
-                        root_hash: Some("deadbeef".to_string()),
-                        ..AbSlotConfig::default()
-                    },
-                    ..AbConfig::default()
-                },
-                ..GeneratorConfig::default()
-            },
-        })
-        .unwrap_err();
-        assert_eq!(err_ab_verity.kind(), io::ErrorKind::InvalidInput);
-        assert!(err_ab_verity.to_string().contains("verity"));
-
         let clevis_err = build_image(&BuildOptions {
             output: dir.join("fail_clevis.img"),
-            init_bin: dir.join("rooster-init-ab"),
+            init_bin: minimal_init,
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
@@ -1910,7 +1834,7 @@ kernel/crypto/sha256_generic.ko:
         let full_init = dir.join("rooster-init-full");
         fs::write(
             &full_init,
-            b"ELF\0ROOSTER_INIT_FEATURES:ab,clevis,luks2,lvm,mdraid,net,ssh,verity,zfs;\0",
+            b"ELF\0ROOSTER_INIT_FEATURES:clevis,luks2,lvm,mdraid,net,ssh,verity,zfs;\0",
         )
         .unwrap();
         let full_out = dir.join("full.img");
@@ -1932,10 +1856,6 @@ kernel/crypto/sha256_generic.ko:
                     enable: true,
                     ..VerityConfig::default()
                 },
-                ab: AbConfig {
-                    enable: true,
-                    ..AbConfig::default()
-                },
                 clevis: rooster_common::config::ClevisConfig { enable: true },
                 ..GeneratorConfig::default()
             },
@@ -1945,7 +1865,6 @@ kernel/crypto/sha256_generic.ko:
         assert_eq!(
             full_report.init_features,
             Some(vec![
-                "ab".to_string(),
                 "clevis".to_string(),
                 "luks2".to_string(),
                 "lvm".to_string(),

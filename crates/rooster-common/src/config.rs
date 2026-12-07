@@ -56,10 +56,6 @@ fn default_verity_name() -> String {
     "root".to_string()
 }
 
-fn default_ab_slot() -> String {
-    "a".to_string()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkConfig {
@@ -138,42 +134,6 @@ impl Default for VerityConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct AbSlotConfig {
-    pub data_device: Option<String>,
-    pub hash_device: Option<String>,
-    pub root_hash: Option<String>,
-    pub root_hash_sig: Option<String>,
-    pub hash_offset: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AbConfig {
-    pub enable: bool,
-    #[serde(default = "default_ab_slot")]
-    pub default_slot: String,
-    pub state_device: Option<String>,
-    #[serde(default = "default_true")]
-    pub fallback: bool,
-    pub slot_a: AbSlotConfig,
-    pub slot_b: AbSlotConfig,
-}
-
-impl Default for AbConfig {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            default_slot: default_ab_slot(),
-            state_device: None,
-            fallback: default_true(),
-            slot_a: AbSlotConfig::default(),
-            slot_b: AbSlotConfig::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
 pub struct LvmConfig {
     pub enable: bool,
 }
@@ -210,7 +170,6 @@ pub struct InitConfig {
     pub network: NetworkConfig,
     pub ssh: SshConfig,
     pub verity: VerityConfig,
-    pub ab: AbConfig,
     pub lvm: LvmConfig,
     pub mdraid: MdraidConfig,
     pub zfs: ZfsConfig,
@@ -227,7 +186,6 @@ impl Default for InitConfig {
             network: NetworkConfig::default(),
             ssh: SshConfig::default(),
             verity: VerityConfig::default(),
-            ab: AbConfig::default(),
             lvm: LvmConfig::default(),
             mdraid: MdraidConfig::default(),
             zfs: ZfsConfig::default(),
@@ -253,7 +211,6 @@ pub struct GeneratorConfig {
     pub network: NetworkConfig,
     pub ssh: SshConfig,
     pub verity: VerityConfig,
-    pub ab: AbConfig,
     pub lvm: LvmConfig,
     pub mdraid: MdraidConfig,
     pub zfs: ZfsConfig,
@@ -276,7 +233,6 @@ impl Default for GeneratorConfig {
             network: NetworkConfig::default(),
             ssh: SshConfig::default(),
             verity: VerityConfig::default(),
-            ab: AbConfig::default(),
             lvm: LvmConfig::default(),
             mdraid: MdraidConfig::default(),
             zfs: ZfsConfig::default(),
@@ -315,9 +271,6 @@ mod tests {
         assert!(!cfg.verity.enable);
         assert_eq!(cfg.verity.name, "root");
         assert!(cfg.verity.options.is_empty());
-        assert!(!cfg.ab.enable);
-        assert_eq!(cfg.ab.default_slot, "a");
-        assert!(cfg.ab.fallback);
         assert!(!cfg.lvm.enable);
         assert!(!cfg.mdraid.enable);
         assert!(!cfg.zfs.enable);
@@ -369,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn verity_and_ab_config_roundtrip() {
+    fn verity_config_roundtrip() {
         let cfg = GeneratorConfig {
             verity: VerityConfig {
                 enable: true,
@@ -380,26 +333,6 @@ mod tests {
                 root_hash_sig: Some("/etc/rooster/verity_root.p7s".to_string()),
                 hash_offset: Some(4096),
                 options: vec!["ignore_corruption".to_string()],
-            },
-            ab: AbConfig {
-                enable: true,
-                default_slot: "b".to_string(),
-                state_device: Some("PARTLABEL=ab_state".to_string()),
-                fallback: false,
-                slot_a: AbSlotConfig {
-                    data_device: Some("PARTLABEL=root_a".to_string()),
-                    hash_device: Some("PARTLABEL=verity_a".to_string()),
-                    root_hash: Some("aaaa".to_string()),
-                    root_hash_sig: Some("base64:AQID".to_string()),
-                    hash_offset: None,
-                },
-                slot_b: AbSlotConfig {
-                    data_device: Some("PARTLABEL=root_b".to_string()),
-                    hash_device: Some("PARTLABEL=verity_b".to_string()),
-                    root_hash: Some("bbbb".to_string()),
-                    root_hash_sig: Some("key:verity_b".to_string()),
-                    hash_offset: Some(8192),
-                },
             },
             ..GeneratorConfig::default()
         };

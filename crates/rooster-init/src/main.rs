@@ -48,9 +48,7 @@ use crate::modules::{KernelBackend, ModuleLoader};
 #[cfg(feature = "ssh")]
 use crate::ssh::{HostKey, SshUnlockServer, parse_authorized_keys, parse_openssh_private_key};
 use crate::uevent::UeventListener;
-#[cfg(feature = "ab")]
-use rooster_common::ab::{AB_STATE_SIZE, AbState, Slot};
-#[cfg(any(feature = "verity", feature = "ab"))]
+#[cfg(feature = "verity")]
 use rooster_common::cmdline::parse_root_spec;
 use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline};
 #[cfg(feature = "luks2")]
@@ -60,12 +58,12 @@ use rooster_common::cmdline::{parse_ipv4, parse_ipv4_cidr};
 use rooster_common::config::InitConfig;
 use rooster_common::features::{INIT_FEATURES_PREFIX, INIT_FEATURES_SUFFIX};
 use std::fs as stdfs;
-#[cfg(any(feature = "luks2", feature = "ab"))]
+#[cfg(feature = "luks2")]
 use std::fs::OpenOptions;
 use std::io;
-#[cfg(any(feature = "luks2", feature = "verity", feature = "ab"))]
+#[cfg(any(feature = "luks2", feature = "verity"))]
 use std::io::Read;
-#[cfg(any(feature = "luks2", feature = "ab"))]
+#[cfg(feature = "luks2")]
 use std::io::Write;
 #[cfg(feature = "luks2")]
 use std::io::{Seek, SeekFrom};
@@ -80,8 +78,6 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const ENABLED_FEATURES: &[&str] = &[
-    #[cfg(feature = "ab")]
-    "ab",
     #[cfg(feature = "clevis")]
     "clevis",
     #[cfg(feature = "fido2")]
@@ -1013,7 +1009,7 @@ fn start_ssh_unlock_server(
     }
 }
 
-#[cfg(any(feature = "verity", feature = "ab"))]
+#[cfg(feature = "verity")]
 fn verify_mounted_init(init_path: &str) -> io::Result<()> {
     let rel = init_path.trim_start_matches('/');
     let mut candidate = Path::new("/newroot").join(rel);
@@ -1047,17 +1043,12 @@ fn verify_mounted_init(init_path: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(feature = "verity", feature = "ab"))]
-fn write_runtime_marker(slot: Option<&str>, verity_dev: Option<&Path>) {
+#[cfg(feature = "verity")]
+fn write_runtime_marker(verity_dev: &Path) {
     if stdfs::create_dir_all("/run/rooster").is_err() {
         return;
     }
-    if let Some(s) = slot {
-        let _ = stdfs::write("/run/rooster/slot", format!("{s}\n"));
-    }
-    if let Some(v) = verity_dev {
-        let _ = stdfs::write("/run/rooster/verity", format!("{}\n", v.display()));
-    }
+    let _ = stdfs::write("/run/rooster/verity", format!("{}\n", verity_dev.display()));
 }
 
 #[cfg(feature = "verity")]
@@ -1212,366 +1203,6 @@ fn activate_verity_and_mount(
     Ok((mapper_path, flags))
 }
 
-fn is_ab_mode_active(params: &BootParams, config: &InitConfig) -> bool {
-    if params.ab.enabled == Some(true) {
-        return true;
-    }
-    if params.ab.enabled == Some(false) {
-        return false;
-    }
-    config.ab.enable
-        || params.ab.slot.is_some()
-        || params.ab.state_device.is_some()
-        || params.ab.slot_a_data.is_some()
-        || params.ab.slot_b_data.is_some()
-}
-
-#[cfg(feature = "ab")]
-fn slot_data_spec(slot: Slot, params: &BootParams, config: &InitConfig) -> RootSpec {
-    let cmdline_spec = match slot {
-        Slot::A => params.ab.slot_a_data.as_ref(),
-        Slot::B => params.ab.slot_b_data.as_ref(),
-    };
-    if let Some(spec) = cmdline_spec {
-        return spec.clone();
-    }
-    let cfg_str = match slot {
-        Slot::A => config.ab.slot_a.data_device.as_deref(),
-        Slot::B => config.ab.slot_b.data_device.as_deref(),
-    };
-    if let Some(spec) = cfg_str.and_then(parse_root_spec) {
-        return spec;
-    }
-    RootSpec::PartLabel(format!("root_{}", slot.as_str()))
-}
-
-#[cfg(feature = "ab")]
-fn slot_root_hash(slot: Slot, params: &BootParams, config: &InitConfig) -> Option<String> {
-    if params.verity.enabled == Some(false) {
-        return None;
-    }
-    let cmdline_hash = match slot {
-        Slot::A => params.ab.slot_a_roothash.as_ref(),
-        Slot::B => params.ab.slot_b_roothash.as_ref(),
-    };
-    if let Some(h) = cmdline_hash {
-        return Some(h.clone());
-    }
-    let cfg_hash = match slot {
-        Slot::A => config.ab.slot_a.root_hash.as_ref(),
-        Slot::B => config.ab.slot_b.root_hash.as_ref(),
-    };
-    if let Some(h) = cfg_hash {
-        return Some(h.clone());
-    }
-    params
-        .verity
-        .root_hash
-        .clone()
-        .or_else(|| config.verity.root_hash.clone())
-}
-
-#[cfg(all(feature = "ab", feature = "verity"))]
-fn slot_hash_spec(
-    slot: Slot,
-    data_spec: &RootSpec,
-    has_hash_offset: bool,
-    params: &BootParams,
-    config: &InitConfig,
-) -> RootSpec {
-    let cmdline_spec = match slot {
-        Slot::A => params.ab.slot_a_hash.as_ref(),
-        Slot::B => params.ab.slot_b_hash.as_ref(),
-    };
-    if let Some(spec) = cmdline_spec {
-        return spec.clone();
-    }
-    let cfg_str = match slot {
-        Slot::A => config.ab.slot_a.hash_device.as_deref(),
-        Slot::B => config.ab.slot_b.hash_device.as_deref(),
-    };
-    if let Some(spec) = cfg_str.and_then(parse_root_spec) {
-        return spec;
-    }
-    if let Some(ref spec) = params.verity.hash_device {
-        return spec.clone();
-    }
-    if let Some(spec) = config
-        .verity
-        .hash_device
-        .as_deref()
-        .and_then(parse_root_spec)
-    {
-        return spec;
-    }
-    if has_hash_offset {
-        return data_spec.clone();
-    }
-    RootSpec::PartLabel(format!("verity_{}", slot.as_str()))
-}
-
-#[cfg(all(feature = "ab", feature = "verity"))]
-fn slot_hash_offset(slot: Slot, params: &BootParams, config: &InitConfig) -> Option<u64> {
-    let slot_cfg = match slot {
-        Slot::A => config.ab.slot_a.hash_offset,
-        Slot::B => config.ab.slot_b.hash_offset,
-    };
-    slot_cfg
-        .or(params.verity.hash_offset)
-        .or(config.verity.hash_offset)
-}
-
-#[cfg(all(feature = "ab", feature = "verity"))]
-fn slot_root_hash_sig(slot: Slot, params: &BootParams, config: &InitConfig) -> Option<String> {
-    let cmdline_sig = match slot {
-        Slot::A => params.ab.slot_a_roothash_sig.as_ref(),
-        Slot::B => params.ab.slot_b_roothash_sig.as_ref(),
-    };
-    if let Some(sig) = cmdline_sig {
-        return Some(sig.clone());
-    }
-    let cfg_sig = match slot {
-        Slot::A => config.ab.slot_a.root_hash_sig.as_ref(),
-        Slot::B => config.ab.slot_b.root_hash_sig.as_ref(),
-    };
-    if let Some(sig) = cfg_sig {
-        return Some(sig.clone());
-    }
-    params
-        .verity
-        .root_hash_sig
-        .clone()
-        .or_else(|| config.verity.root_hash_sig.clone())
-}
-
-#[cfg(feature = "ab")]
-fn read_ab_state_from_device(
-    spec: &RootSpec,
-    probe_opts: ProbeOpts,
-    params: &BootParams,
-    loader: &mut ModuleLoader<KernelBackend>,
-    listener: &UeventListener,
-    timeout: Duration,
-    logger: &Logger,
-) -> Option<(PathBuf, AbState)> {
-    let probe = discover_block_device(spec, probe_opts, params, loader, listener, timeout, logger)?;
-    let mut file = match stdfs::File::open(&probe.dev_path) {
-        Ok(f) => f,
-        Err(e) => {
-            logger.warn(&format!(
-                "failed to open A/B state device {}: {e}",
-                probe.dev_path.display()
-            ));
-            return None;
-        }
-    };
-    let mut buf = [0u8; AB_STATE_SIZE];
-    if let Err(e) = file.read_exact(&mut buf) {
-        logger.warn(&format!(
-            "failed to read A/B state from {}: {e}",
-            probe.dev_path.display()
-        ));
-        return None;
-    }
-    match AbState::from_bytes(&buf) {
-        Ok(state) => Some((probe.dev_path, state)),
-        Err(e) => {
-            logger.warn(&format!(
-                "invalid A/B state on {}: {e}",
-                probe.dev_path.display()
-            ));
-            None
-        }
-    }
-}
-
-#[cfg(feature = "ab")]
-fn write_ab_state_to_device(path: &Path, state: &AbState, logger: &Logger) {
-    match OpenOptions::new().write(true).open(path) {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(&state.to_bytes()).and_then(|()| f.sync_all()) {
-                logger.warn(&format!(
-                    "failed to update A/B state on {}: {e}",
-                    path.display()
-                ));
-            }
-        }
-        Err(e) => {
-            logger.warn(&format!(
-                "failed to open A/B state {} for write: {e}",
-                path.display()
-            ));
-        }
-    }
-}
-
-#[cfg(feature = "ab")]
-fn mount_ab_root(
-    params: &BootParams,
-    config: &InitConfig,
-    probe_opts: ProbeOpts,
-    loader: &mut ModuleLoader<KernelBackend>,
-    listener: &UeventListener,
-    timeout: Duration,
-    logger: &Logger,
-) -> io::Result<libc::c_ulong> {
-    let fallback = params.ab.fallback.unwrap_or(config.ab.fallback);
-    let default_slot = Slot::parse(&config.ab.default_slot).unwrap_or(Slot::A);
-
-    let mut state_ctx: Option<(PathBuf, AbState)> = None;
-    let candidates = if let Some(explicit_slot) = params.ab.slot {
-        let mut list = vec![explicit_slot];
-        if fallback {
-            list.push(explicit_slot.other());
-        }
-        list
-    } else if let Some(state_spec) = params
-        .ab
-        .state_device
-        .clone()
-        .or_else(|| config.ab.state_device.as_deref().and_then(parse_root_spec))
-    {
-        if let Some((path, state)) = read_ab_state_from_device(
-            &state_spec,
-            probe_opts,
-            params,
-            loader,
-            listener,
-            timeout,
-            logger,
-        ) {
-            let mut list = state.candidate_order(fallback);
-            if list.is_empty() {
-                logger.warn("no bootable slots marked in A/B state; falling back to default slot");
-                list.push(default_slot);
-                if fallback {
-                    list.push(default_slot.other());
-                }
-            }
-            state_ctx = Some((path, state));
-            list
-        } else {
-            let mut list = vec![default_slot];
-            if fallback {
-                list.push(default_slot.other());
-            }
-            list
-        }
-    } else {
-        let mut list = vec![default_slot];
-        if fallback {
-            list.push(default_slot.other());
-        }
-        list
-    };
-
-    #[cfg(feature = "verity")]
-    let base_verity_name = params.verity.name.as_deref().unwrap_or(&config.verity.name);
-    #[cfg(feature = "verity")]
-    let verity_options = merge_verity_options(&config.verity.options, &params.verity.options);
-
-    let mut last_err: Option<io::Error> = None;
-    for slot in candidates {
-        logger.info(&format!("attempting A/B slot '{}'", slot.as_str()));
-
-        if let Some((ref state_path, ref mut state)) = state_ctx {
-            let prev_active = state.active_slot;
-            let consumed = state.consume_try(slot);
-            if consumed || prev_active != state.active_slot {
-                write_ab_state_to_device(state_path, state, logger);
-            }
-        }
-
-        let data_spec = slot_data_spec(slot, params, config);
-        if let Some(root_hash) = slot_root_hash(slot, params, config) {
-            #[cfg(feature = "verity")]
-            {
-                let hash_offset_opt = slot_hash_offset(slot, params, config);
-                let hash_spec =
-                    slot_hash_spec(slot, &data_spec, hash_offset_opt.is_some(), params, config);
-                let root_hash_sig = slot_root_hash_sig(slot, params, config);
-                let verity_name = format!("{base_verity_name}_{}", slot.as_str());
-
-                match activate_verity_and_mount(
-                    &verity_name,
-                    &data_spec,
-                    &hash_spec,
-                    &root_hash,
-                    root_hash_sig.as_deref(),
-                    hash_offset_opt.unwrap_or(0),
-                    &verity_options,
-                    probe_opts,
-                    params,
-                    loader,
-                    listener,
-                    timeout,
-                    logger,
-                ) {
-                    Ok((mapper_path, flags)) => {
-                        write_runtime_marker(Some(slot.as_str()), Some(&mapper_path));
-                        logger.info(&format!(
-                            "selected A/B slot '{}' with dm-verity {}",
-                            slot.as_str(),
-                            mapper_path.display()
-                        ));
-                        return Ok(flags);
-                    }
-                    Err(e) => {
-                        logger.warn(&format!("A/B slot '{}' failed: {e}", slot.as_str()));
-                        last_err = Some(e);
-                    }
-                }
-            }
-            #[cfg(not(feature = "verity"))]
-            {
-                let _ = root_hash;
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "dm-verity requested, but rooster-init was built without the 'verity' feature",
-                ));
-            }
-        } else {
-            let attempt = (|| -> io::Result<libc::c_ulong> {
-                let probe = discover_block_device(
-                    &data_spec, probe_opts, params, loader, listener, timeout, logger,
-                )
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "timed out waiting for slot '{}' root device ({data_spec:?})",
-                            slot.as_str()
-                        ),
-                    )
-                })?;
-                let flags = mount_root(&probe, params, false, loader, logger)?;
-                verify_mounted_init(&params.init)?;
-                Ok(flags)
-            })();
-
-            match attempt {
-                Ok(flags) => {
-                    write_runtime_marker(Some(slot.as_str()), None);
-                    logger.info(&format!("selected A/B slot '{}'", slot.as_str()));
-                    return Ok(flags);
-                }
-                Err(e) => {
-                    let _ = syscall::umount2("/newroot", libc::MNT_DETACH);
-                    logger.warn(&format!("A/B slot '{}' failed: {e}", slot.as_str()));
-                    last_err = Some(e);
-                }
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "all A/B rootfs slots failed to mount",
-        )
-    }))
-}
-
 #[cfg(feature = "verity")]
 #[allow(clippy::too_many_arguments)]
 fn mount_single_verity_root(
@@ -1652,7 +1283,7 @@ fn mount_single_verity_root(
         logger,
     )?;
 
-    write_runtime_marker(None, Some(&mapper_path));
+    write_runtime_marker(&mapper_path);
     Ok(flags)
 }
 
@@ -1794,14 +1425,6 @@ fn run() -> io::Result<()> {
 
     let timeout = Duration::from_secs(config.mount_timeout_secs.max(1));
 
-    #[cfg(not(feature = "ab"))]
-    if is_ab_mode_active(&params, &config) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "A/B slot selection requested, but rooster-init was built without the 'ab' feature",
-        ));
-    }
-
     let single_verity_hash = if params.verity.enabled != Some(false) {
         params
             .verity
@@ -1812,18 +1435,12 @@ fn run() -> io::Result<()> {
         None
     };
 
-    #[cfg(feature = "ab")]
-    let ab_active = is_ab_mode_active(&params, &config);
-    #[cfg(not(feature = "ab"))]
-    let ab_active = false;
-
     let zfs_active = params.zfs_enabled
         && (matches!(params.root, Some(RootSpec::Zfs(_)))
             || params.rootfstype.as_deref() == Some("zfs")
             || config.zfs.enable);
 
-    let gpt_auto_needed = !ab_active
-        && single_verity_hash.is_none()
+    let gpt_auto_needed = single_verity_hash.is_none()
         && !zfs_active
         && (matches!(params.root, Some(RootSpec::GptAuto))
             || (params.root.is_none() && params.gpt_auto));
@@ -1884,7 +1501,7 @@ fn run() -> io::Result<()> {
     let has_luks_mappings = !params.luks_mappings.is_empty() || gpt_auto_is_luks;
 
     #[cfg(feature = "zfs")]
-    let zfs_root_target = if !ab_active && single_verity_hash.is_none() {
+    let zfs_root_target = if single_verity_hash.is_none() {
         zfs::resolve_zfs_root_target(&params, &config)
     } else {
         None
@@ -2017,24 +1634,7 @@ fn run() -> io::Result<()> {
         &logger,
     );
 
-    let root_mount_flags = if ab_active {
-        #[cfg(feature = "ab")]
-        {
-            mount_ab_root(
-                &params,
-                &config,
-                probe_opts,
-                &mut loader,
-                &listener,
-                timeout,
-                &logger,
-            )?
-        }
-        #[cfg(not(feature = "ab"))]
-        {
-            unreachable!()
-        }
-    } else if let Some(ref root_hash) = single_verity_hash {
+    let root_mount_flags = if let Some(ref root_hash) = single_verity_hash {
         #[cfg(feature = "verity")]
         {
             mount_single_verity_root(
