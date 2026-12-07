@@ -24,6 +24,14 @@ fn pad4_len(len: usize) -> usize {
     (4 - (len % 4)) % 4
 }
 
+fn write_hex8(dst: &mut [u8], mut val: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for slot in dst.iter_mut().rev() {
+        *slot = HEX[(val & 0xf) as usize];
+        val >>= 4;
+    }
+}
+
 fn write_padding<W: Write>(w: &mut W, len: usize) -> io::Result<()> {
     let pad = pad4_len(len);
     if pad > 0 {
@@ -102,25 +110,15 @@ impl<W: Write> CpioWriter<W> {
         let namesize = name_bytes.len() + 1; // include NUL terminator
         let filesize = data.len();
 
-        let header = format!(
-            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-            ino,
-            mode,
-            0u32, // uid
-            0u32, // gid
-            nlink,
-            0u32, // mtime
-            filesize as u32,
-            0u32, // devmajor
-            0u32, // devminor
-            0u32, // rdevmajor
-            0u32, // rdevminor
-            namesize as u32,
-            0u32, // check
-        );
-        debug_assert_eq!(header.len(), HEADER_LEN);
+        let mut header = [b'0'; HEADER_LEN];
+        header[..6].copy_from_slice(NEWC_MAGIC);
+        write_hex8(&mut header[6..14], ino);
+        write_hex8(&mut header[14..22], mode);
+        write_hex8(&mut header[38..46], nlink);
+        write_hex8(&mut header[54..62], filesize as u32);
+        write_hex8(&mut header[94..102], namesize as u32);
 
-        self.inner.write_all(header.as_bytes())?;
+        self.inner.write_all(&header)?;
         self.inner.write_all(name_bytes)?;
         self.inner.write_all(&[0u8])?;
         let header_and_name = HEADER_LEN + namesize;

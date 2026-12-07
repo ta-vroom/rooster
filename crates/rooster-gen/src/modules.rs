@@ -1,14 +1,13 @@
 use crate::host::HostInfo;
 use flate2::read::GzDecoder;
 use rooster_common::kmod::{
-    ModuleDep, SoftDep, glob_match, normalize_ko_path, normalize_mod_name, parse_modules_alias,
-    parse_modules_builtin, parse_modules_dep, parse_modules_softdep,
+    ModuleDep, SoftDep, glob_match, normalize_ko_path, normalize_mod_name, parse_modules_builtin,
+    parse_modules_dep, parse_modules_softdep,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const BOOT_PREFIXES: &[&str] = &[
     "kernel/drivers/block/",
@@ -140,6 +139,26 @@ fn resolve_module_recursive(
     }
 }
 
+fn iter_modules_alias(content: &str) -> impl Iterator<Item = (&str, &str)> {
+    content.lines().filter_map(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if parts.next()? != "alias" {
+            return None;
+        }
+        let pattern = parts.next()?;
+        let module = parts.next()?;
+        Some((pattern, module))
+    })
+}
+
+fn literal_prefix_end(pattern: &str) -> usize {
+    pattern.find(['*', '?', '[']).unwrap_or(pattern.len())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn select_modules(
     modules_dir: &Path,
@@ -159,7 +178,6 @@ pub fn select_modules(
     let builtin_raw = fs::read_to_string(modules_dir.join("modules.builtin")).unwrap_or_default();
 
     let deps_map = parse_modules_dep(&dep_raw);
-    let aliases = parse_modules_alias(&alias_raw);
     let softdeps_map = parse_modules_softdep(&softdep_raw);
     let builtins = parse_modules_builtin(&builtin_raw);
 
@@ -198,13 +216,40 @@ pub fn select_modules(
                 seeds.insert(norm_fs);
             }
         }
-        for modalias in &host.modaliases {
-            for (pattern, mod_name) in &aliases {
-                if let Some(entry) = deps_map.get(mod_name)
-                    && is_boot_relevant_path(&entry.path, include_network)
-                    && glob_match(pattern, modalias)
+        if !host.modaliases.is_empty() {
+            let mut by_prefix: HashMap<&str, Vec<(&str, usize, String)>> = HashMap::new();
+            let mut wildcard_aliases: Vec<(&str, usize, String)> = Vec::new();
+            for (pattern, raw_mod) in iter_modules_alias(&alias_raw) {
+                let mod_name = normalize_mod_name(raw_mod);
+                let Some(entry) = deps_map.get(&mod_name) else {
+                    continue;
+                };
+                if !is_boot_relevant_path(&entry.path, include_network) {
+                    continue;
+                }
+                let lit_end = literal_prefix_end(pattern);
+                if let Some((prefix, _)) = pattern.split_once(':')
+                    && !prefix.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
                 {
-                    seeds.insert(mod_name.clone());
+                    by_prefix
+                        .entry(prefix)
+                        .or_default()
+                        .push((pattern, lit_end, mod_name));
+                } else {
+                    wildcard_aliases.push((pattern, lit_end, mod_name));
+                }
+            }
+
+            for modalias in &host.modaliases {
+                let bucket = modalias
+                    .split_once(':')
+                    .and_then(|(prefix, _)| by_prefix.get(prefix));
+                for (pattern, lit_end, mod_name) in
+                    bucket.into_iter().flatten().chain(wildcard_aliases.iter())
+                {
+                    if modalias.starts_with(&pattern[..*lit_end]) && glob_match(pattern, modalias) {
+                        seeds.insert(mod_name.clone());
+                    }
                 }
             }
         }
@@ -303,8 +348,9 @@ pub fn select_modules(
     }
 
     let mut alias_lines = Vec::new();
-    for (pattern, mod_name) in &aliases {
-        if included.contains(mod_name) {
+    for (pattern, raw_mod) in iter_modules_alias(&alias_raw) {
+        let mod_name = normalize_mod_name(raw_mod);
+        if included.contains(&mod_name) {
             alias_lines.push(format!("alias {pattern} {mod_name}"));
         }
     }
@@ -364,25 +410,16 @@ pub fn select_modules(
 }
 
 pub fn decompress_xz_file(path: &Path) -> io::Result<Vec<u8>> {
-    let output = match Command::new("xz").args(["-dc", "--"]).arg(path).output() {
-        Ok(out) => out,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Command::new("unxz").args(["-c", "--"]).arg(path).output()?
-        }
-        Err(e) => return Err(e),
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(io::Error::new(
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut out = Vec::new();
+    lzma_rs::xz_decompress(&mut reader, &mut out).map_err(|e| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "failed to decompress xz file {}: {}",
-                path.display(),
-                stderr.trim()
-            ),
-        ));
-    }
-    Ok(output.stdout)
+            format!("failed to decompress xz file {}: {e}", path.display()),
+        )
+    })?;
+    Ok(out)
 }
 
 pub struct DecompressCtx {
@@ -444,5 +481,34 @@ pub fn default_modules_dir(kernel_version: &str) -> PathBuf {
         usr_lib
     } else {
         PathBuf::from("/lib/modules").join(kernel_version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn decompresses_xz_module_in_process() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("rooster_xz_test_{}_{}", std::process::id(), unique));
+        fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"ELF_FAKE_XZ_MODULE_DATA_FOR_IN_PROCESS_DECOMPRESSION".repeat(16);
+        let xz_path = dir.join("test.ko.xz");
+        let mut compressed = Vec::new();
+        lzma_rs::xz_compress(&mut payload.as_slice(), &mut compressed).unwrap();
+        fs::write(&xz_path, &compressed).unwrap();
+
+        let mut ctx = DecompressCtx::new().unwrap();
+        let decoded = read_decompressed_file(&xz_path, &mut ctx).unwrap();
+        assert_eq!(decoded, payload);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

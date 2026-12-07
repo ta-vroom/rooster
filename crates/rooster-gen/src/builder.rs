@@ -885,7 +885,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
 
         let init_cfg = InitConfig {
             modules_force_load: opts.config.modules_force_load.clone(),
-            builtin_modules: selection.builtin_modules.clone(),
+            builtin_modules: Vec::new(),
             mount_timeout_secs: opts.config.mount_timeout_secs,
             debug: opts.config.debug,
             network: init_network,
@@ -933,7 +933,20 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             0o644,
             selection.modules_softdep.as_bytes(),
         )?;
-        entry_count += 3;
+        let builtins_txt = if selection.builtin_modules.is_empty() {
+            String::new()
+        } else {
+            selection.builtin_modules.join("\n") + "\n"
+        };
+        add_file_dedup(
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
+            "usr/lib/modules/modules.builtin",
+            0o644,
+            builtins_txt.as_bytes(),
+        )?;
+        entry_count += 4;
 
         let modinfo_fw_requests = write_modules_parallel(
             &mut writer,
@@ -1208,10 +1221,18 @@ pub fn read_image_file(image: &Path, archive_path: &str) -> io::Result<Vec<u8>> 
     ))
 }
 
-fn ensure_safe_parent(canon_dest: &Path, rel_path: &str) -> io::Result<()> {
+fn ensure_safe_parent(
+    canon_dest: &Path,
+    rel_path: &str,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> io::Result<()> {
     let Some(parent_rel) = Path::new(rel_path).parent() else {
         return Ok(());
     };
+    let parent_buf = parent_rel.to_path_buf();
+    if verified_dirs.contains(&parent_buf) {
+        return Ok(());
+    }
     let mut curr = canon_dest.to_path_buf();
     for comp in parent_rel.components() {
         curr.push(comp);
@@ -1252,6 +1273,7 @@ fn ensure_safe_parent(canon_dest: &Path, rel_path: &str) -> io::Result<()> {
             ),
         ));
     }
+    verified_dirs.insert(parent_buf);
     Ok(())
 }
 
@@ -1293,6 +1315,7 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
 
     let mut stats = ExtractStats::default();
     let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
 
     for entry in &decoded.entries {
         let Some(rel_path) = sanitize_archive_entry_path(&entry.name)? else {
@@ -1319,7 +1342,7 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
         let target_path = canon_dest.join(&rel_path);
 
         if entry.is_dir() {
-            ensure_safe_parent(&canon_dest, &rel_path)?;
+            ensure_safe_parent(&canon_dest, &rel_path, &mut verified_dirs)?;
             match fs::symlink_metadata(&target_path) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1347,14 +1370,14 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
             stats.dirs += 1;
             stats.entries += 1;
         } else if entry.is_file() {
-            ensure_safe_parent(&canon_dest, &rel_path)?;
+            ensure_safe_parent(&canon_dest, &rel_path, &mut verified_dirs)?;
             remove_existing_for_overwrite(&target_path, opts.force)?;
             fs::write(&target_path, &entry.data)?;
             fs::set_permissions(&target_path, fs::Permissions::from_mode(entry.mode & 0o777))?;
             stats.files += 1;
             stats.entries += 1;
         } else if entry.is_symlink() {
-            ensure_safe_parent(&canon_dest, &rel_path)?;
+            ensure_safe_parent(&canon_dest, &rel_path, &mut verified_dirs)?;
             remove_existing_for_overwrite(&target_path, opts.force)?;
             symlink(OsStr::from_bytes(&entry.data), &target_path)?;
             stats.symlinks += 1;

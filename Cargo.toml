@@ -15,8 +15,9 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 toml = "1.2.3"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+lzma-rs = "0.3"
 zstd = { version = "0.14.5", features = ["zstdmt"] }
-argon2 = "0.6.0"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 sha2 = "0.11.3"
 hmac = "0.13.0"
@@ -51,4 +52,28 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.lzma-rs]
+opt-level = 3
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.blake2]
+opt-level = 3
+
+[profile.release.package.pbkdf2]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.hmac]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.xts-mode]
 opt-level = 3
