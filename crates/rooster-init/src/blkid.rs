@@ -11,13 +11,7 @@ pub struct ProbeOpts {
 }
 
 impl ProbeOpts {
-    #[cfg(any(
-        test,
-        feature = "verity",
-        feature = "lvm",
-        feature = "mdraid",
-        feature = "zfs"
-    ))]
+    #[cfg(any(test, feature = "verity", feature = "zfs"))]
     pub const fn all() -> Self {
         Self {
             check_md_tail: true,
@@ -833,12 +827,7 @@ fn probe_dev_fs(dev_path: &Path, opts: ProbeOpts) -> Option<FsInfo> {
     probe_filesystem_with_opts(&mut file, opts).ok().flatten()
 }
 
-#[cfg(any(
-    feature = "verity",
-    feature = "lvm",
-    feature = "mdraid",
-    feature = "zfs"
-))]
+#[cfg(any(feature = "verity", feature = "zfs"))]
 pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
     if is_zero_size_block_dev(dev_name) {
         return None;
