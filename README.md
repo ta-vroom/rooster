@@ -110,6 +110,7 @@ rooster build \
   --enable-mdraid \
   --enable-zfs \
   --enable-clevis \
+  --enable-emergency-shell \
   --add-firmware "rtl_nic/*" \
   --debug
 ```
@@ -143,6 +144,10 @@ force_import = false
 
 [clevis]
 enable = false
+
+[emergency_shell]
+enable = false
+# busybox = "/usr/bin/busybox"
 
 [network]
 enable = true
@@ -269,6 +274,7 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 | `rd.md.uuid=<uuid>` | Restrict MD RAID assembly to the specified array UUID(s) |
 | `rd.zfs=0\|1` | Enable (default `1`) or disable (`0`) ZFS pool import/mount |
 | `zfs_force=0\|1` / `rd.zfs.force=0\|1` | Force ZFS pool import (`zpool import -f`) |
+| `rd.shell` / `rd.shell=0\|1` / `rooster.shell` / `rooster.shell=0\|1` | Enable or disable dropping into the bundled emergency recovery shell on boot failure |
 
 ## Testing & CI
 
@@ -280,7 +286,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `policycoreutils` (`setfiles`) for SELinux, `openssh-client` for SSH, `lvm2` for LVM2, `mdadm` for RAID, `zfsutils-linux` + `zfs.ko` for ZFS, and a readable kernel image in `/boot/vmlinuz-*`):
+Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `policycoreutils` (`setfiles`) for SELinux, `openssh-client` for SSH, `lvm2` for LVM2, `mdadm` for RAID, `zfsutils-linux` + `zfs.ko` for ZFS, `busybox-static` for emergency shell, and a readable kernel image in `/boot/vmlinuz-*`):
 
 ```sh
 cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
@@ -295,6 +301,7 @@ cargo build --release -p rooster-gen
 ./tests/qemu-lvm.sh
 ./tests/qemu-mdraid.sh
 ./tests/qemu-zfs.sh
+./tests/qemu-emergency-shell.sh
 ```
 
 GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
@@ -318,7 +325,7 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - **Additional Clevis policies**: Support `tpm2`, `sss` (Shamir's Secret Sharing), and other non-Tang Clevis pins (currently only `tang` is supported; TPM2 is handled via `systemd-tpm2` tokens).
 - **Multi-device Btrfs scanning**: Register Btrfs member block devices via `/dev/btrfs-control` (`BTRFS_IOC_SCAN_DEV`) before mounting multi-device Btrfs roots.
 - **`HWPATH=` and `WWID=` device specifiers**: Support hardware-path and WWID device matching alongside path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, `ZFS=`, and `gpt-auto`.
-- **Emergency shell**: Option to bundle `busybox` and drop into a recovery shell on boot failure instead of sleeping indefinitely.
+- ~~**Emergency shell**~~ *(implemented)*: Option to bundle `busybox` and drop into a recovery shell on boot failure (`--enable-emergency-shell`, `--busybox`, `[emergency_shell]`, `rd.shell=0|1` / `rooster.shell=0|1`), supporting manual `/newroot` recovery and `switch_root` on clean exit.
 - **Configurable log destinations & network log retrieval**: Support `console` log sinks (e.g., `rooster.log=debug,console`) and network log retrieval for unbootable machines (currently `rooster.debug` / `rd.debug` logs to `/dev/kmsg` with `stderr` fallback).
 - **Concurrent non-interactive token racing & FIDO2 hotplug waiting**: Race non-interactive tokens (TPM2, Clevis) concurrently in the background with delayed missing-token hints and hotplug waiting if a FIDO2 key is inserted after the initial scan.
 

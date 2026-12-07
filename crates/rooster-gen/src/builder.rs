@@ -357,6 +357,81 @@ fn bundle_host_binary_with_libs<W: Write>(
     Ok(added)
 }
 
+fn find_busybox_binary(configured: Option<&str>) -> io::Result<PathBuf> {
+    if let Some(path) = configured {
+        let candidate = Path::new(path);
+        if candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("configured busybox binary not found: {path}"),
+        ));
+    }
+
+    for path in [
+        "/usr/lib/initcpio/busybox",
+        "/usr/bin/busybox-static",
+        "/bin/busybox-static",
+        "/usr/sbin/busybox-static",
+        "/sbin/busybox-static",
+        "/usr/bin/busybox",
+        "/bin/busybox",
+        "/usr/sbin/busybox",
+        "/sbin/busybox",
+    ] {
+        let candidate = Path::new(path);
+        if candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for name in ["busybox-static", "busybox"] {
+            for dir in std::env::split_paths(&path_env) {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "emergency shell enabled, but 'busybox' binary was not found on host (install busybox or pass --busybox <path>)",
+    ))
+}
+
+fn discover_busybox_applets(busybox_bin: &Path) -> Vec<String> {
+    let Ok(output) = Command::new(busybox_bin).arg("--list").output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut seen = HashSet::new();
+    let mut applets = Vec::new();
+    for raw_line in stdout.lines() {
+        let applet = raw_line.trim();
+        if applet.is_empty()
+            || applet.len() > 64
+            || applet.contains(char::is_whitespace)
+            || applet.contains('/')
+            || applet.contains('\0')
+            || matches!(applet, "." | ".." | "busybox" | "init" | "linuxrc")
+        {
+            continue;
+        }
+        if seen.insert(applet.to_string()) {
+            applets.push(applet.to_string());
+        }
+    }
+    applets
+}
+
 pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     let modules_dir = match &opts.modules_dir {
         Some(dir) => dir.clone(),
@@ -595,6 +670,40 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             &mut entry_count,
         )?;
 
+        let mut init_emergency_shell = opts.config.emergency_shell.clone();
+        if init_emergency_shell.enable {
+            let busybox_bin = find_busybox_binary(opts.config.emergency_shell.busybox.as_deref())?;
+            entry_count += bundle_host_binary_with_libs(
+                &mut writer,
+                &mut created_dirs,
+                &mut added_files,
+                &busybox_bin,
+                "bin/busybox",
+            )?;
+            if add_symlink_dedup(
+                &mut writer,
+                &mut created_dirs,
+                &mut added_files,
+                "bin/sh",
+                "busybox",
+            )? {
+                entry_count += 1;
+            }
+            for applet in discover_busybox_applets(&busybox_bin) {
+                let link_path = format!("bin/{applet}");
+                if add_symlink_dedup(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    &link_path,
+                    "busybox",
+                )? {
+                    entry_count += 1;
+                }
+            }
+            init_emergency_shell.busybox = Some("/bin/busybox".to_string());
+        }
+
         let init_cfg = InitConfig {
             modules_force_load: opts.config.modules_force_load.clone(),
             builtin_modules: selection.builtin_modules.clone(),
@@ -608,6 +717,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             mdraid: opts.config.mdraid.clone(),
             zfs: init_zfs,
             clevis: opts.config.clevis.clone(),
+            emergency_shell: init_emergency_shell,
         };
         let init_cfg_json = serde_json::to_vec_pretty(&init_cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -2483,5 +2593,128 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
                 .contains("ecdsa-sha2-nistp256")
         );
         assert!(check_ssh_host_key_warning(&build_openssh_pem("ecdsa-sha2-nistp384")).is_none());
+    }
+
+    #[test]
+    fn build_bundles_busybox_and_applets_for_emergency_shell() {
+        use rooster_common::config::EmergencyShellConfig;
+
+        let dir = make_temp_dir("emergency_shell_build");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::write(mod_dir.join("modules.dep"), "").unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"ELF\0ROOSTER_INIT_FEATURES:;\0").unwrap();
+
+        let fake_busybox = dir.join("busybox");
+        fs::write(
+            &fake_busybox,
+            "#!/bin/sh\nif [ \"$1\" = \"--list\" ]; then\n  printf 'sh\\nls\\nmount\\ninit\\nbusybox\\n'\nfi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_busybox, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = dir.join("emergency.img");
+        build_image(&BuildOptions {
+            output: out.clone(),
+            init_bin: init_bin.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                emergency_shell: EmergencyShellConfig {
+                    enable: true,
+                    busybox: Some(fake_busybox.to_string_lossy().into_owned()),
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+
+        let report = inspect_image(&out).unwrap();
+        let entry_map: std::collections::HashMap<&str, &CpioEntry> = report
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e))
+            .collect();
+
+        let bb_entry = entry_map.get("bin/busybox").unwrap();
+        assert!(bb_entry.is_file());
+        assert_eq!(bb_entry.mode & 0o777, 0o755);
+
+        for applet in ["sh", "ls", "mount"] {
+            let link_name = format!("bin/{applet}");
+            let link = entry_map.get(link_name.as_str()).unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(link.data, b"busybox");
+        }
+        assert!(!entry_map.contains_key("bin/init"));
+
+        let cfg = report.init_config.unwrap();
+        assert!(cfg.emergency_shell.enable);
+        assert_eq!(cfg.emergency_shell.busybox.as_deref(), Some("/bin/busybox"));
+
+        // Non-executable stub still bundles bin/busybox and bin/sh -> busybox.
+        let stub_busybox = dir.join("busybox_stub");
+        fs::write(&stub_busybox, b"STUB_BUSYBOX").unwrap();
+        let out_stub = dir.join("emergency_stub.img");
+        build_image(&BuildOptions {
+            output: out_stub.clone(),
+            init_bin: init_bin.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                emergency_shell: EmergencyShellConfig {
+                    enable: true,
+                    busybox: Some(stub_busybox.to_string_lossy().into_owned()),
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+        let stub_report = inspect_image(&out_stub).unwrap();
+        assert!(
+            stub_report
+                .entries
+                .iter()
+                .any(|e| e.name == "bin/busybox" && e.is_file())
+        );
+        assert!(
+            stub_report
+                .entries
+                .iter()
+                .any(|e| e.name == "bin/sh" && e.is_symlink() && e.data == b"busybox")
+        );
+
+        // Missing configured busybox returns NotFound.
+        let missing_err = build_image(&BuildOptions {
+            output: dir.join("missing.img"),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                emergency_shell: EmergencyShellConfig {
+                    enable: true,
+                    busybox: Some(dir.join("does_not_exist").to_string_lossy().into_owned()),
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -200,6 +200,13 @@ pub struct ClevisConfig {
     pub enable: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmergencyShellConfig {
+    pub enable: bool,
+    pub busybox: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InitConfig {
@@ -215,6 +222,7 @@ pub struct InitConfig {
     pub mdraid: MdraidConfig,
     pub zfs: ZfsConfig,
     pub clevis: ClevisConfig,
+    pub emergency_shell: EmergencyShellConfig,
 }
 
 impl Default for InitConfig {
@@ -232,6 +240,7 @@ impl Default for InitConfig {
             mdraid: MdraidConfig::default(),
             zfs: ZfsConfig::default(),
             clevis: ClevisConfig::default(),
+            emergency_shell: EmergencyShellConfig::default(),
         }
     }
 }
@@ -258,6 +267,7 @@ pub struct GeneratorConfig {
     pub mdraid: MdraidConfig,
     pub zfs: ZfsConfig,
     pub clevis: ClevisConfig,
+    pub emergency_shell: EmergencyShellConfig,
 }
 
 impl Default for GeneratorConfig {
@@ -281,6 +291,7 @@ impl Default for GeneratorConfig {
             mdraid: MdraidConfig::default(),
             zfs: ZfsConfig::default(),
             clevis: ClevisConfig::default(),
+            emergency_shell: EmergencyShellConfig::default(),
         }
     }
 }
@@ -326,6 +337,38 @@ mod tests {
         assert!(cfg.zfs.cachefile.is_none());
         assert!(cfg.zfs.hostid.is_none());
         assert!(!cfg.clevis.enable);
+        assert!(!cfg.emergency_shell.enable);
+        assert!(cfg.emergency_shell.busybox.is_none());
+    }
+
+    #[test]
+    fn emergency_shell_config_roundtrip() {
+        let cfg = GeneratorConfig {
+            emergency_shell: EmergencyShellConfig {
+                enable: true,
+                busybox: Some("/usr/bin/busybox".to_string()),
+            },
+            ..GeneratorConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+        assert!(parsed.emergency_shell.enable);
+        assert_eq!(
+            parsed.emergency_shell.busybox.as_deref(),
+            Some("/usr/bin/busybox")
+        );
+
+        let init_cfg = InitConfig {
+            emergency_shell: EmergencyShellConfig {
+                enable: true,
+                busybox: Some("/bin/busybox".to_string()),
+            },
+            ..InitConfig::default()
+        };
+        let init_json = serde_json::to_string(&init_cfg).unwrap();
+        let parsed_init: InitConfig = serde_json::from_str(&init_json).unwrap();
+        assert_eq!(parsed_init, init_cfg);
     }
 
     #[test]

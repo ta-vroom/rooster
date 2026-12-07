@@ -28,6 +28,7 @@ mod p384;
 mod prompt;
 #[cfg(feature = "selinux")]
 mod selinux;
+mod shell;
 #[cfg(feature = "ssh")]
 mod ssh;
 mod switch_root;
@@ -151,7 +152,7 @@ fn compiled_features_str() -> &'static str {
     std::str::from_utf8(&marker[prefix_len..end]).unwrap_or("")
 }
 
-fn read_init_config() -> InitConfig {
+pub(crate) fn read_init_config() -> InitConfig {
     stdfs::read_to_string("/etc/rooster.init.json")
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -2189,16 +2190,7 @@ fn main() {
     }
 
     if let Err(e) = run() {
-        let logger = Logger::new(true);
-        logger.error(&format!("boot failed: {e}"));
-        if std::process::id() == 1 {
-            // Avoid instant kernel panic so error output remains readable on console.
-            loop {
-                thread::sleep(Duration::from_secs(60));
-            }
-        } else {
-            std::process::exit(1);
-        }
+        shell::handle_boot_failure(&e);
     }
 }
 

@@ -137,6 +137,7 @@ pub struct BootParams {
     pub resume: Option<RootSpec>,
     pub resume_offset: Option<u64>,
     pub noresume: bool,
+    pub emergency_shell: Option<bool>,
 }
 
 impl Default for BootParams {
@@ -174,6 +175,7 @@ impl Default for BootParams {
             resume: None,
             resume_offset: None,
             noresume: false,
+            emergency_shell: None,
         }
     }
 }
@@ -768,6 +770,10 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             params.noresume = true;
             continue;
         }
+        if token == "rd.shell" || token == "rooster.shell" {
+            params.emergency_shell = Some(true);
+            continue;
+        }
 
         let Some((key, val)) = token.split_once('=') else {
             continue;
@@ -1061,6 +1067,11 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "rd.gpt.auto" | "systemd.gpt_auto" | "rooster.gpt_auto" => {
                 if let Some(b) = parse_bool_flag(val) {
                     params.gpt_auto = b;
+                }
+            }
+            "rd.shell" | "rooster.shell" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.emergency_shell = Some(enabled);
                 }
             }
             "cryptdevice" => {
@@ -1684,5 +1695,29 @@ mod tests {
         assert!(p2.noresume);
         assert!(p2.gpt_auto);
         assert!(p2.module_params.is_empty());
+    }
+
+    #[test]
+    fn parse_emergency_shell_flags() {
+        let def = parse_cmdline("root=/dev/vda1");
+        assert_eq!(def.emergency_shell, None);
+        assert!(def.module_params.is_empty());
+
+        assert_eq!(parse_cmdline("rd.shell").emergency_shell, Some(true));
+        assert_eq!(parse_cmdline("rd.shell=0").emergency_shell, Some(false));
+        assert_eq!(parse_cmdline("rd.shell=1").emergency_shell, Some(true));
+        assert_eq!(parse_cmdline("rooster.shell").emergency_shell, Some(true));
+        assert_eq!(
+            parse_cmdline("rooster.shell=false").emergency_shell,
+            Some(false)
+        );
+        assert_eq!(
+            parse_cmdline("rooster.shell=true").emergency_shell,
+            Some(true)
+        );
+
+        let override_chain = parse_cmdline("rd.shell=1 rooster.shell=0 rd.shell=1");
+        assert_eq!(override_chain.emergency_shell, Some(true));
+        assert!(override_chain.module_params.is_empty());
     }
 }
