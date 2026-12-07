@@ -24,7 +24,7 @@ The workspace consists of three crates:
   - Unlocks LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) with coordinated, cancellable prompts across PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*` (with silent credential pre-checking before prompting for PIN/touch and `CTAPHID_CANCEL` support), local console passphrase, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
   - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`), including signed root hashes (`dm-verity-sig` / `root_hash_sig_key_desc` loaded into the kernel keyring via `add_key`), and supports A/B slot selection (`PARTLABEL=root_a`/`root_b`, `verity_a`/`verity_b`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
-- **`rooster-gen`**: Host CLI (`rooster`) to build and inspect initramfs images:
+- **`rooster-gen`**: Host CLI (`rooster`) to build, inspect, read (`cat`), and unpack (`extract`) initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
   - Decompresses `.ko.gz`, `.ko.zst`, and `.ko.xz` modules into uncompressed `.ko` inside the CPIO archive, bundles `.modinfo`-referenced and explicitly configured `/lib/firmware` blobs, and generates pruned `modules.dep`, `modules.alias`, and `modules.softdep`.
   - Compresses the CPIO archive with `zstd` (default), `gzip`, or `none`.
@@ -188,6 +188,14 @@ rooster build --output /boot/initramfs-rooster.img --config rooster.toml
 ```sh
 rooster inspect /boot/initramfs-rooster.img
 rooster inspect /boot/initramfs-rooster.img --list
+```
+
+### Read or unpack files from an initramfs image
+
+```sh
+rooster cat /boot/initramfs-rooster.img etc/rooster.init.json
+rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked
+rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/rooster.init.json usr/lib/modules
 ```
 
 ### Manage A/B boot-control state

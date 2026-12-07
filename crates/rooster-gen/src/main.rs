@@ -3,12 +3,14 @@ mod firmware;
 mod host;
 mod modules;
 
-use crate::builder::{BuildOptions, build_image, inspect_image};
+use crate::builder::{
+    BuildOptions, ExtractOptions, build_image, extract_image, inspect_image, read_image_file,
+};
 use clap::{Parser, Subcommand};
 use rooster_common::ab::{AB_STATE_SIZE, AbState, Slot, SlotMeta};
 use rooster_common::config::{Compression, GeneratorConfig};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
@@ -110,6 +112,29 @@ enum Commands {
         /// Print every entry inside the archive
         #[arg(long)]
         list: bool,
+    },
+    /// Print the contents of a file inside an initramfs image to stdout
+    Cat {
+        /// Path to initramfs image
+        image: PathBuf,
+        /// File path inside the archive (e.g. etc/rooster.init.json)
+        path: String,
+    },
+    /// Unpack an initramfs image into a directory
+    Extract {
+        /// Path to initramfs image
+        image: PathBuf,
+        /// Destination directory to extract into
+        #[arg(short = 'o', long, visible_short_alias = 'C', default_value = ".")]
+        output: PathBuf,
+        /// Specific file or directory path(s) inside the archive to extract (extracts all if omitted)
+        paths: Vec<String>,
+        /// Overwrite existing files in the destination directory
+        #[arg(long)]
+        force: bool,
+        /// Print each extracted entry path
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Manage A/B boot-control state partition or image
     Ab {
@@ -416,6 +441,63 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Commands::Cat { image, path } => match read_image_file(&image, &path) {
+            Ok(data) => {
+                let mut stdout = io::stdout().lock();
+                if let Err(e) = stdout.write_all(&data).and_then(|()| stdout.flush())
+                    && e.kind() != io::ErrorKind::BrokenPipe
+                {
+                    eprintln!("error: failed to write output: {e}");
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: cat failed: {e}");
+                std::process::exit(1);
+            }
+        },
+        Commands::Extract {
+            image,
+            output,
+            paths,
+            force,
+            verbose,
+        } => {
+            let opts = ExtractOptions {
+                dest: output.clone(),
+                paths,
+                force,
+                verbose,
+            };
+            match extract_image(&image, &opts) {
+                Ok(stats) => {
+                    if stats.skipped > 0 {
+                        println!(
+                            "extracted {} entries to {} (files={}, dirs={}, symlinks={}, skipped={})",
+                            stats.entries,
+                            output.display(),
+                            stats.files,
+                            stats.dirs,
+                            stats.symlinks,
+                            stats.skipped
+                        );
+                    } else {
+                        println!(
+                            "extracted {} entries to {} (files={}, dirs={}, symlinks={})",
+                            stats.entries,
+                            output.display(),
+                            stats.files,
+                            stats.dirs,
+                            stats.symlinks
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: extract failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Commands::Ab { action } => match action {
             AbCommands::Init {
                 path,
