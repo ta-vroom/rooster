@@ -1,10 +1,10 @@
-use crate::modules::decompress_xz_file;
-use flate2::read::GzDecoder;
+use crate::modules::{DecompressCtx, read_decompressed_file};
 use rooster_common::kmod::glob_match;
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn read_u16(bytes: &[u8], off: usize, big_endian: bool) -> Option<u16> {
     let slice: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
@@ -145,6 +145,7 @@ pub fn extract_modinfo_firmware(ko_bytes: &[u8]) -> Vec<String> {
                 out.push(fw.to_string());
             }
         }
+        break;
     }
 
     out
@@ -172,27 +173,6 @@ fn strip_fw_compression_ext(name: &str) -> (&str, Option<&str>) {
         }
     }
     (name, None)
-}
-
-fn read_decompressed_firmware(path: &Path) -> io::Result<Vec<u8>> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if name.ends_with(".gz") {
-        let file = File::open(path)?;
-        let mut decoder = GzDecoder::new(file);
-        let mut out = Vec::new();
-        decoder.read_to_end(&mut out)?;
-        Ok(out)
-    } else if name.ends_with(".zst") {
-        let file = File::open(path)?;
-        zstd::stream::decode_all(file)
-    } else if name.ends_with(".xz") {
-        decompress_xz_file(path)
-    } else {
-        fs::read(path)
-    }
 }
 
 fn is_excluded(rel_path: &str, exclusions: &[String]) -> bool {
@@ -279,7 +259,8 @@ pub fn resolve_firmware_files(
     }
 
     let mut seen_rel = HashSet::new();
-    let mut resolved = Vec::new();
+    let mut seen_missing_opt = HashSet::new();
+    let mut to_read: Vec<(String, PathBuf)> = Vec::new();
 
     let mut process_request = |req: &str, required: bool| -> io::Result<()> {
         let clean_req = req.trim_start_matches('/');
@@ -298,8 +279,7 @@ pub fn resolve_firmware_files(
                     }
                     found_any = true;
                     if seen_rel.insert(rel_uncompressed.clone()) {
-                        let data = read_decompressed_firmware(&src_path)?;
-                        resolved.push((rel_uncompressed, data));
+                        to_read.push((rel_uncompressed, src_path));
                     }
                 }
             }
@@ -308,15 +288,23 @@ pub fn resolve_firmware_files(
             if is_excluded(norm_req, &exclusions) {
                 return Ok(());
             }
+            if seen_rel.contains(norm_req) {
+                return Ok(());
+            }
+            if !required && seen_missing_opt.contains(norm_req) {
+                return Ok(());
+            }
             for fw_dir in firmware_dirs {
                 if let Some(src_path) = find_exact_firmware(fw_dir, norm_req) {
                     found_any = true;
                     if seen_rel.insert(norm_req.to_string()) {
-                        let data = read_decompressed_firmware(&src_path)?;
-                        resolved.push((norm_req.to_string(), data));
+                        to_read.push((norm_req.to_string(), src_path));
                     }
                     break;
                 }
+            }
+            if !found_any && !required {
+                seen_missing_opt.insert(norm_req.to_string());
             }
         }
 
@@ -336,6 +324,71 @@ pub fn resolve_firmware_files(
         process_request(req, true)?;
     }
 
+    if to_read.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if to_read.len() <= 2 {
+        let mut ctx = DecompressCtx::new()?;
+        let mut resolved = Vec::with_capacity(to_read.len());
+        for (rel_path, src_path) in to_read {
+            let data = read_decompressed_file(&src_path, &mut ctx)?;
+            resolved.push((rel_path, data));
+        }
+        return Ok(resolved);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(to_read.len());
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let to_read_ref = &to_read;
+
+    let mut slots: Vec<Option<Vec<u8>>> = vec![None; to_read.len()];
+    std::thread::scope(|s| -> io::Result<()> {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(s.spawn(|| -> io::Result<Vec<(usize, Vec<u8>)>> {
+                let mut ctx = DecompressCtx::new()?;
+                let mut local = Vec::new();
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= to_read_ref.len() {
+                        break;
+                    }
+                    match read_decompressed_file(&to_read_ref[idx].1, &mut ctx) {
+                        Ok(data) => local.push((idx, data)),
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(local)
+            }));
+        }
+        for handle in handles {
+            let chunk = handle
+                .join()
+                .map_err(|_| io::Error::other("firmware decompression worker panicked"))??;
+            for (idx, data) in chunk {
+                slots[idx] = Some(data);
+            }
+        }
+        Ok(())
+    })?;
+
+    let resolved = to_read
+        .into_iter()
+        .zip(slots)
+        .map(|((rel_path, _), data)| (rel_path, data.expect("all firmware items decoded")))
+        .collect();
     Ok(resolved)
 }
 

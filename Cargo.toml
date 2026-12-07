@@ -14,8 +14,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 toml = "1.2.3"
-flate2 = "1"
-zstd = "0.14.5"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+zstd = { version = "0.14.5", features = ["zstdmt"] }
 argon2 = "0.6.0"
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 sha2 = "0.11.3"
@@ -31,3 +31,24 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release.package.rooster-gen]
+opt-level = 3
+
+[profile.release.package.zstd]
+opt-level = 3
+
+[profile.release.package.zstd-safe]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3

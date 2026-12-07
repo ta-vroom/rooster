@@ -1,19 +1,22 @@
 use crate::firmware::{default_firmware_dirs, extract_modinfo_firmware, resolve_firmware_files};
 use crate::host::{detect_host_info, detect_kernel_version};
-use crate::modules::{default_modules_dir, read_decompressed_module, select_modules};
+use crate::modules::{
+    DecompressCtx, SelectedModule, default_modules_dir, read_decompressed_file, select_modules,
+};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use rooster_common::config::{Compression, GeneratorConfig, InitConfig};
 use rooster_common::cpio::{CpioEntry, CpioWriter, read_cpio_entries};
 use rooster_common::features::parse_init_features_from_binary;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -326,12 +329,21 @@ fn bundle_host_binary_with_libs<W: Write>(
                 {
                     let canon_str = canon.to_string_lossy();
                     let canon_rel = canon_str.trim_start_matches('/');
-                    let data = fs::read(&canon)?;
-                    if add_file_dedup(writer, created_dirs, added_files, canon_rel, 0o755, &data)? {
-                        added += 1;
+                    if !added_files.contains(canon_rel) {
+                        let data = fs::read(&canon)?;
+                        if add_file_dedup(
+                            writer,
+                            created_dirs,
+                            added_files,
+                            canon_rel,
+                            0o755,
+                            &data,
+                        )? {
+                            added += 1;
+                        }
                     }
                 }
-            } else if lib_path.is_file() {
+            } else if lib_path.is_file() && !added_files.contains(lib_archive_rel) {
                 let data = fs::read(&lib_path)?;
                 if add_file_dedup(
                     writer,
@@ -425,6 +437,184 @@ fn discover_busybox_applets(busybox_bin: &Path) -> Vec<String> {
     applets
 }
 
+enum CompressedSink {
+    None(BufWriter<File>),
+    Gzip(GzEncoder<BufWriter<File>>),
+    Zstd(zstd::stream::Encoder<'static, BufWriter<File>>),
+}
+
+impl CompressedSink {
+    fn new(out_file: File, compression: Compression, zstd_workers: u32) -> io::Result<Self> {
+        let buffered = BufWriter::with_capacity(256 * 1024, out_file);
+        match compression {
+            Compression::None => Ok(Self::None(buffered)),
+            Compression::Gzip => Ok(Self::Gzip(GzEncoder::new(
+                buffered,
+                flate2::Compression::default(),
+            ))),
+            Compression::Zstd => {
+                let mut enc = zstd::stream::Encoder::new(buffered, 3)?;
+                if zstd_workers > 1 {
+                    let _ = enc.multithread(zstd_workers);
+                }
+                Ok(Self::Zstd(enc))
+            }
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::None(mut w) => w.flush(),
+            Self::Gzip(enc) => enc.finish()?.flush(),
+            Self::Zstd(enc) => enc.finish()?.flush(),
+        }
+    }
+}
+
+impl Write for CompressedSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::None(w) => w.write(buf),
+            Self::Gzip(enc) => enc.write(buf),
+            Self::Zstd(enc) => enc.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::None(w) => w.flush(),
+            Self::Gzip(enc) => enc.flush(),
+            Self::Zstd(enc) => enc.flush(),
+        }
+    }
+}
+
+fn write_modules_parallel<W: Write>(
+    writer: &mut CpioWriter<W>,
+    created_dirs: &mut HashSet<String>,
+    added_files: &mut HashSet<String>,
+    modules_dir: &Path,
+    modules: &[SelectedModule],
+    bundle_firmware: bool,
+    entry_count: &mut usize,
+) -> io::Result<Vec<String>> {
+    if modules.len() <= 2 {
+        let mut ctx = DecompressCtx::new()?;
+        let mut modinfo_fw_requests = Vec::new();
+        for m in modules {
+            let src = modules_dir.join(&m.src_rel_path);
+            let data = read_decompressed_file(&src, &mut ctx)?;
+            if bundle_firmware {
+                modinfo_fw_requests.extend(extract_modinfo_firmware(&data));
+            }
+            let dst = format!("usr/lib/modules/{}", m.dst_rel_path);
+            if add_file_dedup(writer, created_dirs, added_files, &dst, 0o644, &data)? {
+                *entry_count += 1;
+            }
+        }
+        return Ok(modinfo_fw_requests);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(modules.len());
+    let next_work = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, io::Result<(Vec<u8>, Vec<String>)>)>(
+        worker_count * 2,
+    );
+
+    let mut modinfo_fw_requests = Vec::new();
+    let mut first_err: Option<io::Error> = None;
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let tx_w = tx.clone();
+            let next_work_ref = &next_work;
+            let failed_ref = &failed;
+            s.spawn(move || {
+                let mut ctx = match DecompressCtx::new() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        failed_ref.store(true, Ordering::Relaxed);
+                        let _ = tx_w.send((0, Err(e)));
+                        return;
+                    }
+                };
+                loop {
+                    if failed_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_work_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= modules.len() {
+                        break;
+                    }
+                    let src = modules_dir.join(&modules[idx].src_rel_path);
+                    let res = read_decompressed_file(&src, &mut ctx).map(|data| {
+                        let fw = if bundle_firmware {
+                            extract_modinfo_firmware(&data)
+                        } else {
+                            Vec::new()
+                        };
+                        (data, fw)
+                    });
+                    let is_err = res.is_err();
+                    if is_err {
+                        failed_ref.store(true, Ordering::Relaxed);
+                    }
+                    if tx_w.send((idx, res)).is_err() || is_err {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        let mut next_write = 0usize;
+        let mut pending: BTreeMap<usize, (Vec<u8>, Vec<String>)> = BTreeMap::new();
+        while let Ok((idx, res)) = rx.recv() {
+            match res {
+                Ok(item) => {
+                    pending.insert(idx, item);
+                    while let Some((data, fw_reqs)) = pending.remove(&next_write) {
+                        if bundle_firmware {
+                            modinfo_fw_requests.extend(fw_reqs);
+                        }
+                        let dst = format!("usr/lib/modules/{}", modules[next_write].dst_rel_path);
+                        match add_file_dedup(writer, created_dirs, added_files, &dst, 0o644, &data)
+                        {
+                            Ok(true) => *entry_count += 1,
+                            Ok(false) => {}
+                            Err(e) => {
+                                failed.store(true, Ordering::Relaxed);
+                                first_err = Some(e);
+                                break;
+                            }
+                        }
+                        next_write += 1;
+                    }
+                    if first_err.is_some() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failed.store(true, Ordering::Relaxed);
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(rx);
+    });
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(modinfo_fw_requests)
+}
+
 pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     let modules_dir = match &opts.modules_dir {
         Some(dir) => dir.clone(),
@@ -466,7 +656,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
 
     validate_init_features(&opts.init_bin, &init_data, &opts.config, network_enabled)?;
 
-    let host = detect_host_info();
+    let host = detect_host_info(!opts.config.universal);
     let selection = select_modules(
         &modules_dir,
         opts.config.universal,
@@ -480,11 +670,28 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         &host,
     )?;
 
-    let mut raw_cpio = Vec::new();
+    if let Some(parent) = opts.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let zstd_workers = if selection.modules.len() >= 8 || init_data.len() >= 4 * 1024 * 1024 {
+        (selection.modules.len() / 8).max(2).min(avail.min(16)) as u32
+    } else {
+        1
+    };
+
+    let out_file = File::create(&opts.output)?;
+    let sink = CompressedSink::new(out_file, opts.config.compression, zstd_workers)?;
+
     let mut entry_count = 0usize;
     let mut firmware_count = 0usize;
-    let cpio_bytes = {
-        let mut writer = CpioWriter::new(&mut raw_cpio);
+    let write_res: io::Result<usize> = (|| {
+        let mut writer = CpioWriter::new(sink);
         let mut created_dirs = HashSet::new();
         let mut added_files = HashSet::new();
 
@@ -728,25 +935,15 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         )?;
         entry_count += 3;
 
-        let mut modinfo_fw_requests = Vec::new();
-        for m in &selection.modules {
-            let src = modules_dir.join(&m.src_rel_path);
-            let data = read_decompressed_module(&src)?;
-            if opts.config.bundle_firmware {
-                modinfo_fw_requests.extend(extract_modinfo_firmware(&data));
-            }
-            let dst = format!("usr/lib/modules/{}", m.dst_rel_path);
-            if add_file_dedup(
-                &mut writer,
-                &mut created_dirs,
-                &mut added_files,
-                &dst,
-                0o644,
-                &data,
-            )? {
-                entry_count += 1;
-            }
-        }
+        let modinfo_fw_requests = write_modules_parallel(
+            &mut writer,
+            &mut created_dirs,
+            &mut added_files,
+            &modules_dir,
+            &selection.modules,
+            opts.config.bundle_firmware,
+            &mut entry_count,
+        )?;
 
         if opts.config.bundle_firmware || !opts.config.firmware.is_empty() {
             let fw_dirs = match &opts.firmware_dir {
@@ -801,34 +998,18 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             }
         }
 
-        let (_, total) = writer.finish()?;
-        total
+        let (finished_sink, total) = writer.finish()?;
+        finished_sink.finish()?;
+        Ok(total)
+    })();
+
+    let cpio_bytes = match write_res {
+        Ok(total) => total,
+        Err(e) => {
+            let _ = fs::remove_file(&opts.output);
+            return Err(e);
+        }
     };
-
-    if let Some(parent) = opts.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let out_file = File::create(&opts.output)?;
-    match opts.config.compression {
-        Compression::None => {
-            let mut w = io::BufWriter::new(out_file);
-            w.write_all(&raw_cpio)?;
-            w.flush()?;
-        }
-        Compression::Gzip => {
-            let mut enc = GzEncoder::new(out_file, flate2::Compression::default());
-            enc.write_all(&raw_cpio)?;
-            enc.finish()?;
-        }
-        Compression::Zstd => {
-            let mut enc = zstd::stream::Encoder::new(out_file, 3)?;
-            enc.write_all(&raw_cpio)?;
-            enc.finish()?;
-        }
-    }
 
     let output_bytes = fs::metadata(&opts.output)?.len();
 
@@ -2633,6 +2814,87 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
         })
         .unwrap_err();
         assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_module_decompression_preserves_order_and_contents_across_compressions() {
+        let dir = make_temp_dir("parallel_mods");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(mod_dir.join("kernel/drivers/block")).unwrap();
+
+        let mut dep_lines = String::new();
+        let mut expected = Vec::new();
+        for i in 0..10usize {
+            let name = format!("m{i:02}");
+            let payload = format!("ELF_MODULE_{i:02}_PAYLOAD_{}", "x".repeat(64 * (i + 1)));
+            let dst_rel = format!("kernel/drivers/block/{name}.ko");
+            let src_rel = match i % 3 {
+                0 => {
+                    fs::write(mod_dir.join(&dst_rel), payload.as_bytes()).unwrap();
+                    dst_rel.clone()
+                }
+                1 => {
+                    let rel = format!("{dst_rel}.gz");
+                    let mut gz = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                    gz.write_all(payload.as_bytes()).unwrap();
+                    fs::write(mod_dir.join(&rel), gz.finish().unwrap()).unwrap();
+                    rel
+                }
+                _ => {
+                    let rel = format!("{dst_rel}.zst");
+                    let zst = zstd::stream::encode_all(payload.as_bytes(), 1).unwrap();
+                    fs::write(mod_dir.join(&rel), zst).unwrap();
+                    rel
+                }
+            };
+            dep_lines.push_str(&format!("{src_rel}:\n"));
+            expected.push((format!("usr/lib/modules/{dst_rel}"), payload.into_bytes()));
+        }
+
+        fs::write(mod_dir.join("modules.dep"), dep_lines).unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"MOCK_INIT_BINARY").unwrap();
+
+        for comp in [Compression::None, Compression::Gzip, Compression::Zstd] {
+            let out = dir.join(format!("parallel.{comp}.img"));
+            let stats = build_image(&BuildOptions {
+                output: out.clone(),
+                init_bin: init_bin.clone(),
+                kernel: None,
+                modules_dir: Some(mod_dir.clone()),
+                firmware_dir: None,
+                zfs_tools_dir: None,
+                config: GeneratorConfig {
+                    compression: comp,
+                    universal: true,
+                    ..GeneratorConfig::default()
+                },
+            })
+            .unwrap();
+            assert_eq!(stats.module_count, 10);
+
+            let report = inspect_image(&out).unwrap();
+            let mod_entries: Vec<(&str, &[u8])> = report
+                .entries
+                .iter()
+                .filter(|e| e.name.starts_with("usr/lib/modules/kernel/drivers/block/"))
+                .map(|e| (e.name.as_str(), e.data.as_slice()))
+                .collect();
+
+            assert_eq!(mod_entries.len(), expected.len());
+            for ((actual_name, actual_data), (exp_name, exp_data)) in
+                mod_entries.iter().zip(expected.iter())
+            {
+                assert_eq!(*actual_name, exp_name.as_str());
+                assert_eq!(*actual_data, exp_data.as_slice());
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

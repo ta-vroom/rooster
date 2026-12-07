@@ -6,7 +6,7 @@ use rooster_common::kmod::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -385,7 +385,23 @@ pub fn decompress_xz_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-pub fn read_decompressed_module(path: &Path) -> io::Result<Vec<u8>> {
+pub struct DecompressCtx {
+    dctx: zstd::zstd_safe::DCtx<'static>,
+    scratch: Vec<u8>,
+}
+
+impl DecompressCtx {
+    pub fn new() -> io::Result<Self> {
+        let dctx = zstd::zstd_safe::DCtx::try_create()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        Ok(Self {
+            dctx,
+            scratch: Vec::new(),
+        })
+    }
+}
+
+pub fn read_decompressed_file(path: &Path, ctx: &mut DecompressCtx) -> io::Result<Vec<u8>> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -393,13 +409,28 @@ pub fn read_decompressed_module(path: &Path) -> io::Result<Vec<u8>> {
 
     if name.ends_with(".gz") {
         let file = File::open(path)?;
-        let mut decoder = GzDecoder::new(file);
+        let mut decoder = GzDecoder::new(BufReader::new(file));
         let mut out = Vec::new();
         decoder.read_to_end(&mut out)?;
         Ok(out)
     } else if name.ends_with(".zst") {
-        let file = File::open(path)?;
-        zstd::stream::decode_all(file)
+        ctx.scratch.clear();
+        let mut file = File::open(path)?;
+        if let Ok(meta) = file.metadata()
+            && let Ok(len) = usize::try_from(meta.len())
+        {
+            let _ = ctx.scratch.try_reserve(len);
+        }
+        file.read_to_end(&mut ctx.scratch)?;
+        let reserve = zstd::decompressed_size(&ctx.scratch)
+            .unwrap_or(0)
+            .min(32 * 1024 * 1024) as usize;
+        let mut out = Vec::new();
+        let _ = out.try_reserve(reserve);
+        let mut decoder =
+            zstd::stream::read::Decoder::with_context(ctx.scratch.as_slice(), &mut ctx.dctx);
+        decoder.read_to_end(&mut out)?;
+        Ok(out)
     } else if name.ends_with(".xz") {
         decompress_xz_file(path)
     } else {
