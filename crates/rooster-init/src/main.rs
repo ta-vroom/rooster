@@ -24,7 +24,7 @@ mod net;
 mod p256;
 #[cfg(feature = "ssh")]
 mod p384;
-#[cfg(feature = "luks2")]
+#[cfg(any(feature = "luks2", all(feature = "zfs", feature = "ssh")))]
 mod prompt;
 #[cfg(feature = "selinux")]
 mod selinux;
@@ -910,10 +910,10 @@ fn unlock_luks_mappings(
 fn resolve_effective_ssh(
     params: &BootParams,
     config: &InitConfig,
-    has_luks_mappings: bool,
+    has_unlock_targets: bool,
 ) -> Option<(u16, String, Option<String>)> {
     let enabled = params.ssh_enabled.unwrap_or(config.ssh.enable);
-    if !enabled || !has_luks_mappings {
+    if !enabled || !has_unlock_targets {
         return None;
     }
     let port = params.ssh_port.unwrap_or(config.ssh.port);
@@ -1883,8 +1883,22 @@ fn run() -> io::Result<()> {
     };
     let has_luks_mappings = !params.luks_mappings.is_empty() || gpt_auto_is_luks;
 
+    #[cfg(feature = "zfs")]
+    let zfs_root_target = if !ab_active && single_verity_hash.is_none() {
+        zfs::resolve_zfs_root_target(&params, &config)
+    } else {
+        None
+    };
+    #[cfg(feature = "zfs")]
+    #[cfg_attr(not(any(feature = "net", feature = "ssh")), allow(unused_variables))]
+    let has_zfs_unlock_target = zfs_root_target.is_some();
+    #[cfg(not(feature = "zfs"))]
+    #[cfg_attr(not(any(feature = "net", feature = "ssh")), allow(unused_variables))]
+    let has_zfs_unlock_target = false;
+
     #[cfg(feature = "ssh")]
-    let ssh_cfg = resolve_effective_ssh(&params, &config, has_luks_mappings);
+    let ssh_cfg =
+        resolve_effective_ssh(&params, &config, has_luks_mappings || has_zfs_unlock_target);
     #[cfg(not(feature = "ssh"))]
     if params.ssh_enabled.unwrap_or(config.ssh.enable) {
         logger.warn("SSH unlock requested, but rooster-init was built without the 'ssh' feature");
@@ -1916,7 +1930,7 @@ fn run() -> io::Result<()> {
     }
 
     #[cfg(feature = "net")]
-    let configured_net = if let Some(ref ip_cfg) = net_cfg {
+    let mut configured_net = if let Some(ref ip_cfg) = net_cfg {
         let net_timeout = Duration::from_secs(config.network.timeout_secs.max(1));
         match net::bring_up_network(ip_cfg, &mut loader, &listener, net_timeout, &logger) {
             Ok(net) => Some(net),
@@ -1977,13 +1991,15 @@ fn run() -> io::Result<()> {
         Ok(())
     };
 
-    #[cfg(feature = "ssh")]
-    if let Some(ref mut srv) = ssh_server {
-        srv.finish_and_shutdown();
-    }
-    #[cfg(feature = "net")]
-    if let Some(ref net) = configured_net {
-        net::teardown_network(net, &logger);
+    if unlock_res.is_err() || !has_zfs_unlock_target {
+        #[cfg(feature = "ssh")]
+        if let Some(mut srv) = ssh_server.take() {
+            srv.finish_and_shutdown();
+        }
+        #[cfg(feature = "net")]
+        if let Some(net) = configured_net.take() {
+            net::teardown_network(&net, &logger);
+        }
     }
 
     unlock_res?;
@@ -2050,15 +2066,32 @@ fn run() -> io::Result<()> {
         }
 
         #[cfg(feature = "zfs")]
-        let mounted_zfs = if let Some(target) = zfs::resolve_zfs_root_target(&params, &config) {
+        let mounted_zfs = if let Some(ref target) = zfs_root_target {
             wait_for_zfs_members(&params, &mut loader, &listener, timeout, &logger);
-            Some(zfs::mount_zfs_root(
-                &target,
+            #[cfg(all(feature = "ssh", feature = "luks2"))]
+            let zfs_vol_idx = effective_luks_mappings.len();
+            #[cfg(all(feature = "ssh", not(feature = "luks2")))]
+            let zfs_vol_idx = 0usize;
+            let zfs_res = zfs::mount_zfs_root(
+                target,
                 &params,
                 &config,
+                #[cfg(feature = "ssh")]
+                ssh_server.as_ref(),
+                #[cfg(feature = "ssh")]
+                zfs_vol_idx,
                 &mut loader,
                 &logger,
-            )?)
+            );
+            #[cfg(feature = "ssh")]
+            if let Some(mut srv) = ssh_server.take() {
+                srv.finish_and_shutdown();
+            }
+            #[cfg(feature = "net")]
+            if let Some(net) = configured_net.take() {
+                net::teardown_network(&net, &logger);
+            }
+            Some(zfs_res?)
         } else {
             None
         };
@@ -2205,5 +2238,44 @@ mod tests {
         );
         assert_eq!(stdfs::read_to_string(dir.join("resume")).unwrap(), "8:2");
         let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "ssh")]
+    #[test]
+    fn resolve_effective_ssh_supports_luks_and_zfs_targets() {
+        let cfg = InitConfig::default();
+        assert_eq!(resolve_effective_ssh(&parse_cmdline(""), &cfg, false), None);
+        assert_eq!(
+            resolve_effective_ssh(&parse_cmdline("rd.ssh=1"), &cfg, false),
+            None
+        );
+        assert_eq!(
+            resolve_effective_ssh(&parse_cmdline("rd.ssh=1 root=ZFS=rpool/ROOT"), &cfg, true),
+            Some((22, "/etc/rooster/authorized_keys".to_string(), None))
+        );
+
+        let mut cfg_enabled = InitConfig::default();
+        cfg_enabled.ssh.enable = true;
+        cfg_enabled.ssh.port = 2222;
+        assert_eq!(
+            resolve_effective_ssh(
+                &parse_cmdline("rd.ssh=0 root=ZFS=rpool/ROOT"),
+                &cfg_enabled,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_effective_ssh(&parse_cmdline("root=ZFS=rpool/ROOT"), &cfg_enabled, true),
+            Some((2222, "/etc/rooster/authorized_keys".to_string(), None))
+        );
+        assert_eq!(
+            resolve_effective_ssh(
+                &parse_cmdline("rd.ssh.port=2200 root=ZFS=rpool/ROOT"),
+                &cfg_enabled,
+                true
+            ),
+            Some((2200, "/etc/rooster/authorized_keys".to_string(), None))
+        );
     }
 }

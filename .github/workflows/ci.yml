@@ -46,6 +46,7 @@ jobs:
             clevis \
             net \
             ssh \
+            luks2,ssh \
             verity \
             ab \
             verity,ab \
@@ -53,6 +54,7 @@ jobs:
             lvm \
             mdraid \
             zfs \
+            zfs,ssh \
             lvm,mdraid,zfs
           do
             cargo clippy -p rooster-init --all-targets --no-default-features --features "$features" -- -D warnings

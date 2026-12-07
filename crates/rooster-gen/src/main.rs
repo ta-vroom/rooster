@@ -65,13 +65,13 @@ enum Commands {
         /// Include network drivers and enable early network bring-up
         #[arg(long)]
         enable_network: bool,
-        /// Path to OpenSSH authorized_keys file for remote LUKS unlock (enables SSH & network)
+        /// Path to OpenSSH authorized_keys file for remote LUKS2/ZFS unlock (enables SSH & network)
         #[arg(long)]
         ssh_authorized_keys: Option<PathBuf>,
         /// Optional path to OpenSSH private host key file for initramfs SSH server
         #[arg(long)]
         ssh_host_key: Option<PathBuf>,
-        /// SSH server port for remote LUKS unlock (default 22)
+        /// SSH server port for remote LUKS2/ZFS unlock (default 22)
         #[arg(long)]
         ssh_port: Option<u16>,
         /// Include dm-verity kernel modules and enable verified rootfs support
