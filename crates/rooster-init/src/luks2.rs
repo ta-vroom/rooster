@@ -1,5 +1,5 @@
-use aes::cipher::KeyInit;
-use aes::{Aes128, Aes256};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::{Aes128, Aes192, Aes256, Block};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -11,12 +11,23 @@ use std::io::{self, Read, Seek, SeekFrom};
 use xts_mode::{Xts128, get_tweak_default};
 use zeroize::{Zeroize, Zeroizing};
 
-const LUKS2_MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
+const LUKS_MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
+const LUKS1_HDR_LEN: usize = 592;
+const LUKS1_NUM_KEYS: usize = 8;
+const LUKS1_DIGEST_SIZE: usize = 20;
+const LUKS1_SALT_SIZE: usize = 32;
+const LUKS1_KEY_ENABLED: u32 = 0x00AC_71F3;
 const LUKS2_BIN_HDR_LEN: usize = 4096;
 const LUKS2_MAX_HDR_LEN: usize = 4 * 1024 * 1024;
 const LUKS2_CSUM_OFFSET: usize = 448;
 const LUKS2_CSUM_LEN: usize = 64;
-const LUKS2_SECTOR_SIZE: usize = 512;
+const LUKS_SECTOR_SIZE: usize = 512;
+#[cfg(any(feature = "clevis", test))]
+const LUKSMETA_MAGIC: &[u8; 8] = b"LUKSMETA";
+#[cfg(any(feature = "clevis", test))]
+const CLEVIS_LUKSMETA_UUID: [u8; 16] = [
+    0xcb, 0x6e, 0x89, 0x04, 0x81, 0xff, 0x40, 0xda, 0xa8, 0x4a, 0x07, 0xab, 0x9a, 0xb5, 0x71, 0x5e,
+];
 
 #[derive(Debug, Clone)]
 pub struct Luks2Header {
@@ -34,7 +45,10 @@ pub struct Luks2Metadata {
     #[serde(default)]
     pub digests: BTreeMap<String, DigestEntry>,
     #[serde(default)]
-    #[cfg_attr(not(any(feature = "tpm2", feature = "fido2", test)), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "tpm2", feature = "fido2", feature = "clevis", test)),
+        allow(dead_code)
+    )]
     pub tokens: BTreeMap<String, serde_json::Value>,
 }
 
@@ -64,7 +78,79 @@ pub struct Fido2Token {
     pub uv_required: Option<bool>,
 }
 
-#[cfg(any(feature = "tpm2", feature = "fido2", test))]
+#[cfg(any(feature = "clevis", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClevisToken {
+    pub id: String,
+    pub keyslots: Vec<String>,
+    pub jwe: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Luks1Keyslot {
+    pub index: usize,
+    pub active: bool,
+    pub iterations: u32,
+    pub salt: [u8; LUKS1_SALT_SIZE],
+    pub key_material_offset_sectors: u32,
+    pub stripes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Luks1Header {
+    pub cipher_name: String,
+    pub cipher_mode: String,
+    pub hash_spec: String,
+    pub payload_offset_sectors: u32,
+    pub key_bytes: u32,
+    pub mk_digest: [u8; LUKS1_DIGEST_SIZE],
+    pub mk_digest_salt: [u8; LUKS1_SALT_SIZE],
+    pub mk_digest_iter: u32,
+    pub uuid: String,
+    pub keyslots: Vec<Luks1Keyslot>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LuksHeader {
+    V1(Luks1Header),
+    V2(Luks2Header),
+}
+
+impl LuksHeader {
+    pub fn uuid(&self) -> &str {
+        match self {
+            LuksHeader::V1(h) => &h.uuid,
+            LuksHeader::V2(h) => &h.uuid,
+        }
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            LuksHeader::V1(_) => None,
+            LuksHeader::V2(h) => h.label.as_deref(),
+        }
+    }
+
+    pub fn version(&self) -> u16 {
+        match self {
+            LuksHeader::V1(_) => 1,
+            LuksHeader::V2(_) => 2,
+        }
+    }
+
+    #[cfg(feature = "clevis")]
+    pub fn clevis_tokens<R: Read + Seek>(&self, header_reader: &mut R) -> Vec<ClevisToken> {
+        match self {
+            LuksHeader::V1(h) => {
+                let limit = u64::from(h.payload_offset_sectors).saturating_mul(512);
+                parse_luksmeta_clevis_tokens(header_reader, limit).unwrap_or_default()
+            }
+            LuksHeader::V2(h) => h.clevis_tokens(),
+        }
+    }
+}
+
+#[cfg(any(feature = "tpm2", feature = "fido2", feature = "clevis", test))]
 fn parse_token_keyslots(val: &serde_json::Value) -> Vec<String> {
     val.get("keyslots")
         .and_then(|v| v.as_array())
@@ -206,6 +292,29 @@ impl Luks2Header {
         }
         out
     }
+
+    #[cfg(any(feature = "clevis", test))]
+    pub fn clevis_tokens(&self) -> Vec<ClevisToken> {
+        let mut out = Vec::new();
+        for (id, val) in &self.metadata.tokens {
+            if val.get("type").and_then(|v| v.as_str()) != Some("clevis") {
+                continue;
+            }
+            let Some(jwe) = val.get("jwe") else {
+                continue;
+            };
+            if !jwe.is_object() && !jwe.is_string() {
+                continue;
+            }
+            let keyslots = parse_token_keyslots(val);
+            out.push(ClevisToken {
+                id: id.clone(),
+                keyslots,
+                jwe: jwe.clone(),
+            });
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -281,6 +390,7 @@ pub struct DigestEntry {
 
 #[derive(Debug)]
 pub struct UnlockedVolume {
+    pub luks_version: u16,
     pub volume_key: Zeroizing<Vec<u8>>,
     pub luks_uuid: String,
     pub cipher: String,
@@ -307,13 +417,124 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut k_block = Zeroizing::new([0u8; 64]);
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        k_block[..20].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in k_block.iter() {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha1_digest(&inner);
+    inner.zeroize();
+
+    let mut outer = [0u8; 64 + 20];
+    for (i, &b) in k_block.iter().enumerate() {
+        outer[i] = b ^ 0x5c;
+    }
+    outer[64..].copy_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+fn pbkdf2_hmac_sha1(pass: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+    let mut block_idx = 1u32;
+    let mut offset = 0usize;
+    let mut salt_buf = Vec::with_capacity(salt.len() + 4);
+    while offset < out.len() {
+        salt_buf.clear();
+        salt_buf.extend_from_slice(salt);
+        salt_buf.extend_from_slice(&block_idx.to_be_bytes());
+
+        let mut u = hmac_sha1(pass, &salt_buf);
+        let mut t = u;
+        for _ in 1..iterations {
+            u = hmac_sha1(pass, &u);
+            for (dst, &src) in t.iter_mut().zip(u.iter()) {
+                *dst ^= src;
+            }
+        }
+        let take = (out.len() - offset).min(20);
+        out[offset..offset + take].copy_from_slice(&t[..take]);
+        offset += take;
+        block_idx = block_idx.wrapping_add(1);
+    }
+}
+
 fn compute_hash(alg: &str, data: &[u8]) -> io::Result<Vec<u8>> {
     match alg {
+        "sha1" => Ok(sha1_digest(data).to_vec()),
         "sha256" => Ok(Sha256::digest(data).to_vec()),
         "sha512" => Ok(Sha512::digest(data).to_vec()),
         other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("unsupported LUKS2 hash algorithm: {other}"),
+            format!("unsupported LUKS hash algorithm: {other}"),
         )),
     }
 }
@@ -325,7 +546,17 @@ fn derive_pbkdf2(
     iterations: u32,
     out: &mut [u8],
 ) -> io::Result<()> {
+    if iterations == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PBKDF2 iterations cannot be zero",
+        ));
+    }
     match hash {
+        "sha1" => {
+            pbkdf2_hmac_sha1(pass, salt, iterations, out);
+            Ok(())
+        }
         "sha256" => {
             pbkdf2_hmac::<Sha256>(pass, salt, iterations, out);
             Ok(())
@@ -341,12 +572,84 @@ fn derive_pbkdf2(
     }
 }
 
+pub fn parse_luks1_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks1Header> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut hdr = [0u8; LUKS1_HDR_LEN];
+    reader.read_exact(&mut hdr)?;
+
+    if &hdr[0..6] != LUKS_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a LUKS1 header (bad magic)",
+        ));
+    }
+    let version = u16::from_be_bytes([hdr[6], hdr[7]]);
+    if version != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported LUKS version {version} (expected 1)"),
+        ));
+    }
+
+    let cipher_name = parse_c_str(&hdr[8..40])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing LUKS1 cipher_name"))?;
+    let cipher_mode = parse_c_str(&hdr[40..72])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing LUKS1 cipher_mode"))?;
+    let hash_spec = parse_c_str(&hdr[72..104])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing LUKS1 hash_spec"))?;
+    let payload_offset_sectors = u32::from_be_bytes(hdr[104..108].try_into().unwrap());
+    let key_bytes = u32::from_be_bytes(hdr[108..112].try_into().unwrap());
+    if key_bytes == 0 || key_bytes > 512 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid LUKS1 key_bytes: {key_bytes}"),
+        ));
+    }
+    let mk_digest: [u8; LUKS1_DIGEST_SIZE] = hdr[112..132].try_into().unwrap();
+    let mk_digest_salt: [u8; LUKS1_SALT_SIZE] = hdr[132..164].try_into().unwrap();
+    let mk_digest_iter = u32::from_be_bytes(hdr[164..168].try_into().unwrap());
+    let uuid = parse_c_str(&hdr[168..208])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing LUKS1 UUID"))?;
+
+    let mut keyslots = Vec::with_capacity(LUKS1_NUM_KEYS);
+    for idx in 0..LUKS1_NUM_KEYS {
+        let off = 208 + idx * 48;
+        let active_raw = u32::from_be_bytes(hdr[off..off + 4].try_into().unwrap());
+        let iterations = u32::from_be_bytes(hdr[off + 4..off + 8].try_into().unwrap());
+        let salt: [u8; LUKS1_SALT_SIZE] = hdr[off + 8..off + 40].try_into().unwrap();
+        let key_material_offset_sectors =
+            u32::from_be_bytes(hdr[off + 40..off + 44].try_into().unwrap());
+        let stripes = u32::from_be_bytes(hdr[off + 44..off + 48].try_into().unwrap());
+        keyslots.push(Luks1Keyslot {
+            index: idx,
+            active: active_raw == LUKS1_KEY_ENABLED,
+            iterations,
+            salt,
+            key_material_offset_sectors,
+            stripes,
+        });
+    }
+
+    Ok(Luks1Header {
+        cipher_name,
+        cipher_mode,
+        hash_spec,
+        payload_offset_sectors,
+        key_bytes,
+        mk_digest,
+        mk_digest_salt,
+        mk_digest_iter,
+        uuid,
+        keyslots,
+    })
+}
+
 pub fn parse_luks2_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks2Header> {
     reader.seek(SeekFrom::Start(0))?;
     let mut bin_hdr = [0u8; LUKS2_BIN_HDR_LEN];
     reader.read_exact(&mut bin_hdr)?;
 
-    if &bin_hdr[0..6] != LUKS2_MAGIC {
+    if &bin_hdr[0..6] != LUKS_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "not a LUKS2 header (bad magic)",
@@ -412,6 +715,111 @@ pub fn parse_luks2_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks2Hea
     })
 }
 
+pub fn parse_luks_header<R: Read + Seek>(reader: &mut R) -> io::Result<LuksHeader> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut prefix = [0u8; 8];
+    reader.read_exact(&mut prefix)?;
+    if &prefix[0..6] != LUKS_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a LUKS header (bad magic)",
+        ));
+    }
+    let version = u16::from_be_bytes([prefix[6], prefix[7]]);
+    match version {
+        1 => Ok(LuksHeader::V1(parse_luks1_header(reader)?)),
+        2 => Ok(LuksHeader::V2(parse_luks2_header(reader)?)),
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported LUKS version {other}"),
+        )),
+    }
+}
+
+#[cfg(any(feature = "clevis", test))]
+pub fn parse_luksmeta_clevis_tokens<R: Read + Seek>(
+    reader: &mut R,
+    payload_offset_bytes: u64,
+) -> io::Result<Vec<ClevisToken>> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    let scan_limit = if payload_offset_bytes > 0 {
+        payload_offset_bytes.min(file_len).min(16 * 1024 * 1024)
+    } else {
+        file_len.min(16 * 1024 * 1024)
+    };
+
+    let mut hdr_buf = [0u8; 272];
+    let mut found_hdr = None;
+    let mut off = 4096u64;
+    while off + 272 <= scan_limit {
+        reader.seek(SeekFrom::Start(off))?;
+        reader.read_exact(&mut hdr_buf)?;
+        if &hdr_buf[0..8] == LUKSMETA_MAGIC {
+            let ver = u32::from_be_bytes(hdr_buf[8..12].try_into().unwrap());
+            if ver == 1 {
+                found_hdr = Some(hdr_buf);
+                break;
+            }
+        }
+        off += 4096;
+    }
+
+    let Some(hdr) = found_hdr else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for slot_idx in 0..8usize {
+        let base = 16 + slot_idx * 32;
+        let uuid = &hdr[base..base + 16];
+        if uuid != CLEVIS_LUKSMETA_UUID {
+            continue;
+        }
+        let data_off = u64::from(u32::from_be_bytes(
+            hdr[base + 16..base + 20].try_into().unwrap(),
+        ));
+        let data_len = u32::from_be_bytes(hdr[base + 20..base + 24].try_into().unwrap()) as usize;
+        if data_len == 0
+            || data_len > 1024 * 1024
+            || data_off.saturating_add(data_len as u64) > scan_limit
+        {
+            continue;
+        }
+
+        let mut payload = vec![0u8; data_len];
+        reader.seek(SeekFrom::Start(data_off))?;
+        reader.read_exact(&mut payload)?;
+
+        let trimmed = payload
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(&payload[..], |end| &payload[..end]);
+        let Ok(text) = std::str::from_utf8(trimmed) else {
+            continue;
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let jwe = if text.starts_with('{') {
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(v) => v,
+                Err(_) => continue,
+            }
+        } else {
+            serde_json::Value::String(text.to_string())
+        };
+
+        out.push(ClevisToken {
+            id: slot_idx.to_string(),
+            keyslots: vec![slot_idx.to_string()],
+            jwe,
+        });
+    }
+
+    Ok(out)
+}
+
 fn derive_kdf_key(kdf: &Kdf, passphrase: &[u8], key_len: usize) -> io::Result<Zeroizing<Vec<u8>>> {
     let salt = BASE64
         .decode(kdf.salt.as_bytes())
@@ -463,13 +871,13 @@ fn derive_kdf_key(kdf: &Kdf, passphrase: &[u8], key_len: usize) -> io::Result<Ze
 }
 
 fn decrypt_area_xts(encryption: &str, key: &[u8], buf: &mut [u8]) -> io::Result<()> {
-    if encryption != "aes-xts-plain64" {
+    if encryption != "aes-xts-plain64" && encryption != "aes-xts-plain" {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("unsupported LUKS2 keyslot encryption: {encryption}"),
+            format!("unsupported LUKS keyslot encryption: {encryption}"),
         ));
     }
-    if !buf.len().is_multiple_of(LUKS2_SECTOR_SIZE) {
+    if !buf.len().is_multiple_of(LUKS_SECTOR_SIZE) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "keyslot split key size is not a multiple of 512 bytes",
@@ -483,7 +891,7 @@ fn decrypt_area_xts(encryption: &str, key: &[u8], buf: &mut [u8]) -> io::Result<
             let c2 = Aes256::new_from_slice(&key[32..64])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             let xts = Xts128::<Aes256>::new(c1, c2);
-            xts.decrypt_area(buf, LUKS2_SECTOR_SIZE, 0, get_tweak_default);
+            xts.decrypt_area(buf, LUKS_SECTOR_SIZE, 0, get_tweak_default);
             Ok(())
         }
         32 => {
@@ -492,7 +900,7 @@ fn decrypt_area_xts(encryption: &str, key: &[u8], buf: &mut [u8]) -> io::Result<
             let c2 = Aes128::new_from_slice(&key[16..32])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
             let xts = Xts128::<Aes128>::new(c1, c2);
-            xts.decrypt_area(buf, LUKS2_SECTOR_SIZE, 0, get_tweak_default);
+            xts.decrypt_area(buf, LUKS_SECTOR_SIZE, 0, get_tweak_default);
             Ok(())
         }
         other => Err(io::Error::new(
@@ -502,8 +910,153 @@ fn decrypt_area_xts(encryption: &str, key: &[u8], buf: &mut [u8]) -> io::Result<
     }
 }
 
+enum AesDecryptor {
+    K128(Aes128),
+    K192(Aes192),
+    K256(Aes256),
+}
+
+impl AesDecryptor {
+    fn new(key: &[u8]) -> io::Result<Self> {
+        match key.len() {
+            16 => Ok(Self::K128(Aes128::new_from_slice(key).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
+            })?)),
+            24 => Ok(Self::K192(Aes192::new_from_slice(key).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
+            })?)),
+            32 => Ok(Self::K256(Aes256::new_from_slice(key).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
+            })?)),
+            other => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported AES key size: {other} bytes"),
+            )),
+        }
+    }
+
+    fn decrypt_block(&self, block: &mut [u8; 16]) {
+        let mut blk = Block::from(*block);
+        match self {
+            Self::K128(c) => c.decrypt_block(&mut blk),
+            Self::K192(c) => c.decrypt_block(&mut blk),
+            Self::K256(c) => c.decrypt_block(&mut blk),
+        }
+        block.copy_from_slice(&blk);
+    }
+}
+
+enum EssivEncryptor {
+    K128(Aes128),
+    K256(Aes256),
+}
+
+impl EssivEncryptor {
+    fn new(hash: &str, key: &[u8]) -> io::Result<Self> {
+        let digest = Zeroizing::new(compute_hash(hash, key)?);
+        if digest.len() >= 32 {
+            Ok(Self::K256(Aes256::new_from_slice(&digest[..32]).map_err(
+                |e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
+            )?))
+        } else {
+            Ok(Self::K128(Aes128::new_from_slice(&digest[..16]).map_err(
+                |e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()),
+            )?))
+        }
+    }
+
+    fn encrypt_iv(&self, sector: u64) -> [u8; 16] {
+        let mut iv = [0u8; 16];
+        iv[..8].copy_from_slice(&sector.to_le_bytes());
+        let mut blk = Block::from(iv);
+        match self {
+            Self::K128(c) => c.encrypt_block(&mut blk),
+            Self::K256(c) => c.encrypt_block(&mut blk),
+        }
+        iv.copy_from_slice(&blk);
+        iv
+    }
+}
+
+fn decrypt_area_cbc(mode: &str, key: &[u8], buf: &mut [u8]) -> io::Result<()> {
+    if !buf.len().is_multiple_of(LUKS_SECTOR_SIZE) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "keyslot split key size is not a multiple of 512 bytes",
+        ));
+    }
+    let dec = AesDecryptor::new(key)?;
+    let essiv = if let Some(hash) = mode.strip_prefix("cbc-essiv:") {
+        Some(EssivEncryptor::new(hash, key)?)
+    } else if mode == "cbc-plain" || mode == "cbc-plain64" {
+        None
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported LUKS1 CBC mode: {mode}"),
+        ));
+    };
+
+    for (sector_idx, sector) in buf
+        .as_chunks_mut::<LUKS_SECTOR_SIZE>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let mut prev = if let Some(ref ess) = essiv {
+            ess.encrypt_iv(sector_idx as u64)
+        } else {
+            let mut iv = [0u8; 16];
+            if mode == "cbc-plain" {
+                iv[..4].copy_from_slice(&(sector_idx as u32).to_le_bytes());
+            } else {
+                iv[..8].copy_from_slice(&(sector_idx as u64).to_le_bytes());
+            }
+            iv
+        };
+
+        for block_slice in sector.as_chunks_mut::<16>().0 {
+            let ct = *block_slice;
+            let mut pt = ct;
+            dec.decrypt_block(&mut pt);
+            for (dst, &p) in pt.iter_mut().zip(prev.iter()) {
+                *dst ^= p;
+            }
+            *block_slice = pt;
+            prev = ct;
+        }
+    }
+
+    Ok(())
+}
+
+fn decrypt_luks1_area(
+    cipher_name: &str,
+    cipher_mode: &str,
+    key: &[u8],
+    buf: &mut [u8],
+) -> io::Result<()> {
+    if cipher_name != "aes" {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported LUKS1 cipher: {cipher_name}"),
+        ));
+    }
+    if cipher_mode.starts_with("xts-") {
+        decrypt_area_xts(&format!("{cipher_name}-{cipher_mode}"), key, buf)
+    } else if cipher_mode.starts_with("cbc-") {
+        decrypt_area_cbc(cipher_mode, key, buf)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported LUKS1 cipher mode: {cipher_mode}"),
+        ))
+    }
+}
+
 fn af_diffuse(data: &mut [u8], hash: &str) -> io::Result<()> {
     let digest_len = match hash {
+        "sha1" => 20usize,
         "sha256" => 32usize,
         "sha512" => 64usize,
         other => {
@@ -520,6 +1073,12 @@ fn af_diffuse(data: &mut [u8], hash: &str) -> io::Result<()> {
         let chunk_len = (data.len() - offset).min(digest_len);
         let iv = counter.to_be_bytes();
         let digest = match hash {
+            "sha1" => {
+                let mut input = Vec::with_capacity(4 + chunk_len);
+                input.extend_from_slice(&iv);
+                input.extend_from_slice(&data[offset..offset + chunk_len]);
+                sha1_digest(&input).to_vec()
+            }
             "sha256" => {
                 let mut h = Sha256::new();
                 h.update(iv);
@@ -594,12 +1153,142 @@ fn verify_digest(entry: &DigestEntry, volume_key: &[u8]) -> io::Result<bool> {
     Ok(ct_eq(&actual, &expected))
 }
 
+pub fn unlock_luks1<R: Read + Seek>(
+    reader: &mut R,
+    header: &Luks1Header,
+    passphrase: &[u8],
+) -> io::Result<Option<UnlockedVolume>> {
+    unlock_luks1_with_keyslots(reader, header, passphrase, None)
+}
+
+pub fn unlock_luks1_with_keyslots<R: Read + Seek>(
+    reader: &mut R,
+    header: &Luks1Header,
+    passphrase: &[u8],
+    allowed_keyslots: Option<&[String]>,
+) -> io::Result<Option<UnlockedVolume>> {
+    let key_bytes = header.key_bytes as usize;
+    let mut last_err: Option<io::Error> = None;
+
+    for slot in &header.keyslots {
+        if !slot.active {
+            continue;
+        }
+        let slot_id = slot.index.to_string();
+        if let Some(allowed) = allowed_keyslots
+            && !allowed.is_empty()
+            && !allowed.iter().any(|id| id == &slot_id)
+        {
+            continue;
+        }
+        let stripes = slot.stripes as usize;
+        let Some(split_key_size) = key_bytes.checked_mul(stripes) else {
+            continue;
+        };
+        if split_key_size == 0 || slot.iterations == 0 {
+            continue;
+        }
+
+        let mut derived_key = Zeroizing::new(vec![0u8; key_bytes]);
+        if let Err(e) = derive_pbkdf2(
+            &header.hash_spec,
+            passphrase,
+            &slot.salt,
+            slot.iterations,
+            &mut derived_key,
+        ) {
+            last_err = Some(e);
+            continue;
+        }
+
+        let area_offset = u64::from(slot.key_material_offset_sectors) * (LUKS_SECTOR_SIZE as u64);
+        let mut split_buf = Zeroizing::new(vec![0u8; split_key_size]);
+        reader.seek(SeekFrom::Start(area_offset))?;
+        reader.read_exact(&mut split_buf)?;
+
+        if let Err(e) = decrypt_luks1_area(
+            &header.cipher_name,
+            &header.cipher_mode,
+            &derived_key,
+            &mut split_buf,
+        ) {
+            last_err = Some(e);
+            continue;
+        }
+
+        let volume_key = match af_merge(&split_buf, key_bytes, stripes, &header.hash_spec) {
+            Ok(vk) => vk,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        split_buf.zeroize();
+
+        let mut actual_digest = Zeroizing::new([0u8; LUKS1_DIGEST_SIZE]);
+        if let Err(e) = derive_pbkdf2(
+            &header.hash_spec,
+            &volume_key,
+            &header.mk_digest_salt,
+            header.mk_digest_iter,
+            &mut *actual_digest,
+        ) {
+            last_err = Some(e);
+            continue;
+        }
+
+        if !ct_eq(&*actual_digest, &header.mk_digest) {
+            continue;
+        }
+
+        return Ok(Some(UnlockedVolume {
+            luks_version: 1,
+            volume_key,
+            luks_uuid: header.uuid.clone(),
+            cipher: format!("{}-{}", header.cipher_name, header.cipher_mode),
+            data_offset_bytes: u64::from(header.payload_offset_sectors) * (LUKS_SECTOR_SIZE as u64),
+            data_size_bytes: None,
+            iv_tweak: 0,
+            sector_size: LUKS_SECTOR_SIZE as u32,
+        }));
+    }
+
+    if let Some(e) = last_err {
+        return Err(e);
+    }
+    Ok(None)
+}
+
 pub fn unlock_luks2<R: Read + Seek>(
     reader: &mut R,
     header: &Luks2Header,
     passphrase: &[u8],
 ) -> io::Result<Option<UnlockedVolume>> {
     unlock_luks2_with_keyslots(reader, header, passphrase, None)
+}
+
+pub fn unlock_luks<R: Read + Seek>(
+    reader: &mut R,
+    header: &LuksHeader,
+    passphrase: &[u8],
+) -> io::Result<Option<UnlockedVolume>> {
+    match header {
+        LuksHeader::V1(h) => unlock_luks1(reader, h, passphrase),
+        LuksHeader::V2(h) => unlock_luks2(reader, h, passphrase),
+    }
+}
+
+#[cfg(any(feature = "tpm2", feature = "fido2", feature = "clevis"))]
+pub fn unlock_luks_with_keyslots<R: Read + Seek>(
+    reader: &mut R,
+    header: &LuksHeader,
+    passphrase: &[u8],
+    allowed_keyslots: Option<&[String]>,
+) -> io::Result<Option<UnlockedVolume>> {
+    match header {
+        LuksHeader::V1(h) => unlock_luks1_with_keyslots(reader, h, passphrase, allowed_keyslots),
+        LuksHeader::V2(h) => unlock_luks2_with_keyslots(reader, h, passphrase, allowed_keyslots),
+    }
 }
 
 pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
@@ -731,6 +1420,7 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid segment iv_tweak"))?;
 
         return Ok(Some(UnlockedVolume {
+            luks_version: 2,
             volume_key,
             luks_uuid: header.uuid.clone(),
             cipher: segment.encryption.clone(),
@@ -782,7 +1472,7 @@ mod tests {
         let c1 = Aes256::new_from_slice(&key[..32]).unwrap();
         let c2 = Aes256::new_from_slice(&key[32..64]).unwrap();
         let xts = Xts128::<Aes256>::new(c1, c2);
-        xts.encrypt_area(buf, LUKS2_SECTOR_SIZE, 0, get_tweak_default);
+        xts.encrypt_area(buf, LUKS_SECTOR_SIZE, 0, get_tweak_default);
     }
 
     #[test]
@@ -868,7 +1558,7 @@ mod tests {
         );
 
         let mut img = vec![0u8; area_offset + split_key.len()];
-        img[0..6].copy_from_slice(LUKS2_MAGIC);
+        img[0..6].copy_from_slice(LUKS_MAGIC);
         img[6..8].copy_from_slice(&2u16.to_be_bytes());
         img[8..16].copy_from_slice(&(hdr_size as u64).to_be_bytes());
         img[16..24].copy_from_slice(&1u64.to_be_bytes());
@@ -1105,6 +1795,366 @@ mod tests {
                 up_required: true,
                 uv_required: None,
             }
+        );
+    }
+
+    #[test]
+    fn sha1_and_pbkdf2_sha1_vectors() {
+        assert_eq!(
+            sha1_digest(b"abc"),
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+            ]
+        );
+        // RFC 6070 test vector 1: P="password", S="salt", c=1, dkLen=20
+        let mut dk = [0u8; 20];
+        derive_pbkdf2("sha1", b"password", b"salt", 1, &mut dk).unwrap();
+        assert_eq!(
+            dk,
+            [
+                0x0c, 0x60, 0xc8, 0x0f, 0x96, 0x1f, 0x0e, 0x71, 0xf3, 0xa9, 0xb5, 0x24, 0xaf, 0x60,
+                0x12, 0x06, 0x2f, 0xe0, 0x37, 0xa6
+            ]
+        );
+    }
+
+    fn encrypt_area_cbc_essiv_sha256(key: &[u8], buf: &mut [u8]) {
+        let enc = Aes256::new_from_slice(key).unwrap();
+        let essiv = EssivEncryptor::new("sha256", key).unwrap();
+        for (sector_idx, sector) in buf
+            .as_chunks_mut::<LUKS_SECTOR_SIZE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let mut prev = essiv.encrypt_iv(sector_idx as u64);
+            for block_slice in sector.as_chunks_mut::<16>().0 {
+                let mut pt = [0u8; 16];
+                for i in 0..16 {
+                    pt[i] = block_slice[i] ^ prev[i];
+                }
+                let mut blk = Block::from(pt);
+                enc.encrypt_block(&mut blk);
+                block_slice.copy_from_slice(&blk);
+                prev.copy_from_slice(&blk);
+            }
+        }
+    }
+
+    #[test]
+    fn unlocks_synthetic_luks1_cbc_essiv_and_xts_volumes() {
+        let passphrase = b"luks1-passphrase";
+        let volume_key: Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(13).wrapping_add(5))
+            .collect();
+        let stripes = 16usize; // 16 * 32 = 512 bytes
+        let slot_salt = [0x22u8; 32];
+        let digest_salt = [0x33u8; 32];
+        let uuid = "22223333-4444-4555-8666-777788889999";
+
+        // Case 1: aes-cbc-essiv:sha256 + sha1
+        let mut split_cbc = af_split_deterministic(&volume_key, stripes, "sha1").unwrap();
+        let mut slot_key_cbc = [0u8; 32];
+        derive_pbkdf2("sha1", passphrase, &slot_salt, 100, &mut slot_key_cbc).unwrap();
+        encrypt_area_cbc_essiv_sha256(&slot_key_cbc, &mut split_cbc);
+
+        let mut mk_digest = [0u8; 20];
+        derive_pbkdf2("sha1", &volume_key, &digest_salt, 50, &mut mk_digest).unwrap();
+
+        let km_off_sectors = 8u32; // 4096 bytes
+        let mut img = vec![0u8; (km_off_sectors as usize) * 512 + split_cbc.len()];
+        img[0..6].copy_from_slice(LUKS_MAGIC);
+        img[6..8].copy_from_slice(&1u16.to_be_bytes());
+        img[8..11].copy_from_slice(b"aes");
+        img[40..56].copy_from_slice(b"cbc-essiv:sha256");
+        img[72..76].copy_from_slice(b"sha1");
+        img[104..108].copy_from_slice(&4096u32.to_be_bytes()); // payload offset sectors
+        img[108..112].copy_from_slice(&32u32.to_be_bytes());
+        img[112..132].copy_from_slice(&mk_digest);
+        img[132..164].copy_from_slice(&digest_salt);
+        img[164..168].copy_from_slice(&50u32.to_be_bytes());
+        img[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
+        // Slot 0
+        img[208..212].copy_from_slice(&LUKS1_KEY_ENABLED.to_be_bytes());
+        img[212..216].copy_from_slice(&100u32.to_be_bytes());
+        img[216..248].copy_from_slice(&slot_salt);
+        img[248..252].copy_from_slice(&km_off_sectors.to_be_bytes());
+        img[252..256].copy_from_slice(&(stripes as u32).to_be_bytes());
+        img[4096..4096 + split_cbc.len()].copy_from_slice(&split_cbc);
+
+        let mut cur = Cursor::new(img);
+        let hdr = parse_luks_header(&mut cur).unwrap();
+        assert_eq!(hdr.version(), 1);
+        assert_eq!(hdr.uuid(), uuid);
+        assert!(unlock_luks(&mut cur, &hdr, b"wrong").unwrap().is_none());
+        let vol = unlock_luks(&mut cur, &hdr, passphrase).unwrap().unwrap();
+        assert_eq!(vol.luks_version, 1);
+        assert_eq!(vol.volume_key.as_slice(), volume_key.as_slice());
+        assert_eq!(vol.cipher, "aes-cbc-essiv:sha256");
+        assert_eq!(vol.data_offset_bytes, 4096 * 512);
+
+        // Case 2: aes-xts-plain64 + sha256 (64-byte volume key)
+        let vk64: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(11).wrapping_add(1))
+            .collect();
+        let mut split_xts = af_split_deterministic(&vk64, stripes, "sha256").unwrap();
+        let mut slot_key_xts = [0u8; 64];
+        derive_pbkdf2("sha256", passphrase, &slot_salt, 100, &mut slot_key_xts).unwrap();
+        encrypt_area_xts(&slot_key_xts, &mut split_xts);
+        let mut mk_digest2 = [0u8; 20];
+        derive_pbkdf2("sha256", &vk64, &digest_salt, 50, &mut mk_digest2).unwrap();
+
+        let mut img2 = vec![0u8; 4096 + split_xts.len()];
+        img2[0..6].copy_from_slice(LUKS_MAGIC);
+        img2[6..8].copy_from_slice(&1u16.to_be_bytes());
+        img2[8..11].copy_from_slice(b"aes");
+        img2[40..51].copy_from_slice(b"xts-plain64");
+        img2[72..78].copy_from_slice(b"sha256");
+        img2[104..108].copy_from_slice(&0u32.to_be_bytes()); // detached header payload_offset=0
+        img2[108..112].copy_from_slice(&64u32.to_be_bytes());
+        img2[112..132].copy_from_slice(&mk_digest2);
+        img2[132..164].copy_from_slice(&digest_salt);
+        img2[164..168].copy_from_slice(&50u32.to_be_bytes());
+        img2[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
+        img2[208..212].copy_from_slice(&LUKS1_KEY_ENABLED.to_be_bytes());
+        img2[212..216].copy_from_slice(&100u32.to_be_bytes());
+        img2[216..248].copy_from_slice(&slot_salt);
+        img2[248..252].copy_from_slice(&km_off_sectors.to_be_bytes());
+        img2[252..256].copy_from_slice(&(stripes as u32).to_be_bytes());
+        img2[4096..4096 + split_xts.len()].copy_from_slice(&split_xts);
+
+        let mut cur2 = Cursor::new(img2);
+        let hdr2 = parse_luks_header(&mut cur2).unwrap();
+        let vol2 = unlock_luks(&mut cur2, &hdr2, passphrase).unwrap().unwrap();
+        assert_eq!(vol2.luks_version, 1);
+        assert_eq!(vol2.volume_key.as_slice(), vk64.as_slice());
+        assert_eq!(vol2.cipher, "aes-xts-plain64");
+        assert_eq!(vol2.data_offset_bytes, 0);
+    }
+
+    #[test]
+    fn unlocks_real_cryptsetup_luks1_and_detached_luks2_if_available() {
+        let Ok(status) = std::process::Command::new("cryptsetup")
+            .arg("--version")
+            .status()
+        else {
+            return;
+        };
+        if !status.success() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("rooster_luks1_det_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. LUKS1 attached image
+        let luks1_path = dir.join("luks1.img");
+        let f1 = std::fs::File::create(&luks1_path).unwrap();
+        f1.set_len(16 * 1024 * 1024).unwrap();
+        drop(f1);
+
+        let mut child1 = std::process::Command::new("cryptsetup")
+            .args([
+                "luksFormat",
+                "--type",
+                "luks1",
+                "--batch-mode",
+                "--uuid",
+                "11112222-3333-4444-8555-666677778888",
+                "--cipher",
+                "aes-cbc-essiv:sha256",
+                "--hash",
+                "sha256",
+                "--pbkdf-force-iterations",
+                "1000",
+                "--key-file",
+                "-",
+            ])
+            .arg(&luks1_path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child1
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"luks1-secret")
+                .unwrap();
+        }
+        assert!(child1.wait().unwrap().success());
+
+        let mut f_luks1 = std::fs::File::open(&luks1_path).unwrap();
+        let hdr1 = parse_luks_header(&mut f_luks1).unwrap();
+        assert_eq!(hdr1.version(), 1);
+        assert_eq!(hdr1.uuid(), "11112222-3333-4444-8555-666677778888");
+        assert!(
+            unlock_luks(&mut f_luks1, &hdr1, b"wrong")
+                .unwrap()
+                .is_none()
+        );
+        let vol1 = unlock_luks(&mut f_luks1, &hdr1, b"luks1-secret")
+            .unwrap()
+            .expect("expected real cryptsetup LUKS1 volume to unlock");
+        assert_eq!(vol1.luks_version, 1);
+        assert_eq!(vol1.cipher, "aes-cbc-essiv:sha256");
+        assert!(vol1.data_offset_bytes > 0);
+
+        // 2. LUKS1 detached header with binary keyfile
+        let luks1_hdr = dir.join("luks1.hdr");
+        let luks1_data = dir.join("luks1.data");
+        let f_data = std::fs::File::create(&luks1_data).unwrap();
+        f_data.set_len(8 * 1024 * 1024).unwrap();
+        drop(f_data);
+
+        let keyfile_path = dir.join("binary.key");
+        let key_bytes: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(29).wrapping_add(7))
+            .collect();
+        std::fs::write(&keyfile_path, &key_bytes).unwrap();
+
+        let status_det1 = std::process::Command::new("cryptsetup")
+            .args([
+                "luksFormat",
+                "--type",
+                "luks1",
+                "--batch-mode",
+                "--uuid",
+                "33334444-5555-4666-8777-888899990000",
+                "--pbkdf-force-iterations",
+                "1000",
+                "--header",
+            ])
+            .arg(&luks1_hdr)
+            .arg("--key-file")
+            .arg(&keyfile_path)
+            .arg(&luks1_data)
+            .status()
+            .unwrap();
+        assert!(status_det1.success());
+
+        let mut f_det1 = std::fs::File::open(&luks1_hdr).unwrap();
+        let hdr_det1 = parse_luks_header(&mut f_det1).unwrap();
+        let vol_det1 = unlock_luks(&mut f_det1, &hdr_det1, &key_bytes)
+            .unwrap()
+            .expect("expected detached LUKS1 volume to unlock with binary keyfile");
+        assert_eq!(vol_det1.luks_version, 1);
+        assert_eq!(vol_det1.data_offset_bytes, 0);
+
+        // 3. LUKS2 detached header with binary keyfile
+        let luks2_hdr = dir.join("luks2.hdr");
+        let status_det2 = std::process::Command::new("cryptsetup")
+            .args([
+                "luksFormat",
+                "--type",
+                "luks2",
+                "--batch-mode",
+                "--uuid",
+                "44445555-6666-4777-8888-999900001111",
+                "--pbkdf",
+                "argon2id",
+                "--pbkdf-memory",
+                "4096",
+                "--pbkdf-parallel",
+                "1",
+                "--pbkdf-force-iterations",
+                "4",
+                "--header",
+            ])
+            .arg(&luks2_hdr)
+            .arg("--key-file")
+            .arg(&keyfile_path)
+            .arg(&luks1_data)
+            .status()
+            .unwrap();
+        assert!(status_det2.success());
+
+        let mut f_det2 = std::fs::File::open(&luks2_hdr).unwrap();
+        let hdr_det2 = parse_luks_header(&mut f_det2).unwrap();
+        assert_eq!(hdr_det2.version(), 2);
+        let vol_det2 = unlock_luks(&mut f_det2, &hdr_det2, &key_bytes)
+            .unwrap()
+            .expect("expected detached LUKS2 volume to unlock with binary keyfile");
+        assert_eq!(vol_det2.luks_version, 2);
+        assert_eq!(vol_det2.data_offset_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_clevis_tokens_from_luks2_and_luksmeta() {
+        // LUKS2 flattened JWE object and compact JWE string
+        let json = r#"{
+            "keyslots": {},
+            "segments": {},
+            "digests": {},
+            "tokens": {
+                "0": {
+                    "type": "clevis",
+                    "keyslots": ["1"],
+                    "jwe": {
+                        "protected": "eyJhbGciOiJFQ0RILUVTIn0",
+                        "iv": "AAAA",
+                        "ciphertext": "BBBB",
+                        "tag": "CCCC"
+                    }
+                },
+                "1": {
+                    "type": "clevis",
+                    "keyslots": [2],
+                    "jwe": "eyJhbGciOiJFQ0RILUVTIn0..AAAA.BBBB.CCCC"
+                },
+                "2": {
+                    "type": "systemd-tpm2",
+                    "keyslots": ["0"],
+                    "tpm2-blob": "AAAA"
+                }
+            }
+        }"#;
+        let metadata: Luks2Metadata = serde_json::from_str(json).unwrap();
+        let hdr = Luks2Header {
+            label: None,
+            uuid: "1234".to_string(),
+            metadata,
+        };
+        let tokens = hdr.clevis_tokens();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].id, "0");
+        assert_eq!(tokens[0].keyslots, vec!["1"]);
+        assert!(tokens[0].jwe.is_object());
+        assert_eq!(tokens[1].id, "1");
+        assert_eq!(tokens[1].keyslots, vec!["2"]);
+        assert_eq!(
+            tokens[1].jwe.as_str(),
+            Some("eyJhbGciOiJFQ0RILUVTIn0..AAAA.BBBB.CCCC")
+        );
+
+        // LUKS1 LUKSMeta slot
+        let mut disk = vec![0u8; 32768];
+        let meta_off = 8192usize;
+        let slot_data_off = 12288usize;
+        let compact_jwe = b"eyJhbGciOiJFQ0RILUVTIn0..AAAA.BBBB.CCCC\0\0";
+
+        disk[meta_off..meta_off + 8].copy_from_slice(LUKSMETA_MAGIC);
+        disk[meta_off + 8..meta_off + 12].copy_from_slice(&1u32.to_be_bytes());
+        // Slot 3
+        let s3 = meta_off + 16 + 3 * 32;
+        disk[s3..s3 + 16].copy_from_slice(&CLEVIS_LUKSMETA_UUID);
+        disk[s3 + 16..s3 + 20].copy_from_slice(&(slot_data_off as u32).to_be_bytes());
+        disk[s3 + 20..s3 + 24].copy_from_slice(&(compact_jwe.len() as u32).to_be_bytes());
+        disk[slot_data_off..slot_data_off + compact_jwe.len()].copy_from_slice(compact_jwe);
+
+        let mut cur = Cursor::new(disk);
+        let meta_tokens = parse_luksmeta_clevis_tokens(&mut cur, 32768).unwrap();
+        assert_eq!(meta_tokens.len(), 1);
+        assert_eq!(meta_tokens[0].id, "3");
+        assert_eq!(meta_tokens[0].keyslots, vec!["3"]);
+        assert_eq!(
+            meta_tokens[0].jwe.as_str(),
+            Some("eyJhbGciOiJFQ0RILUVTIn0..AAAA.BBBB.CCCC")
         );
     }
 }

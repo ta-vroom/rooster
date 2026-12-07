@@ -84,6 +84,9 @@ fn validate_init_features(
     if config.zfs.enable {
         required.push("zfs");
     }
+    if config.clevis.enable {
+        required.push("clevis");
+    }
 
     let missing: Vec<&str> = required
         .into_iter()
@@ -360,7 +363,8 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         )
     })?;
 
-    let network_enabled = opts.config.network.enable || opts.config.ssh.enable;
+    let network_enabled =
+        opts.config.network.enable || opts.config.ssh.enable || opts.config.clevis.enable;
     let verity_enabled = opts.config.verity.enable
         || opts.config.verity.root_hash_sig.is_some()
         || opts.config.ab.enable
@@ -571,6 +575,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             lvm: opts.config.lvm.clone(),
             mdraid: opts.config.mdraid.clone(),
             zfs: init_zfs,
+            clevis: opts.config.clevis.clone(),
         };
         let init_cfg_json = serde_json::to_vec_pretty(&init_cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -1355,10 +1360,28 @@ kernel/crypto/sha256_generic.ko:
         assert_eq!(err_ab_verity.kind(), io::ErrorKind::InvalidInput);
         assert!(err_ab_verity.to_string().contains("verity"));
 
+        let clevis_err = build_image(&BuildOptions {
+            output: dir.join("fail_clevis.img"),
+            init_bin: dir.join("rooster-init-ab"),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            zfs_tools_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                clevis: rooster_common::config::ClevisConfig { enable: true },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap_err();
+        assert_eq!(clevis_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(clevis_err.to_string().contains("clevis"));
+        assert!(clevis_err.to_string().contains("net"));
+
         let full_init = dir.join("rooster-init-full");
         fs::write(
             &full_init,
-            b"ELF\0ROOSTER_INIT_FEATURES:ab,luks2,lvm,mdraid,net,ssh,verity,zfs;\0",
+            b"ELF\0ROOSTER_INIT_FEATURES:ab,clevis,luks2,lvm,mdraid,net,ssh,verity,zfs;\0",
         )
         .unwrap();
         let full_out = dir.join("full.img");
@@ -1384,6 +1407,7 @@ kernel/crypto/sha256_generic.ko:
                     enable: true,
                     ..AbConfig::default()
                 },
+                clevis: rooster_common::config::ClevisConfig { enable: true },
                 ..GeneratorConfig::default()
             },
         })
@@ -1393,6 +1417,7 @@ kernel/crypto/sha256_generic.ko:
             full_report.init_features,
             Some(vec![
                 "ab".to_string(),
+                "clevis".to_string(),
                 "luks2".to_string(),
                 "lvm".to_string(),
                 "mdraid".to_string(),

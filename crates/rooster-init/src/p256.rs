@@ -186,6 +186,16 @@ impl Fe {
         self.add(self)
     }
 
+    #[cfg(any(feature = "clevis", test))]
+    fn neg(&self) -> Self {
+        if self.is_zero() {
+            Self::ZERO
+        } else {
+            let (diff, _) = sub_limbs(&P, &self.0);
+            Self(diff)
+        }
+    }
+
     /// CIOS Montgomery multiplication: computes `a * b * R^-1 mod p`.
     /// Because `P[0] == u64::MAX`, `-p^-1 mod 2^64 == 1`, so `m = t[0]`.
     fn mul(&self, rhs: &Self) -> Self {
@@ -414,6 +424,7 @@ impl SecretKey {
             .ok_or_else(|| io::Error::other("P-256 public key is point at infinity"))
     }
 
+    #[cfg(any(feature = "fido2", feature = "ssh", test))]
     pub fn ecdh(&self, peer_x: &[u8; 32], peer_y: &[u8; 32]) -> io::Result<Zeroizing<[u8; 32]>> {
         let peer = JacobianPoint::from_affine_bytes(peer_x, peer_y).ok_or_else(|| {
             io::Error::new(
@@ -430,6 +441,72 @@ impl SecretKey {
         })?;
         Ok(Zeroizing::new(x))
     }
+
+    #[cfg(any(feature = "clevis", test))]
+    pub fn scalar_mul_point(
+        &self,
+        px: &[u8; 32],
+        py: &[u8; 32],
+    ) -> io::Result<([u8; 32], [u8; 32])> {
+        let pt = JacobianPoint::from_affine_bytes(px, py).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "P-256 point is not on curve")
+        })?;
+        pt.scalar_mul(&self.scalar)
+            .to_affine_bytes()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "P-256 scalar multiplication produced point at infinity",
+                )
+            })
+    }
+}
+
+#[cfg(any(feature = "clevis", test))]
+pub fn point_add(
+    ax: &[u8; 32],
+    ay: &[u8; 32],
+    bx: &[u8; 32],
+    by: &[u8; 32],
+) -> io::Result<([u8; 32], [u8; 32])> {
+    let a = JacobianPoint::from_affine_bytes(ax, ay).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "P-256 point A is not on curve")
+    })?;
+    let b = JacobianPoint::from_affine_bytes(bx, by).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "P-256 point B is not on curve")
+    })?;
+    a.add(&b).to_affine_bytes().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "P-256 point addition produced point at infinity",
+        )
+    })
+}
+
+#[cfg(any(feature = "clevis", test))]
+pub fn point_sub(
+    ax: &[u8; 32],
+    ay: &[u8; 32],
+    bx: &[u8; 32],
+    by: &[u8; 32],
+) -> io::Result<([u8; 32], [u8; 32])> {
+    let a = JacobianPoint::from_affine_bytes(ax, ay).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "P-256 point A is not on curve")
+    })?;
+    let b = JacobianPoint::from_affine_bytes(bx, by).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "P-256 point B is not on curve")
+    })?;
+    let neg_b = JacobianPoint {
+        x: b.x,
+        y: b.y.neg(),
+        z: b.z,
+    };
+    a.add(&neg_b).to_affine_bytes().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "P-256 point subtraction produced point at infinity",
+        )
+    })
 }
 
 #[cfg(any(feature = "ssh", test))]
@@ -683,5 +760,38 @@ mod tests {
         let mut bad_s = s;
         bad_s[31] ^= 0x01;
         assert!(!ecdsa_verify(&pub65, &digest, &r, &bad_s));
+    }
+
+    #[test]
+    fn ecmr_blinding_and_unblinding_matches_ecdh() {
+        // Server key S = d_s * G, provision ephemeral E = d_e * G, blinding key e
+        let d_s = SecretKey::from_bytes(&hex_to_32(
+            "C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433",
+        ))
+        .unwrap();
+        let (sx, sy) = d_s.public_key().unwrap();
+
+        let d_e = SecretKey::from_bytes(&hex_to_32(
+            "C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53",
+        ))
+        .unwrap();
+        let (ex, ey) = d_e.public_key().unwrap();
+
+        let e_blind = SecretKey::from_bytes(&hex_to_32(
+            "11223344556677889900AABBCCDDEEFF11223344556677889900AABBCCDDEEFF",
+        ))
+        .unwrap();
+        let (ep_x, ep_y) = e_blind.public_key().unwrap();
+
+        // Blind: X = E + e*G
+        let (xx, xy) = point_add(&ex, &ey, &ep_x, &ep_y).unwrap();
+        // Server: Y = d_s * X
+        let (yx, yy) = d_s.scalar_mul_point(&xx, &xy).unwrap();
+        // Client unblind: B = e * S, Z = Y - B = d_s * E
+        let (bx, by) = e_blind.scalar_mul_point(&sx, &sy).unwrap();
+        let (zx, _zy) = point_sub(&yx, &yy, &bx, &by).unwrap();
+
+        let expected = d_e.ecdh(&sx, &sy).unwrap();
+        assert_eq!(zx, *expected);
     }
 }

@@ -42,6 +42,8 @@ jobs:
             luks2 \
             luks2,tpm2 \
             luks2,fido2 \
+            luks2,clevis \
+            clevis \
             net \
             ssh \
             verity \
@@ -146,6 +148,9 @@ jobs:
 
       - name: Run QEMU LUKS2 boot tests
         run: ./tests/qemu-luks2.sh
+
+      - name: Run QEMU extended LUKS1/keyfile/detached/Clevis boot tests
+        run: ./tests/qemu-luks-ext.sh
 
       - name: Run QEMU TPM2 auto-unlock boot tests
         run: ./tests/qemu-tpm2.sh

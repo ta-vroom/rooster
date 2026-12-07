@@ -15,12 +15,48 @@ pub enum RootSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyfileSource {
+    Initramfs {
+        path: String,
+    },
+    DeviceFile {
+        device: RootSpec,
+        fstype: Option<String>,
+        path: String,
+    },
+    RawDevice {
+        device: RootSpec,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuksKeyfileSpec {
+    pub source: KeyfileSource,
+    pub offset: u64,
+    pub size: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LuksHeaderSource {
+    PathOrDevice(RootSpec),
+    DeviceFile {
+        device: RootSpec,
+        fstype: Option<String>,
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuksMapping {
     pub device: RootSpec,
     pub name: String,
     pub allow_discards: bool,
     pub no_read_workqueue: bool,
     pub no_write_workqueue: bool,
+    pub keyfiles: Vec<LuksKeyfileSpec>,
+    pub keyfile_offset: u64,
+    pub keyfile_size: Option<usize>,
+    pub header: Option<LuksHeaderSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +117,7 @@ pub struct BootParams {
     pub luks_mappings: Vec<LuksMapping>,
     pub luks_tpm2: bool,
     pub luks_fido2: bool,
+    pub luks_clevis: bool,
     pub selinux: bool,
     pub selinux_relabel: Option<bool>,
     pub ip: Option<IpConfig>,
@@ -117,6 +154,7 @@ impl Default for BootParams {
             luks_mappings: Vec::new(),
             luks_tpm2: true,
             luks_fido2: true,
+            luks_clevis: true,
             selinux: true,
             selinux_relabel: None,
             ip: None,
@@ -243,8 +281,163 @@ fn parse_luks_device_spec(spec: &str) -> Option<RootSpec> {
     }
 }
 
+pub fn parse_luks_header_source(spec: &str) -> Option<LuksHeaderSource> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(path) = trimmed.strip_prefix("rootfs:") {
+        if path.is_empty() {
+            return None;
+        }
+        return Some(LuksHeaderSource::PathOrDevice(RootSpec::Path(
+            path.to_string(),
+        )));
+    }
+    if trimmed.starts_with('/')
+        && let Some((path, dev_str)) = trimmed.split_once(':')
+        && !path.is_empty()
+        && let Some(device) = parse_luks_device_spec(dev_str)
+    {
+        return Some(LuksHeaderSource::DeviceFile {
+            device,
+            fstype: None,
+            path: path.to_string(),
+        });
+    }
+    let parts: Vec<&str> = trimmed.splitn(3, ':').collect();
+    if parts.len() == 3
+        && !parts[0].is_empty()
+        && !parts[2].is_empty()
+        && let Some(device) = parse_luks_device_spec(parts[0])
+    {
+        let fstype = if parts[1].is_empty() || parts[1].eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(parts[1].to_string())
+        };
+        return Some(LuksHeaderSource::DeviceFile {
+            device,
+            fstype,
+            path: parts[2].to_string(),
+        });
+    }
+    parse_root_spec(trimmed).map(LuksHeaderSource::PathOrDevice)
+}
+
+fn parse_rd_luks_key(val: &str) -> Option<(LuksKeyfileSpec, Option<RootSpec>)> {
+    let mut parts = val.splitn(3, ':');
+    let key_path = parts.next()?.trim();
+    if key_path.is_empty() {
+        return None;
+    }
+    let key_dev = parts.next().map(str::trim).unwrap_or("");
+    let luks_dev = parts.next().map(str::trim).unwrap_or("");
+
+    let source = if key_dev.is_empty() {
+        KeyfileSource::Initramfs {
+            path: key_path.to_string(),
+        }
+    } else {
+        let device = parse_luks_device_spec(key_dev)?;
+        KeyfileSource::DeviceFile {
+            device,
+            fstype: None,
+            path: key_path.to_string(),
+        }
+    };
+    let target = if luks_dev.is_empty() {
+        None
+    } else {
+        parse_luks_device_spec(luks_dev)
+    };
+    Some((
+        LuksKeyfileSpec {
+            source,
+            offset: 0,
+            size: None,
+        },
+        target,
+    ))
+}
+
+fn parse_cryptkey(val: &str) -> Option<LuksKeyfileSpec> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(path) = trimmed.strip_prefix("rootfs:") {
+        if path.is_empty() {
+            return None;
+        }
+        return Some(LuksKeyfileSpec {
+            source: KeyfileSource::Initramfs {
+                path: path.to_string(),
+            },
+            offset: 0,
+            size: None,
+        });
+    }
+    let parts: Vec<&str> = trimmed.splitn(3, ':').collect();
+    if parts.len() == 3 && !parts[0].is_empty() {
+        let device = parse_luks_device_spec(parts[0])?;
+        if let (Ok(offset), Ok(size)) = (parts[1].parse::<u64>(), parts[2].parse::<usize>())
+            && size > 0
+        {
+            return Some(LuksKeyfileSpec {
+                source: KeyfileSource::RawDevice { device },
+                offset,
+                size: Some(size),
+            });
+        }
+        if !parts[2].is_empty() {
+            let fstype = if parts[1].is_empty() || parts[1].eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(parts[1].to_string())
+            };
+            return Some(LuksKeyfileSpec {
+                source: KeyfileSource::DeviceFile {
+                    device,
+                    fstype,
+                    path: parts[2].to_string(),
+                },
+                offset: 0,
+                size: None,
+            });
+        }
+    }
+    None
+}
+
 fn apply_luks_options(mapping: &mut LuksMapping, opts: &str) {
     for opt in opts.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(hdr_spec) = opt.strip_prefix("header=") {
+            if let Some(hdr) = parse_luks_header_source(hdr_spec) {
+                mapping.header = Some(hdr);
+            }
+            continue;
+        }
+        if let Some(off_str) = opt
+            .strip_prefix("keyfile-offset=")
+            .or_else(|| opt.strip_prefix("keyfile_offset="))
+        {
+            if let Ok(off) = off_str.parse::<u64>() {
+                mapping.keyfile_offset = off;
+            }
+            continue;
+        }
+        if let Some(sz_str) = opt
+            .strip_prefix("keyfile-size=")
+            .or_else(|| opt.strip_prefix("keyfile_size="))
+        {
+            if let Ok(sz) = sz_str.parse::<usize>()
+                && sz > 0
+            {
+                mapping.keyfile_size = Some(sz);
+            }
+            continue;
+        }
         match opt {
             "discard" | "allow-discards" => mapping.allow_discards = true,
             "no-read-workqueue" => mapping.no_read_workqueue = true,
@@ -496,9 +689,48 @@ fn mapping_matches_uuid(mapping: &LuksMapping, uuid: &str) -> bool {
     }
 }
 
+fn mapping_matches_spec(mapping: &LuksMapping, spec: &RootSpec) -> bool {
+    match spec {
+        RootSpec::Uuid(u) | RootSpec::PartUuid(u) => {
+            mapping_matches_uuid(mapping, u) || &mapping.device == spec
+        }
+        other => &mapping.device == other,
+    }
+}
+
+fn split_luks_option_target(entry: &str) -> (Option<&str>, &str) {
+    let Some((prefix, rest)) = entry.split_once('=') else {
+        return (None, entry);
+    };
+    if matches!(
+        prefix,
+        "header" | "keyfile-offset" | "keyfile_offset" | "keyfile-size" | "keyfile_size"
+    ) {
+        return (None, entry);
+    }
+    let uuid = prefix.strip_prefix("luks-").unwrap_or(prefix);
+    (Some(uuid), rest)
+}
+
+fn split_luks_header_target(entry: &str) -> (Option<&str>, &str) {
+    let Some((prefix, rest)) = entry.split_once('=') else {
+        return (None, entry);
+    };
+    if prefix.starts_with('/')
+        || prefix.starts_with("rootfs:")
+        || matches!(prefix, "UUID" | "PARTUUID" | "LABEL" | "PARTLABEL")
+    {
+        return (None, entry);
+    }
+    let uuid = prefix.strip_prefix("luks-").unwrap_or(prefix);
+    (Some(uuid), rest)
+}
+
 pub fn parse_cmdline(input: &str) -> BootParams {
     let mut params = BootParams::default();
     let mut pending_luks_options: Vec<String> = Vec::new();
+    let mut pending_luks_keys: Vec<(LuksKeyfileSpec, Option<RootSpec>)> = Vec::new();
+    let mut pending_luks_headers: Vec<(Option<String>, LuksHeaderSource)> = Vec::new();
 
     for token in split_cmdline_tokens(input) {
         if token == "ro" {
@@ -595,6 +827,10 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                         allow_discards: false,
                         no_read_workqueue: false,
                         no_write_workqueue: false,
+                        keyfiles: Vec::new(),
+                        keyfile_offset: 0,
+                        keyfile_size: None,
+                        header: None,
                     });
                 }
             }
@@ -612,12 +848,37 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                         allow_discards: false,
                         no_read_workqueue: false,
                         no_write_workqueue: false,
+                        keyfiles: Vec::new(),
+                        keyfile_offset: 0,
+                        keyfile_size: None,
+                        header: None,
                     });
                 }
             }
             "rd.luks.options" => {
                 if !val.is_empty() {
                     pending_luks_options.push(val.to_string());
+                }
+            }
+            "rd.luks.key" => {
+                if let Some(entry) = parse_rd_luks_key(val) {
+                    pending_luks_keys.push(entry);
+                }
+            }
+            "cryptkey" => {
+                if let Some(kf) = parse_cryptkey(val) {
+                    pending_luks_keys.push((kf, None));
+                }
+            }
+            "rd.luks.header" => {
+                let (target_uuid, spec_str) = split_luks_header_target(val);
+                if let Some(hdr) = parse_luks_header_source(spec_str) {
+                    pending_luks_headers.push((target_uuid.map(str::to_string), hdr));
+                }
+            }
+            "cryptheader" => {
+                if let Some(hdr) = parse_luks_header_source(val) {
+                    pending_luks_headers.push((None, hdr));
                 }
             }
             "rd.luks.tpm2" => {
@@ -628,6 +889,11 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "rd.luks.fido2" => {
                 if let Some(enabled) = parse_bool_flag(val) {
                     params.luks_fido2 = enabled;
+                }
+            }
+            "rd.luks.clevis" => {
+                if let Some(enabled) = parse_bool_flag(val) {
+                    params.luks_clevis = enabled;
                 }
             }
             "selinux" => {
@@ -811,6 +1077,10 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                         allow_discards: false,
                         no_read_workqueue: false,
                         no_write_workqueue: false,
+                        keyfiles: Vec::new(),
+                        keyfile_offset: 0,
+                        keyfile_size: None,
+                        header: None,
                     };
                     if !opts.is_empty() {
                         apply_luks_options(&mut mapping, opts);
@@ -841,8 +1111,7 @@ pub fn parse_cmdline(input: &str) -> BootParams {
     }
 
     for entry in pending_luks_options {
-        if let Some((uuid_prefix, opts)) = entry.split_once('=') {
-            let uuid = uuid_prefix.strip_prefix("luks-").unwrap_or(uuid_prefix);
+        if let (Some(uuid), opts) = split_luks_option_target(&entry) {
             for mapping in &mut params.luks_mappings {
                 if mapping_matches_uuid(mapping, uuid) {
                     apply_luks_options(mapping, opts);
@@ -851,6 +1120,39 @@ pub fn parse_cmdline(input: &str) -> BootParams {
         } else {
             for mapping in &mut params.luks_mappings {
                 apply_luks_options(mapping, &entry);
+            }
+        }
+    }
+
+    for (target_uuid, hdr) in pending_luks_headers {
+        for mapping in &mut params.luks_mappings {
+            if target_uuid
+                .as_deref()
+                .is_none_or(|u| mapping_matches_uuid(mapping, u))
+            {
+                mapping.header = Some(hdr.clone());
+            }
+        }
+    }
+
+    for (kf, target) in pending_luks_keys {
+        for mapping in &mut params.luks_mappings {
+            if target
+                .as_ref()
+                .is_none_or(|spec| mapping_matches_spec(mapping, spec))
+            {
+                mapping.keyfiles.push(kf.clone());
+            }
+        }
+    }
+
+    for mapping in &mut params.luks_mappings {
+        for kf in &mut mapping.keyfiles {
+            if kf.offset == 0 && mapping.keyfile_offset > 0 {
+                kf.offset = mapping.keyfile_offset;
+            }
+            if kf.size.is_none() && mapping.keyfile_size.is_some() {
+                kf.size = mapping.keyfile_size;
             }
         }
     }
@@ -914,6 +1216,10 @@ mod tests {
                 allow_discards: true,
                 no_read_workqueue: false,
                 no_write_workqueue: false,
+                keyfiles: Vec::new(),
+                keyfile_offset: 0,
+                keyfile_size: None,
+                header: None,
             }]
         );
 
@@ -928,6 +1234,10 @@ mod tests {
                 allow_discards: true,
                 no_read_workqueue: true,
                 no_write_workqueue: false,
+                keyfiles: Vec::new(),
+                keyfile_offset: 0,
+                keyfile_size: None,
+                header: None,
             }]
         );
 
@@ -941,6 +1251,10 @@ mod tests {
                 allow_discards: false,
                 no_read_workqueue: false,
                 no_write_workqueue: true,
+                keyfiles: Vec::new(),
+                keyfile_offset: 0,
+                keyfile_size: None,
+                header: None,
             }]
         );
 
@@ -955,6 +1269,10 @@ mod tests {
                 allow_discards: true,
                 no_read_workqueue: true,
                 no_write_workqueue: true,
+                keyfiles: Vec::new(),
+                keyfile_offset: 0,
+                keyfile_size: None,
+                header: None,
             }]
         );
 
@@ -967,10 +1285,118 @@ mod tests {
                 allow_discards: false,
                 no_read_workqueue: false,
                 no_write_workqueue: false,
+                keyfiles: Vec::new(),
+                keyfile_offset: 0,
+                keyfile_size: None,
+                header: None,
             }]
         );
         assert!(p5.luks_tpm2);
         assert!(p5.luks_fido2);
+        assert!(p5.luks_clevis);
+    }
+
+    #[test]
+    fn parse_luks_keyfiles_headers_and_clevis() {
+        let p1 = parse_cmdline(
+            "rd.luks.key=/etc/keys/root.key rd.luks.name=aaaa-bbbb=cryptroot rd.luks.options=header=/etc/hdrs/root.hdr,keyfile-offset=16,keyfile-size=64 rd.luks.clevis=0",
+        );
+        assert!(!p1.luks_clevis);
+        assert_eq!(p1.luks_mappings.len(), 1);
+        assert_eq!(
+            p1.luks_mappings[0].header,
+            Some(LuksHeaderSource::PathOrDevice(RootSpec::Path(
+                "/etc/hdrs/root.hdr".to_string()
+            )))
+        );
+        assert_eq!(p1.luks_mappings[0].keyfile_offset, 16);
+        assert_eq!(p1.luks_mappings[0].keyfile_size, Some(64));
+        assert_eq!(
+            p1.luks_mappings[0].keyfiles,
+            vec![LuksKeyfileSpec {
+                source: KeyfileSource::Initramfs {
+                    path: "/etc/keys/root.key".to_string()
+                },
+                offset: 16,
+                size: Some(64),
+            }]
+        );
+
+        let p2 = parse_cmdline(
+            "rd.luks.name=1111-2222=c1 rd.luks.name=3333-4444=c2 rd.luks.key=/k.bin:PARTLABEL=keypart:1111-2222 rd.luks.header=3333-4444=PARTLABEL=hdr2",
+        );
+        assert_eq!(p2.luks_mappings[0].keyfiles.len(), 1);
+        assert_eq!(
+            p2.luks_mappings[0].keyfiles[0].source,
+            KeyfileSource::DeviceFile {
+                device: RootSpec::PartLabel("keypart".to_string()),
+                fstype: None,
+                path: "/k.bin".to_string(),
+            }
+        );
+        assert!(p2.luks_mappings[0].header.is_none());
+        assert!(p2.luks_mappings[1].keyfiles.is_empty());
+        assert_eq!(
+            p2.luks_mappings[1].header,
+            Some(LuksHeaderSource::PathOrDevice(RootSpec::PartLabel(
+                "hdr2".to_string()
+            )))
+        );
+
+        let p3 = parse_cmdline(
+            "cryptdevice=PARTLABEL=enc:cryptroot:header=/boot/luks.hdr:PARTLABEL=boot,discard cryptkey=rootfs:/etc/k.key",
+        );
+        assert!(p3.luks_mappings[0].allow_discards);
+        assert_eq!(
+            p3.luks_mappings[0].header,
+            Some(LuksHeaderSource::DeviceFile {
+                device: RootSpec::PartLabel("boot".to_string()),
+                fstype: None,
+                path: "/boot/luks.hdr".to_string(),
+            })
+        );
+        assert_eq!(
+            p3.luks_mappings[0].keyfiles,
+            vec![LuksKeyfileSpec {
+                source: KeyfileSource::Initramfs {
+                    path: "/etc/k.key".to_string()
+                },
+                offset: 0,
+                size: None,
+            }]
+        );
+
+        let p4 = parse_cmdline(
+            "cryptdevice=/dev/vda2:cryptroot cryptkey=/dev/vda1:ext4:/secret.key cryptkey=/dev/vda3:512:32 cryptheader=PARTLABEL=hdrpart",
+        );
+        assert_eq!(
+            p4.luks_mappings[0].header,
+            Some(LuksHeaderSource::PathOrDevice(RootSpec::PartLabel(
+                "hdrpart".to_string()
+            )))
+        );
+        assert_eq!(
+            p4.luks_mappings[0].keyfiles,
+            vec![
+                LuksKeyfileSpec {
+                    source: KeyfileSource::DeviceFile {
+                        device: RootSpec::Path("/dev/vda1".to_string()),
+                        fstype: Some("ext4".to_string()),
+                        path: "/secret.key".to_string(),
+                    },
+                    offset: 0,
+                    size: None,
+                },
+                LuksKeyfileSpec {
+                    source: KeyfileSource::RawDevice {
+                        device: RootSpec::Path("/dev/vda3".to_string()),
+                    },
+                    offset: 512,
+                    size: Some(32),
+                },
+            ]
+        );
+        assert!(p4.module_params.is_empty());
     }
 
     #[test]

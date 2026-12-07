@@ -21,7 +21,7 @@ The workspace consists of three crates:
   - Resolves `modules.dep` hard dependencies and `modules.softdep` pre/post dependencies, loading uncompressed `.ko` modules via `finit_module(2)`.
   - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `swap`/`swsuspend`, `crypto_LUKS` LUKS2, `LVM2_member`, `linux_raid_member`, `zfs_member`, plus GPT & MBR partition tables and Discoverable Partitions Spec GPT root autodiscovery) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, `gpt-auto`, or `ZFS=`, and triggers hibernation resume via `resume=` / `resume_offset=`.
   - Assembles software RAID arrays (`md` v1.x via kernel `md` ioctls) and LVM2 volume groups/logical volumes (`linear` and `striped` targets via `/dev/mapper/control`), and imports/mounts ZFS pools and datasets (`zpool`/`zfs`).
-  - Unlocks LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) with coordinated, cancellable prompts across PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*` (with silent credential pre-checking before prompting for PIN/touch and `CTAPHID_CANCEL` support), local console passphrase, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
+  - Unlocks LUKS1 and LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2-HMAC-{SHA1,SHA256,SHA512}`, `AES-XTS`, `AES-CBC` plain/plain64/ESSIV, LUKS1 AF-merge) with keyfiles (`rd.luks.key=`, `cryptkey=`), detached LUKS headers (`header=`, `rd.luks.header=`, `cryptheader=`), and coordinated, cancellable prompts across Clevis Tang (NBDE) bindings over HTTP/1.1 (`ECDH-ES` + `ECMR` + `A128GCM`/`A256GCM` via LUKS2 tokens or LUKS1 LUKSMeta), PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*` (with silent credential pre-checking before prompting for PIN/touch and `CTAPHID_CANCEL` support), local console passphrase, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
   - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`), including signed root hashes (`dm-verity-sig` / `root_hash_sig_key_desc` loaded into the kernel keyring via `add_key`), and supports A/B slot selection (`PARTLABEL=root_a`/`root_b`, `verity_a`/`verity_b`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
 - **`rooster-gen`**: Host CLI (`rooster`) to build and inspect initramfs images:
@@ -52,9 +52,10 @@ By default, `rooster-init` compiles with all optional subsystems enabled. You ca
 
 | Feature | Implies | Description |
 | --- | --- | --- |
-| `luks2` | — | LUKS2 / `dm-crypt` volume unlocking (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`) |
+| `luks2` | — | LUKS1/LUKS2 / `dm-crypt` volume unlocking (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, `AES-CBC`, keyfiles, detached headers) |
 | `tpm2` | `luks2` | TPM2.0 (`systemd-tpm2`) auto-unlock over `/dev/tpmrm0` |
 | `fido2` | `luks2` | FIDO2 (`systemd-fido2`) CTAP2/CTAPHID unlock over `/dev/hidraw*` |
+| `clevis` | `net`, `luks2` | Clevis Tang (NBDE) auto-unlock for LUKS1 (LUKSMeta) and LUKS2 tokens |
 | `net` | — | Early IPv4 / DHCPv4 network bring-up (`ip=`, `rd.neednet=`) |
 | `ssh` | `net`, `luks2` | Initramfs SSH-2.0 server for remote LUKS2 passphrase unlock |
 | `verity` | — | `dm-verity` verified read-only rootfs mounting |
@@ -108,6 +109,7 @@ rooster build \
   --enable-lvm \
   --enable-mdraid \
   --enable-zfs \
+  --enable-clevis \
   --add-firmware "rtl_nic/*" \
   --debug
 ```
@@ -138,6 +140,9 @@ enable = false
 # cachefile = "/etc/zfs/zpool.cache"
 # hostid = "/etc/hostid"
 force_import = false
+
+[clevis]
+enable = false
 
 [network]
 enable = true
@@ -215,12 +220,17 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 | `rooster.debug` / `rd.debug` | Enable verbose debug logging to `/dev/kmsg` |
 | `module_blacklist=<a,b>` / `rd.driver.blacklist=<a,b>` | Comma-separated list of modules not to load |
 | `<mod>.<param>=<val>` | Module parameters passed to `finit_module(2)` |
-| `rd.luks.name=<spec>=<name>` | Unlock LUKS2 device (`<uuid>`, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, or path) as `/dev/mapper/<name>` |
-| `rd.luks.uuid=<uuid>` | Unlock LUKS2 device by UUID as `/dev/mapper/luks-<uuid>` |
-| `rd.luks.options=[<uuid>=]<opts>` | Comma-separated LUKS2 dm-crypt options (`discard`/`allow-discards`, `no-read-workqueue`, `no-write-workqueue`) |
-| `cryptdevice=<spec>:<name>[:<opts>]` | Unlock LUKS2 device as `/dev/mapper/<name>` with optional comma-separated dm-crypt options |
+| `rd.luks.name=<spec>=<name>` | Unlock LUKS1/LUKS2 device (`<uuid>`, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, or path) as `/dev/mapper/<name>` |
+| `rd.luks.uuid=<uuid>` | Unlock LUKS1/LUKS2 device by UUID as `/dev/mapper/luks-<uuid>` |
+| `rd.luks.options=[<uuid>=]<opts>` | Comma-separated LUKS1/LUKS2 dm-crypt options (`discard`/`allow-discards`, `no-read-workqueue`, `no-write-workqueue`, `header=<spec>`, `keyfile-offset=<bytes>`, `keyfile-size=<bytes>`) |
+| `rd.luks.key=<path>[:<dev>[:<luksdev>]]` | Unlock LUKS1/LUKS2 volume using a keyfile in the initramfs or on an external filesystem (`<dev>`) |
+| `rd.luks.header=[<uuid>=]<spec>` | Detached LUKS1/LUKS2 header (`<path>`, `rootfs:<path>`, `<path>:<dev>`, `<dev>:<fstype>:<path>`, or block device spec) |
+| `cryptdevice=<spec>:<name>[:<opts>]` | Unlock LUKS1/LUKS2 device as `/dev/mapper/<name>` with optional comma-separated dm-crypt options |
+| `cryptkey=rootfs:<path>` / `<dev>:<fstype>:<path>` / `<dev>:<offset>:<size>` | Unlock LUKS1/LUKS2 volume from an initramfs file, external filesystem file, or raw block-device slice |
+| `cryptheader=<spec>` | Detached LUKS1/LUKS2 header applied to configured mappings |
 | `rd.luks.tpm2=0\|1` | Enable (default `1`) or disable (`0`) TPM2 auto-unlock for LUKS2 `systemd-tpm2` tokens |
 | `rd.luks.fido2=0\|1` | Enable (default `1`) or disable (`0`) FIDO2 unlock for LUKS2 `systemd-fido2` tokens |
+| `rd.luks.clevis=0\|1` | Enable (default `1`) or disable (`0`) Clevis Tang (NBDE) auto-unlock for LUKS1/LUKS2 bindings |
 | `selinux=0\|1` | Enable (default `1`) or disable (`0`) SELinux first-boot relabeling check |
 | `autorelabel` / `autorelabel=0\|1` | Force or suppress first-boot SELinux `setfiles` relabeling regardless of `/.autorelabel` |
 | `rd.selinux.relabel=0\|1` / `rooster.selinux.relabel=0\|1` | Alias for `autorelabel` to force or suppress first-boot SELinux relabeling |
@@ -269,6 +279,7 @@ cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
 cargo build --release -p rooster-gen
 ./tests/qemu-boot.sh
 ./tests/qemu-luks2.sh
+./tests/qemu-luks-ext.sh
 ./tests/qemu-tpm2.sh
 ./tests/qemu-selinux.sh
 ./tests/qemu-ssh.sh
@@ -290,6 +301,6 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**First-boot SELinux relabeling**~~ *(implemented)*: Running `setfiles` on first boot when `/.autorelabel` or `autorelabel` is active, remounting `ro` rootfs temporarily `rw` and removing `/.autorelabel` on success.
 - ~~**Additional storage, firmware & module formats**~~ *(implemented)*: Firmware bundling (`/lib/firmware` from `.modinfo` and explicit/glob configs), `.ko.xz` module decompression, pure-Rust LVM2 & software RAID (`md`) assembly, and ZFS pool import/root mounting (`root=ZFS=...`).
 - ~~**Coordinated prompts, smoother FIDO2 boot, GPT autodiscovery & hibernation resume**~~ *(implemented)*: Silent CTAP2 FIDO2 credential pre-checking before PIN/touch prompts, concurrent cancellable unlock prompts across TPM2/FIDO2/console/SSH (including `CTAPHID_CANCEL`), Discoverable Partitions Spec GPT root autodiscovery (`root=gpt-auto`), and hibernation resume (`resume=`, `resume_offset=`, `noresume`).
-- **LUKS1, keyfiles, detached headers & Clevis bindings**: Support legacy LUKS1 volumes, keyfile-based unlocking (`rd.luks.key=`), detached LUKS headers, and Clevis-style (e.g., Tang/NBDE) automatic unlock bindings.
+- ~~**LUKS1, keyfiles, detached headers & Clevis bindings**~~ *(implemented)*: Legacy LUKS1 volume unlocking (`PBKDF2-HMAC-{SHA1,SHA256,SHA512}`, `AES-XTS`, `AES-CBC` plain/plain64/ESSIV), keyfile-based unlocking (`rd.luks.key=`, `cryptkey=`, `keyfile-offset=`, `keyfile-size=`), detached LUKS1/LUKS2 headers (`header=`, `rd.luks.header=`, `cryptheader=`), and pure-Rust Clevis Tang (NBDE) automatic unlock bindings (`ECDH-ES` + `ECMR` + `A128GCM`/`A256GCM`) across LUKS2 tokens and LUKS1 LUKSMeta.
 - **Remote SSH unlock for native encrypted ZFS roots**: Wire the initramfs SSH-2.0 unlock server into `zfs load-key` so encrypted ZFS root datasets can be unlocked remotely over SSH in addition to local passphrases and bundled keyfiles.
 - **Image file reading & unpacking commands**: Extend the `rooster` CLI beyond `inspect` / `--list` with built-in subcommands to read (`cat`) individual files from and unpack/extract initramfs images.

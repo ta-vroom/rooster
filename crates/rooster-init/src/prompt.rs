@@ -1,3 +1,5 @@
+#[cfg(feature = "clevis")]
+use crate::clevis;
 #[cfg(feature = "fido2")]
 use crate::fido2::{self, Fido2UnlockResult, PrecheckResult};
 use crate::log::Logger;
@@ -14,6 +16,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rooster_common::cmdline::LuksMapping;
 use std::fs::{self as stdfs, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(feature = "clevis")]
+use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 #[cfg(feature = "tpm2")]
@@ -288,8 +292,8 @@ fn find_tpm2_device(timeout: Duration) -> Option<PathBuf> {
 
 #[cfg(any(feature = "tpm2", feature = "fido2"))]
 fn try_unlock_with_secret(
-    dev_file: &mut stdfs::File,
-    header: &luks2::Luks2Header,
+    header_file: &mut stdfs::File,
+    header: &luks2::LuksHeader,
     mapping_name: &str,
     token_desc: &str,
     token_keyslots: &[String],
@@ -303,24 +307,27 @@ fn try_unlock_with_secret(
         Some(token_keyslots)
     };
 
-    match luks2::unlock_luks2_with_keyslots(dev_file, header, b64_pass.as_bytes(), keyslots) {
+    match luks2::unlock_luks_with_keyslots(header_file, header, b64_pass.as_bytes(), keyslots) {
         Ok(Some(vol)) => {
             logger.info(&format!(
-                "unlocked LUKS2 volume {mapping_name} via {token_desc}"
+                "unlocked LUKS{} volume {mapping_name} via {token_desc}",
+                header.version()
             ));
             return Some(vol);
         }
         Ok(None) => {
             if let Ok(Some(vol)) =
-                luks2::unlock_luks2_with_keyslots(dev_file, header, secret, keyslots)
+                luks2::unlock_luks_with_keyslots(header_file, header, secret, keyslots)
             {
                 logger.info(&format!(
-                    "unlocked LUKS2 volume {mapping_name} via {token_desc}"
+                    "unlocked LUKS{} volume {mapping_name} via {token_desc}",
+                    header.version()
                 ));
                 return Some(vol);
             }
             logger.warn(&format!(
-                "{token_desc} secret did not match LUKS2 keyslots for {mapping_name}"
+                "{token_desc} secret did not match LUKS{} keyslots for {mapping_name}",
+                header.version()
             ));
         }
         Err(e) => {
@@ -335,12 +342,16 @@ fn try_unlock_with_secret(
 
 #[allow(clippy::too_many_arguments)]
 pub fn coordinate_luks_unlock(
-    dev_path: &Path,
-    header: &luks2::Luks2Header,
+    data_dev_path: &Path,
+    header_path: &Path,
+    header: &luks2::LuksHeader,
     mapping: &LuksMapping,
     vol_idx: usize,
+    preloaded_keyfiles: &[Zeroizing<Vec<u8>>],
     enable_tpm2: bool,
     enable_fido2: bool,
+    enable_clevis: bool,
+    network_available: bool,
     #[cfg(feature = "ssh")] ssh_server: Option<&SshUnlockServer>,
     loader: &mut ModuleLoader<KernelBackend>,
     logger: &Logger,
@@ -351,20 +362,58 @@ pub fn coordinate_luks_unlock(
     let _ = enable_tpm2;
     #[cfg(not(feature = "fido2"))]
     let _ = enable_fido2;
+    #[cfg(not(feature = "clevis"))]
+    let _ = (enable_clevis, network_available);
     #[cfg(not(any(feature = "tpm2", feature = "fido2")))]
     let _ = loader;
 
-    // Phase 1: Silent non-interactive TPM2 auto-unlock.
+    // Phase 0: Silent keyfile unlocking.
+    if !preloaded_keyfiles.is_empty() {
+        let mut hdr_file = stdfs::File::open(header_path)?;
+        for (idx, kf) in preloaded_keyfiles.iter().enumerate() {
+            match luks2::unlock_luks(&mut hdr_file, header, kf.as_slice()) {
+                Ok(Some(vol)) => {
+                    logger.info(&format!(
+                        "unlocked LUKS{} volume {} via keyfile #{}",
+                        header.version(),
+                        mapping.name,
+                        idx + 1
+                    ));
+                    return Ok(Some(vol));
+                }
+                Ok(None) => {
+                    logger.warn(&format!(
+                        "keyfile #{} did not match LUKS{} keyslots for {}",
+                        idx + 1,
+                        header.version(),
+                        mapping.name
+                    ));
+                }
+                Err(e) => {
+                    logger.warn(&format!(
+                        "keyfile #{} unlock error for {}: {e}",
+                        idx + 1,
+                        mapping.name
+                    ));
+                }
+            }
+        }
+    }
+
+    // Phase 1: Silent non-interactive TPM2 auto-unlock (LUKS2 only).
     #[cfg(feature = "tpm2")]
     let (tpm_dev, tpm2_pin_tokens) = if enable_tpm2 {
-        let tokens = header.tpm2_tokens();
+        let tokens = match header {
+            luks2::LuksHeader::V2(h2) => h2.tpm2_tokens(),
+            luks2::LuksHeader::V1(_) => Vec::new(),
+        };
         if tokens.is_empty() {
             (None, Vec::new())
         } else {
             load_tpm2_modules(loader, logger);
             let dev = find_tpm2_device(Duration::from_secs(2));
             if let Some(ref tpm_path) = dev {
-                let mut dev_file = stdfs::File::open(dev_path)?;
+                let mut hdr_file = stdfs::File::open(header_path)?;
                 let mut pin_tokens = Vec::new();
                 for token in tokens {
                     if token.pin {
@@ -375,7 +424,7 @@ pub fn coordinate_luks_unlock(
                         Ok(secret) => {
                             let desc = format!("TPM2 token {}", token.id);
                             if let Some(vol) = try_unlock_with_secret(
-                                &mut dev_file,
+                                &mut hdr_file,
                                 header,
                                 &mapping.name,
                                 &desc,
@@ -407,10 +456,75 @@ pub fn coordinate_luks_unlock(
         (None, Vec::new())
     };
 
-    // Phase 2: FIDO2 credential pre-check and candidate partitioning.
+    // Phase 1b: Silent Clevis Tang (NBDE) auto-unlock (LUKS1 LUKSMeta + LUKS2 tokens).
+    #[cfg(feature = "clevis")]
+    if enable_clevis {
+        let mut hdr_file = stdfs::File::open(header_path)?;
+        let clevis_tokens = header.clevis_tokens(&mut hdr_file);
+        if !clevis_tokens.is_empty() {
+            if !network_available {
+                logger.warn(&format!(
+                    "Clevis token present for {} but early network is not configured",
+                    mapping.name
+                ));
+            } else {
+                for token in clevis_tokens {
+                    match clevis::recover_clevis_passphrase(&token) {
+                        Ok(secret) => {
+                            let keyslots = if token.keyslots.is_empty() {
+                                None
+                            } else {
+                                Some(token.keyslots.as_slice())
+                            };
+                            let _ = hdr_file.seek(SeekFrom::Start(0));
+                            match luks2::unlock_luks_with_keyslots(
+                                &mut hdr_file,
+                                header,
+                                secret.as_slice(),
+                                keyslots,
+                            ) {
+                                Ok(Some(vol)) => {
+                                    logger.info(&format!(
+                                        "unlocked LUKS{} volume {} via Clevis token {}",
+                                        header.version(),
+                                        mapping.name,
+                                        token.id
+                                    ));
+                                    return Ok(Some(vol));
+                                }
+                                Ok(None) => {
+                                    logger.warn(&format!(
+                                        "Clevis token {} secret did not match keyslots for {}",
+                                        token.id, mapping.name
+                                    ));
+                                }
+                                Err(e) => {
+                                    logger.warn(&format!(
+                                        "Clevis token {} unlock error for {}: {e}",
+                                        token.id, mapping.name
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            logger.warn(&format!(
+                                "Clevis recovery for {} (token {}) failed: {e}",
+                                mapping.name, token.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: FIDO2 credential pre-check and candidate partitioning (LUKS2 only).
     #[cfg(feature = "fido2")]
     let (fido2_touch_only, fido2_pin_required) = if enable_fido2 {
-        let tokens = header.fido2_tokens();
+        let tokens = match header {
+            luks2::LuksHeader::V2(h2) => h2.fido2_tokens(),
+            luks2::LuksHeader::V1(_) => Vec::new(),
+        };
         if tokens.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -485,7 +599,7 @@ pub fn coordinate_luks_unlock(
     let prompt_str = format!(
         "Enter passphrase for {} ({}): ",
         mapping.name,
-        dev_path.display()
+        data_dev_path.display()
     );
 
     #[cfg(feature = "ssh")]
@@ -507,10 +621,13 @@ pub fn coordinate_luks_unlock(
             let prompt_ssh = prompt_str.clone();
             s.spawn(move || {
                 srv.set_active_volume(vol_idx, prompt_ssh);
-                let mut dev_file = match stdfs::File::open(dev_path) {
+                let mut hdr_file = match stdfs::File::open(header_path) {
                     Ok(f) => f,
                     Err(e) => {
-                        logger.warn(&format!("SSH worker failed to open {}: {e}", dev_path.display()));
+                        logger.warn(&format!(
+                            "SSH worker failed to open {}: {e}",
+                            header_path.display()
+                        ));
                         srv.clear_active_volume();
                         return;
                     }
@@ -526,7 +643,7 @@ pub fn coordinate_luks_unlock(
                         continue;
                     }
                     attempts += 1;
-                    match luks2::unlock_luks2(&mut dev_file, header, attempt.passphrase.as_bytes()) {
+                    match luks2::unlock_luks(&mut hdr_file, header, attempt.passphrase.as_bytes()) {
                         Ok(Some(vol)) => {
                             let _ = attempt.responder.send(UnlockOutcome::Unlocked);
                             cancel_ssh.cancel();
@@ -587,10 +704,10 @@ pub fn coordinate_luks_unlock(
                         &mut touch_cb,
                     ) {
                         Ok(Fido2UnlockResult::Unlocked(secret)) => {
-                            if let Ok(mut dev_file) = stdfs::File::open(dev_path) {
+                            if let Ok(mut hdr_file) = stdfs::File::open(header_path) {
                                 let desc = format!("FIDO2 token {}", token.id);
                                 if let Some(vol) = try_unlock_with_secret(
-                                    &mut dev_file,
+                                    &mut hdr_file,
                                     header,
                                     &mapping.name,
                                     &desc,
@@ -645,10 +762,10 @@ pub fn coordinate_luks_unlock(
                             }
                             match tpm2::unseal_token(tpm_path, token, Some(pin.as_bytes())) {
                                 Ok(secret) => {
-                                    if let Ok(mut dev_file) = stdfs::File::open(dev_path) {
+                                    if let Ok(mut hdr_file) = stdfs::File::open(header_path) {
                                         let desc = format!("TPM2 token {}", token.id);
                                         if let Some(vol) = try_unlock_with_secret(
-                                            &mut dev_file,
+                                            &mut hdr_file,
                                             header,
                                             &mapping.name,
                                             &desc,
@@ -727,10 +844,10 @@ pub fn coordinate_luks_unlock(
                                 &mut touch_cb,
                             ) {
                                 Ok(Fido2UnlockResult::Unlocked(secret)) => {
-                                    if let Ok(mut dev_file) = stdfs::File::open(dev_path) {
+                                    if let Ok(mut hdr_file) = stdfs::File::open(header_path) {
                                         let desc = format!("FIDO2 token {}", token.id);
                                         if let Some(vol) = try_unlock_with_secret(
-                                            &mut dev_file,
+                                            &mut hdr_file,
                                             header,
                                             &mapping.name,
                                             &desc,
@@ -775,7 +892,7 @@ pub fn coordinate_luks_unlock(
                 format!(
                     "Enter passphrase for {} ({}) or touch FIDO2 key: ",
                     mapping.name,
-                    dev_path.display()
+                    data_dev_path.display()
                 )
             } else {
                 prompt_str.clone()
@@ -802,14 +919,17 @@ pub fn coordinate_luks_unlock(
                     }
                     Ok(PromptInput::Line(pass)) => {
                         attempts += 1;
-                        let mut dev_file = match stdfs::File::open(dev_path) {
+                        let mut hdr_file = match stdfs::File::open(header_path) {
                             Ok(f) => f,
                             Err(e) => {
-                                logger.warn(&format!("failed to open {}: {e}", dev_path.display()));
+                                logger.warn(&format!(
+                                    "failed to open {}: {e}",
+                                    header_path.display()
+                                ));
                                 break;
                             }
                         };
-                        match luks2::unlock_luks2(&mut dev_file, header, pass.as_bytes()) {
+                        match luks2::unlock_luks(&mut hdr_file, header, pass.as_bytes()) {
                             Ok(Some(vol)) => {
                                 cancel.cancel();
                                 let _ = tx.send(vol);

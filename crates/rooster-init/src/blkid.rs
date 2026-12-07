@@ -399,16 +399,23 @@ pub fn probe_filesystem_with_opts<R: Read + Seek>(
 
     // 1. Check offset 0x00 (LUKS2, XFS, Squashfs, dm-verity) from head
     if let Some(sec0) = head.get(0..512) {
-        // LUKS2: magic "LUKS\xba\xbe" at 0x00, version 2 (BE) at 0x06,
-        // label at 0x18 (48 bytes), uuid at 0xA8 (40 bytes)
-        if &sec0[0..6] == b"LUKS\xba\xbe" && u16::from_be_bytes([sec0[6], sec0[7]]) == 2 {
-            let label = parse_c_str(&sec0[24..72]);
-            let uuid = parse_c_str(&sec0[168..208]);
-            return Ok(Some(FsInfo {
-                fs_type: "crypto_LUKS",
-                uuid,
-                label,
-            }));
+        // LUKS1 / LUKS2: magic "LUKS\xba\xbe" at 0x00, version (BE) at 0x06,
+        // LUKS2 label at 0x18 (48 bytes), LUKS1/LUKS2 uuid at 0xA8 (40 bytes)
+        if &sec0[0..6] == b"LUKS\xba\xbe" {
+            let version = u16::from_be_bytes([sec0[6], sec0[7]]);
+            if version == 1 || version == 2 {
+                let label = if version == 2 {
+                    parse_c_str(&sec0[24..72])
+                } else {
+                    None
+                };
+                let uuid = parse_c_str(&sec0[168..208]);
+                return Ok(Some(FsInfo {
+                    fs_type: "crypto_LUKS",
+                    uuid,
+                    label,
+                }));
+            }
         }
         // XFS: "XFSB" at 0x00, UUID at 0x20, label at 0x6C (12 bytes)
         if &sec0[0..4] == b"XFSB" {
@@ -1253,6 +1260,25 @@ mod tests {
             &probe,
             &RootSpec::Uuid("AAAAAAAABBBB4CCC8DDDEEEEEEEEEEEE".into())
         ));
+    }
+
+    #[test]
+    fn probes_luks1_header_and_matches_uuid() {
+        let mut luks1 = vec![0u8; 4096];
+        luks1[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        luks1[6..8].copy_from_slice(&1u16.to_be_bytes());
+        luks1[8..11].copy_from_slice(b"aes");
+        luks1[40..56].copy_from_slice(b"cbc-essiv:sha256");
+        luks1[72..78].copy_from_slice(b"sha256");
+        luks1[168..204].copy_from_slice(b"11111111-2222-4333-8444-555555555555");
+
+        let info = probe_filesystem(&mut Cursor::new(luks1)).unwrap().unwrap();
+        assert_eq!(info.fs_type, "crypto_LUKS");
+        assert_eq!(
+            info.uuid.as_deref(),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+        assert_eq!(info.label, None);
     }
 
     #[test]
