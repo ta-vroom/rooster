@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256, Sha384};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -1301,6 +1302,7 @@ pub struct SshUnlockServer {
     local_addr: SocketAddr,
     state: Arc<(Mutex<UnlockPromptState>, Condvar)>,
     shutdown: Arc<AtomicBool>,
+    wakeup_fd: Arc<OwnedFd>,
     attempt_rx: Mutex<mpsc::Receiver<PassphraseAttempt>>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -1315,6 +1317,12 @@ impl SshUnlockServer {
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
+
+        let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw_efd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wakeup_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_efd) });
 
         logger.info(&format!(
             "SSH unlock server listening on {} (host key {})",
@@ -1350,33 +1358,64 @@ impl SshUnlockServer {
         let logger = Arc::new(logger);
         let state_bg = Arc::clone(&state);
         let shutdown_bg = Arc::clone(&shutdown);
+        let wakeup_bg = Arc::clone(&wakeup_fd);
 
         let accept_thread = thread::spawn(move || {
             let mut client_handles: Vec<JoinHandle<()>> = Vec::new();
+            let mut pfds = [
+                libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wakeup_bg.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
             while !shutdown_bg.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, peer)) => {
-                        let ak = Arc::clone(&auth_keys);
-                        let hk = Arc::clone(&host_key);
-                        let st = Arc::clone(&state_bg);
-                        let sd = Arc::clone(&shutdown_bg);
-                        let tx = attempt_tx.clone();
-                        let log = Arc::clone(&logger);
-                        client_handles.push(thread::spawn(move || {
-                            if let Err(e) =
-                                handle_ssh_client(stream, peer, &ak, &hk, &st, &sd, &tx, &log)
-                            {
-                                log.debug(&format!("SSH client {peer} ended: {e}"));
-                            }
-                        }));
+                loop {
+                    match listener.accept() {
+                        Ok((stream, peer)) => {
+                            let ak = Arc::clone(&auth_keys);
+                            let hk = Arc::clone(&host_key);
+                            let st = Arc::clone(&state_bg);
+                            let sd = Arc::clone(&shutdown_bg);
+                            let tx = attempt_tx.clone();
+                            let log = Arc::clone(&logger);
+                            client_handles.push(thread::spawn(move || {
+                                if let Err(e) =
+                                    handle_ssh_client(stream, peer, &ak, &hk, &st, &sd, &tx, &log)
+                                {
+                                    log.debug(&format!("SSH client {peer} ended: {e}"));
+                                }
+                            }));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            logger.warn(&format!("SSH accept error: {e}"));
+                            thread::sleep(Duration::from_millis(100));
+                            break;
+                        }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(50));
+                }
+                if shutdown_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                pfds[0].revents = 0;
+                pfds[1].revents = 0;
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
                     }
-                    Err(e) => {
-                        logger.warn(&format!("SSH accept error: {e}"));
-                        thread::sleep(Duration::from_millis(100));
-                    }
+                    logger.warn(&format!("SSH poll error: {err}"));
+                    break;
+                }
+                if (pfds[1].revents & libc::POLLIN) != 0 {
+                    break;
                 }
             }
             for h in client_handles {
@@ -1388,6 +1427,7 @@ impl SshUnlockServer {
             local_addr,
             state,
             shutdown,
+            wakeup_fd,
             attempt_rx: Mutex::new(attempt_rx),
             accept_thread: Some(accept_thread),
         })
@@ -1424,6 +1464,8 @@ impl SshUnlockServer {
 
     pub fn finish_and_shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let val = 1u64.to_ne_bytes();
+        let _ = unsafe { libc::write(self.wakeup_fd.as_raw_fd(), val.as_ptr().cast(), val.len()) };
         {
             let (lock, cv) = &*self.state;
             let mut st = lock.lock().unwrap();
