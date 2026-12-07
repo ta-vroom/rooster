@@ -1177,12 +1177,74 @@ fn merge_verity_options(config_opts: &[String], cmdline_opts: &[String]) -> Vec<
 
 #[cfg(feature = "verity")]
 #[allow(clippy::too_many_arguments)]
+fn discover_gpt_verity_sig_for_hash(
+    hash_probe: &DeviceProbe,
+    data_probe: &DeviceProbe,
+    root_hash: &str,
+    probe_opts: ProbeOpts,
+    params: &BootParams,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<Option<verity::VerityRootHashSig>> {
+    let Some(sig_guid) = blkid::native_gpt_root_verity_sig_type_guid() else {
+        return Ok(None);
+    };
+    let Some(parent_disk) = hash_probe
+        .dev_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(blkid::find_parent_disk_name)
+        .or_else(|| {
+            data_probe
+                .dev_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(blkid::find_parent_disk_name)
+        })
+    else {
+        return Ok(None);
+    };
+    let Ok(parts) = blkid::probe_disk_gpt_partitions(&parent_disk) else {
+        return Ok(None);
+    };
+    let sig_parts = verity::filter_auto_gpt_partitions(&parts, sig_guid);
+    for sig_part in sig_parts {
+        let spec = blkid::part_spec_for_sibling(&parent_disk, sig_part);
+        let Some(sig_probe) =
+            discover_block_device(&spec, probe_opts, params, loader, listener, timeout, logger)
+        else {
+            continue;
+        };
+        match verity::read_verity_sig_partition(&sig_probe.dev_path) {
+            Ok(data) if data.root_hash == root_hash => {
+                logger.info(&format!(
+                    "discovered GPT verity-sig partition {} matching root hash",
+                    sig_probe.dev_path.display()
+                ));
+                return Ok(Some(verity::VerityRootHashSig::Pkcs7(data.signature)));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                logger.warn(&format!(
+                    "ignoring unreadable GPT verity-sig partition {}: {e}",
+                    sig_probe.dev_path.display()
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "verity")]
+#[allow(clippy::too_many_arguments)]
 fn activate_verity_and_mount(
     verity_name: &str,
     data_spec: &RootSpec,
     hash_spec: &RootSpec,
     root_hash_raw: &str,
-    root_hash_sig_spec: Option<&str>,
+    root_hash_sig: Option<&verity::VerityRootHashSig>,
     hash_offset: u64,
     verity_options: &[String],
     probe_opts: ProbeOpts,
@@ -1252,13 +1314,32 @@ fn activate_verity_and_mount(
     load_dm_verity_modules(&sb.algorithm, loader, logger);
     wait_for_dm_control()?;
 
-    let (key_desc, added_key_id) = if let Some(sig_spec) = root_hash_sig_spec {
-        let sig = verity::resolve_root_hash_sig(sig_spec)?;
-        let (desc, key_id) = verity::load_verity_sig_key(verity_name, &sig)?;
+    let (key_desc, added_key_id) = if let Some(sig) = root_hash_sig {
+        let (desc, key_id) = verity::load_verity_sig_key(verity_name, sig)?;
         logger.debug(&format!(
             "prepared dm-verity root hash signature key '{desc}' (temporary_id={key_id:?})"
         ));
         (Some(desc), key_id)
+    } else if params.gpt_auto {
+        if let Some(sig) = discover_gpt_verity_sig_for_hash(
+            &hash_probe,
+            &data_probe,
+            &root_hash,
+            probe_opts,
+            params,
+            loader,
+            listener,
+            timeout,
+            logger,
+        )? {
+            let (desc, key_id) = verity::load_verity_sig_key(verity_name, &sig)?;
+            logger.debug(&format!(
+                "prepared dm-verity root hash signature key '{desc}' from GPT verity-sig partition (temporary_id={key_id:?})"
+            ));
+            (Some(desc), key_id)
+        } else {
+            (None, None)
+        }
     } else {
         (None, None)
     };
@@ -1317,6 +1398,150 @@ fn activate_verity_and_mount(
 }
 
 #[cfg(feature = "verity")]
+struct GptAutoVerityTarget {
+    data_spec: RootSpec,
+    hash_spec: RootSpec,
+    root_hash: String,
+    sig: verity::VerityRootHashSig,
+}
+
+#[cfg(feature = "verity")]
+#[allow(clippy::too_many_arguments)]
+fn discover_gpt_auto_verity(
+    root_probe: &DeviceProbe,
+    probe_opts: ProbeOpts,
+    params: &BootParams,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<Option<GptAutoVerityTarget>> {
+    let Some(root_part_uuid) = root_probe.part_uuid.as_deref() else {
+        return Ok(None);
+    };
+    let (Some(verity_guid), Some(sig_guid)) = (
+        blkid::native_gpt_root_verity_type_guid(),
+        blkid::native_gpt_root_verity_sig_type_guid(),
+    ) else {
+        return Ok(None);
+    };
+    let Some(parent_disk) = root_probe
+        .dev_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(blkid::find_parent_disk_name)
+    else {
+        return Ok(None);
+    };
+    let parts = blkid::probe_disk_gpt_partitions(&parent_disk)?;
+    let verities = verity::filter_auto_gpt_partitions(&parts, verity_guid);
+    let sig_parts = verity::filter_auto_gpt_partitions(&parts, sig_guid);
+    if verities.is_empty() || sig_parts.is_empty() {
+        return Ok(None);
+    }
+
+    let mut sig_entries = Vec::new();
+    let mut last_sig_err: Option<io::Error> = None;
+    for sig_part in sig_parts {
+        let spec = blkid::part_spec_for_sibling(&parent_disk, sig_part);
+        let Some(sig_probe) =
+            discover_block_device(&spec, probe_opts, params, loader, listener, timeout, logger)
+        else {
+            last_sig_err = Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for GPT verity-sig partition {}",
+                    sig_part.part_num
+                ),
+            ));
+            continue;
+        };
+        match verity::read_verity_sig_partition(&sig_probe.dev_path) {
+            Ok(data) => sig_entries.push((sig_part, data)),
+            Err(e) => {
+                logger.warn(&format!(
+                    "failed to parse GPT verity-sig partition {}: {e}",
+                    sig_probe.dev_path.display()
+                ));
+                last_sig_err = Some(e);
+            }
+        }
+    }
+
+    if sig_entries.is_empty() {
+        return Err(last_sig_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "failed to read GPT verity-sig partition",
+            )
+        }));
+    }
+
+    let Some((verity_part, sig_data)) =
+        verity::select_gpt_auto_verity_triplet(root_part_uuid, &parts, verity_guid, &sig_entries)?
+    else {
+        return Ok(None);
+    };
+
+    let hash_spec = blkid::part_spec_for_sibling(&parent_disk, verity_part);
+    logger.info(&format!(
+        "discovered GPT verity + verity-sig partitions for {} (verity part={})",
+        root_probe.dev_path.display(),
+        verity_part.part_num
+    ));
+
+    Ok(Some(GptAutoVerityTarget {
+        data_spec: RootSpec::Path(root_probe.dev_path.to_string_lossy().into_owned()),
+        hash_spec,
+        root_hash: sig_data.root_hash,
+        sig: verity::VerityRootHashSig::Pkcs7(sig_data.signature),
+    }))
+}
+
+#[cfg(feature = "verity")]
+#[allow(clippy::too_many_arguments)]
+fn mount_gpt_auto_verity_root(
+    target: &GptAutoVerityTarget,
+    params: &BootParams,
+    config: &InitConfig,
+    probe_opts: ProbeOpts,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<libc::c_ulong> {
+    let verity_name = params.verity.name.as_deref().unwrap_or(&config.verity.name);
+    let root_hash_sig_spec = params
+        .verity
+        .root_hash_sig
+        .clone()
+        .or_else(|| config.verity.root_hash_sig.clone());
+    let sig = match root_hash_sig_spec.as_deref() {
+        Some(spec) => verity::resolve_root_hash_sig(spec)?,
+        None => target.sig.clone(),
+    };
+    let verity_options = merge_verity_options(&config.verity.options, &params.verity.options);
+    let (mapper_path, flags) = activate_verity_and_mount(
+        verity_name,
+        &target.data_spec,
+        &target.hash_spec,
+        &target.root_hash,
+        Some(&sig),
+        0,
+        &verity_options,
+        probe_opts,
+        params,
+        loader,
+        listener,
+        timeout,
+        logger,
+    )?;
+
+    write_runtime_marker(&mapper_path);
+    Ok(flags)
+}
+
+#[cfg(feature = "verity")]
 #[allow(clippy::too_many_arguments)]
 fn mount_single_verity_root(
     root_hash: &str,
@@ -1329,8 +1554,9 @@ fn mount_single_verity_root(
     logger: &Logger,
 ) -> io::Result<libc::c_ulong> {
     let verity_name = params.verity.name.as_deref().unwrap_or(&config.verity.name);
+    let normalized_hash = verity::normalize_root_hash(root_hash)?;
 
-    let data_spec = params
+    let mut data_spec = params
         .verity
         .data_device
         .clone()
@@ -1344,18 +1570,13 @@ fn mount_single_verity_root(
         .or_else(|| {
             params.root.as_ref().and_then(|r| match r {
                 RootSpec::Path(p) if p == &format!("/dev/mapper/{verity_name}") => None,
+                RootSpec::GptAuto => None,
                 other => Some(other.clone()),
             })
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "dm-verity root hash provided without verity data device (pass systemd.verity_root_data= or root=)",
-            )
-        })?;
+        });
 
     let hash_offset_opt = params.verity.hash_offset.or(config.verity.hash_offset);
-    let hash_spec = params
+    let mut hash_spec = params
         .verity
         .hash_device
         .clone()
@@ -1366,26 +1587,100 @@ fn mount_single_verity_root(
                 .as_deref()
                 .and_then(parse_root_spec)
         })
-        .or_else(|| hash_offset_opt.map(|_| data_spec.clone()))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "dm-verity requires a hash device (pass systemd.verity_root_hash= or hash-offset=)",
-            )
-        })?;
+        .or_else(|| hash_offset_opt.and_then(|_| data_spec.clone()));
 
-    let root_hash_sig = params
+    if data_spec.is_none() && params.gpt_auto {
+        if let (Some(root_guid), Some(verity_guid)) = (
+            blkid::native_gpt_root_type_guid(),
+            blkid::native_gpt_root_verity_type_guid(),
+        ) && let Some(gpt_root) = discover_block_device(
+            &RootSpec::GptAuto,
+            probe_opts,
+            params,
+            loader,
+            listener,
+            timeout,
+            logger,
+        ) && let Some(parent_disk) = gpt_root
+            .dev_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(blkid::find_parent_disk_name)
+            && let Ok(parts) = blkid::probe_disk_gpt_partitions(&parent_disk)
+            && let Some((root_part, verity_part)) = verity::select_gpt_verity_pair_for_hash(
+                &parts,
+                root_guid,
+                verity_guid,
+                &normalized_hash,
+            )
+        {
+            data_spec = Some(blkid::part_spec_for_sibling(&parent_disk, root_part));
+            if hash_spec.is_none() && hash_offset_opt.is_none() {
+                hash_spec = Some(blkid::part_spec_for_sibling(&parent_disk, verity_part));
+            }
+            logger.info(&format!(
+                "discovered GPT verity data/hash partitions on {parent_disk} (data part={}, hash part={})",
+                root_part.part_num, verity_part.part_num
+            ));
+        }
+    } else if let Some(ref d_spec) = data_spec
+        && hash_spec.is_none()
+        && hash_offset_opt.is_none()
+        && params.gpt_auto
+        && let Some(verity_guid) = blkid::native_gpt_root_verity_type_guid()
+        && let Some(d_probe) = discover_block_device(
+            d_spec, probe_opts, params, loader, listener, timeout, logger,
+        )
+        && let Some(parent_disk) = d_probe
+            .dev_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(blkid::find_parent_disk_name)
+        && let Ok(parts) = blkid::probe_disk_gpt_partitions(&parent_disk)
+        && let Some(verity_part) =
+            verity::select_gpt_verity_for_root(&parts, verity_guid, &normalized_hash)
+    {
+        hash_spec = Some(blkid::part_spec_for_sibling(&parent_disk, verity_part));
+        logger.info(&format!(
+            "discovered GPT verity hash partition on {parent_disk} (part={})",
+            verity_part.part_num
+        ));
+    }
+
+    if hash_spec.is_none() && hash_offset_opt.is_some() {
+        hash_spec = data_spec.clone();
+    }
+
+    let data_spec = data_spec.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dm-verity root hash provided without verity data device (pass systemd.verity_root_data= or root=)",
+        )
+    })?;
+
+    let hash_spec = hash_spec.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dm-verity requires a hash device (pass systemd.verity_root_hash= or hash-offset=)",
+        )
+    })?;
+
+    let root_hash_sig_spec = params
         .verity
         .root_hash_sig
         .clone()
         .or_else(|| config.verity.root_hash_sig.clone());
+    let explicit_sig = root_hash_sig_spec
+        .as_deref()
+        .map(verity::resolve_root_hash_sig)
+        .transpose()?;
     let verity_options = merge_verity_options(&config.verity.options, &params.verity.options);
     let (mapper_path, flags) = activate_verity_and_mount(
         verity_name,
         &data_spec,
         &hash_spec,
-        root_hash,
-        root_hash_sig.as_deref(),
+        &normalized_hash,
+        explicit_sig.as_ref(),
         hash_offset_opt.unwrap_or(0),
         &verity_options,
         probe_opts,
@@ -1584,10 +1879,32 @@ fn run() -> io::Result<()> {
         None
     };
 
+    #[cfg(feature = "verity")]
+    let gpt_auto_verity = if params.verity.enabled != Some(false)
+        && let Some(ref root_probe) = gpt_auto_probe
+    {
+        discover_gpt_auto_verity(
+            root_probe,
+            probe_opts,
+            &params,
+            &mut loader,
+            &listener,
+            timeout,
+            &logger,
+        )?
+    } else {
+        None
+    };
+    #[cfg(feature = "verity")]
+    let has_gpt_auto_verity = gpt_auto_verity.is_some();
+    #[cfg(not(feature = "verity"))]
+    let has_gpt_auto_verity = false;
+
     let gpt_root_force_ro = gpt_auto_probe
         .as_ref()
         .is_some_and(|p| (p.gpt_flags & blkid::GPT_FLAG_READ_ONLY) != 0);
-    let gpt_auto_is_luks = params.luks_mappings.is_empty()
+    let gpt_auto_is_luks = !has_gpt_auto_verity
+        && params.luks_mappings.is_empty()
         && gpt_auto_probe
             .as_ref()
             .and_then(|p| p.fs.as_ref())
@@ -1779,8 +2096,28 @@ fn run() -> io::Result<()> {
             ));
         }
 
+        #[cfg(feature = "verity")]
+        let mounted_gpt_verity = if let Some(ref auto_verity) = gpt_auto_verity {
+            Some(mount_gpt_auto_verity_root(
+                auto_verity,
+                &params,
+                &config,
+                probe_opts,
+                &mut loader,
+                &listener,
+                timeout,
+                &logger,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "verity"))]
+        let mounted_gpt_verity: Option<libc::c_ulong> = None;
+
         #[cfg(feature = "zfs")]
-        let mounted_zfs = if let Some(ref target) = zfs_root_target {
+        let mounted_zfs = if mounted_gpt_verity.is_none()
+            && let Some(ref target) = zfs_root_target
+        {
             wait_for_zfs_members(&params, &mut loader, &listener, timeout, &logger);
             #[cfg(all(feature = "ssh", feature = "luks2"))]
             let zfs_vol_idx = effective_luks_mappings.len();
@@ -1812,7 +2149,9 @@ fn run() -> io::Result<()> {
         #[cfg(not(feature = "zfs"))]
         let mounted_zfs: Option<libc::c_ulong> = None;
 
-        if let Some(flags) = mounted_zfs {
+        if let Some(flags) = mounted_gpt_verity {
+            flags
+        } else if let Some(flags) = mounted_zfs {
             flags
         } else if let Some(ref probe) = gpt_auto_probe {
             if gpt_auto_is_luks {

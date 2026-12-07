@@ -91,6 +91,116 @@ pub fn native_gpt_root_type_guid() -> Option<&'static str> {
     }
 }
 
+/// Returns the Discoverable Partitions Specification GPT root-verity partition type GUID
+/// for the current target architecture.
+#[cfg(any(test, feature = "verity"))]
+pub fn native_gpt_root_verity_type_guid() -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some("2c7357ed-ebd2-46d9-aec1-23d437ec2bf5")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some("df3300ce-d69f-4c92-978c-9bfb0f38d820")
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Some("d13c5d3b-b5d1-422a-b29f-9454fdc89d76")
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        Some("7386cdf2-203c-47a9-a498-f2ecce45a2d6")
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        Some("b6ed5582-440b-4209-b8da-5ff7c419ea3d")
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        Some("f3393b22-e9af-4613-a948-9d3bfbd0c535")
+    }
+    #[cfg(target_arch = "s390x")]
+    {
+        Some("b325bfbe-c7be-4ab8-8357-139e652d2f6b")
+    }
+    #[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+    {
+        Some("906bd944-4589-4aae-a4e4-dd983917446a")
+    }
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big"))]
+    {
+        Some("9225a9a3-3c19-4d89-b4f6-eeff88f17631")
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+        target_arch = "powerpc64"
+    )))]
+    {
+        None
+    }
+}
+
+/// Returns the Discoverable Partitions Specification GPT root-verity-sig partition type GUID
+/// for the current target architecture.
+#[cfg(any(test, feature = "verity"))]
+pub fn native_gpt_root_verity_sig_type_guid() -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some("41092b05-9fc8-4523-994f-2def0408b176")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some("6db69de6-29f4-4758-a7a5-962190f00ce3")
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        Some("5996fc05-109c-48de-808b-23fa0830b676")
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        Some("42b0455f-eb11-491d-98d3-56145ba9d037")
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        Some("efe0f087-ea8d-4469-821a-4c2a96a8386a")
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        Some("5afb67eb-ecc8-4f85-ae8e-ac1e7c50e7d0")
+    }
+    #[cfg(target_arch = "s390x")]
+    {
+        Some("c80187a5-73a3-491a-901a-017c3fa953e9")
+    }
+    #[cfg(all(target_arch = "powerpc64", target_endian = "little"))]
+    {
+        Some("d4a236e7-e873-4c07-bf1d-bf6cf7f1c3c6")
+    }
+    #[cfg(all(target_arch = "powerpc64", target_endian = "big"))]
+    {
+        Some("f5e2c20c-45b2-4ffa-bce9-2a60737e1aaf")
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+        target_arch = "powerpc64"
+    )))]
+    {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsInfo {
     pub fs_type: &'static str,
@@ -791,7 +901,7 @@ fn parse_sysfs_uevent(content: &str) -> (Option<(u32, u32)>, Option<u32>, Option
     (major.zip(minor), partn, partname)
 }
 
-fn find_parent_disk_name(dev_name: &str) -> Option<String> {
+pub fn find_parent_disk_name(dev_name: &str) -> Option<String> {
     let sys_block = Path::new("/sys/class/block").join(dev_name);
     let canon = fs::canonicalize(&sys_block).ok()?;
     let parent = canon.parent()?;
@@ -803,6 +913,55 @@ fn find_parent_disk_name(dev_name: &str) -> Option<String> {
             .map(ToString::to_string)
     } else {
         None
+    }
+}
+
+#[cfg(any(test, feature = "verity"))]
+pub fn probe_disk_gpt_partitions(disk_name: &str) -> io::Result<Vec<PartInfo>> {
+    let disk_dev = PathBuf::from("/dev").join(disk_name);
+    let mut file = File::open(disk_dev)?;
+    probe_gpt_partitions(&mut file)
+}
+
+#[cfg(any(test, feature = "verity"))]
+pub fn find_partition_dev_name(parent_disk: &str, part_num: u32) -> Option<String> {
+    let sys_disk = Path::new("/sys/class/block").join(parent_disk);
+    if let Ok(entries) = fs::read_dir(&sys_disk) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(part_txt) = fs::read_to_string(path.join("partition")) else {
+                continue;
+            };
+            if part_txt.trim().parse::<u32>().ok() == Some(part_num)
+                && let Some(name) = entry.file_name().to_str()
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+
+    let cand = if parent_disk
+        .as_bytes()
+        .last()
+        .is_some_and(u8::is_ascii_digit)
+    {
+        format!("{parent_disk}p{part_num}")
+    } else {
+        format!("{parent_disk}{part_num}")
+    };
+    if Path::new("/dev").join(&cand).exists() {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(test, feature = "verity"))]
+pub fn part_spec_for_sibling(parent_disk: &str, part: &PartInfo) -> RootSpec {
+    if let Some(dev) = find_partition_dev_name(parent_disk, part.part_num) {
+        RootSpec::Path(format!("/dev/{dev}"))
+    } else {
+        RootSpec::PartUuid(part.part_uuid.clone())
     }
 }
 
@@ -1571,6 +1730,55 @@ mod tests {
             major_minor: Some((254, 3)),
         };
         assert!(!matches_root_spec(&p2, &RootSpec::GptAuto));
+    }
+
+    #[test]
+    fn probes_gpt_verity_and_verity_sig_type_guids() {
+        let verity_guid = native_gpt_root_verity_type_guid().expect("supported arch");
+        let sig_guid = native_gpt_root_verity_sig_type_guid().expect("supported arch");
+        let root_guid = native_gpt_root_type_guid().expect("supported arch");
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(verity_guid, "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5");
+            assert_eq!(sig_guid, "41092b05-9fc8-4523-994f-2def0408b176");
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert_eq!(verity_guid, "df3300ce-d69f-4c92-978c-9bfb0f38d820");
+            assert_eq!(sig_guid, "6db69de6-29f4-4758-a7a5-962190f00ce3");
+        }
+
+        let mut gpt = vec![0u8; 4096];
+        gpt[512..520].copy_from_slice(b"EFI PART");
+        gpt[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        gpt[512 + 80..512 + 84].copy_from_slice(&4u32.to_le_bytes());
+        gpt[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+
+        let e0 = 1024;
+        gpt[e0..e0 + 16].copy_from_slice(&encode_gpt_guid(root_guid));
+        gpt[e0 + 16..e0 + 32].copy_from_slice(&[0x11; 16]);
+
+        let e1 = 1024 + 128;
+        gpt[e1..e1 + 16].copy_from_slice(&encode_gpt_guid(verity_guid));
+        gpt[e1 + 16..e1 + 32].copy_from_slice(&[0x22; 16]);
+
+        let e2 = 1024 + 256;
+        gpt[e2..e2 + 16].copy_from_slice(&encode_gpt_guid(sig_guid));
+        gpt[e2 + 16..e2 + 32].copy_from_slice(&[0x33; 16]);
+
+        let e3 = 1024 + 384;
+        gpt[e3..e3 + 16].copy_from_slice(&encode_gpt_guid(verity_guid));
+        gpt[e3 + 16..e3 + 32].copy_from_slice(&[0x44; 16]);
+        gpt[e3 + 48..e3 + 56].copy_from_slice(&GPT_FLAG_NO_AUTO.to_le_bytes());
+
+        let parts = probe_gpt_partitions(&mut Cursor::new(gpt)).unwrap();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].part_type_guid.as_deref(), Some(root_guid));
+        assert_eq!(parts[1].part_type_guid.as_deref(), Some(verity_guid));
+        assert_eq!(parts[2].part_type_guid.as_deref(), Some(sig_guid));
+        assert_eq!(parts[3].part_type_guid.as_deref(), Some(verity_guid));
+        assert_eq!(parts[3].gpt_flags, GPT_FLAG_NO_AUTO);
     }
 
     #[test]

@@ -1,6 +1,8 @@
+use crate::blkid::{GPT_FLAG_NO_AUTO, PartInfo};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 const VERITY_SIGNATURE: &[u8; 8] = b"verity\0\0";
 const VERITY_SB_SIZE: usize = 512;
@@ -239,6 +241,241 @@ pub fn load_verity_sig_key(
     }
 }
 
+pub const MAX_VERITY_SIG_PARTITION_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VeritySigPartitionData {
+    pub root_hash: String,
+    pub signature: Vec<u8>,
+}
+
+pub fn parse_verity_sig_partition_bytes(raw: &[u8]) -> io::Result<VeritySigPartitionData> {
+    let nul_end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let text = std::str::from_utf8(&raw[..nul_end])
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("dm-verity signature partition is not valid UTF-8: {e}"),
+            )
+        })?
+        .trim();
+    if text.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dm-verity signature partition is empty",
+        ));
+    }
+
+    let val: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid JSON in dm-verity signature partition: {e}"),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dm-verity signature partition JSON must be an object",
+        )
+    })?;
+
+    let root_hash_raw = obj
+        .get("rootHash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dm-verity signature partition JSON missing 'rootHash' string",
+            )
+        })?;
+    let root_hash = normalize_root_hash(root_hash_raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid 'rootHash' in dm-verity signature partition: {e}"),
+        )
+    })?;
+
+    let sig_b64_raw = obj
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dm-verity signature partition JSON missing 'signature' string",
+            )
+        })?;
+    let compact: String = sig_b64_raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let signature = BASE64.decode(&compact).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid base64 'signature' in dm-verity signature partition: {e}"),
+        )
+    })?;
+    if signature.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "dm-verity signature partition 'signature' is empty",
+        ));
+    }
+
+    Ok(VeritySigPartitionData {
+        root_hash,
+        signature,
+    })
+}
+
+pub fn read_verity_sig_partition(path: &Path) -> io::Result<VeritySigPartitionData> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_VERITY_SIG_PARTITION_SIZE as u64)
+        .read_to_end(&mut buf)?;
+    parse_verity_sig_partition_bytes(&buf)
+}
+
+fn format_hex32_as_uuid(hex: &str) -> String {
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+pub fn verity_root_hash_to_part_uuids(root_hash: &str) -> Option<(String, String)> {
+    let norm = normalize_root_hash(root_hash).ok()?;
+    if norm.len() < 64 {
+        return None;
+    }
+    let data_uuid = format_hex32_as_uuid(&norm[..32]);
+    let hash_uuid = format_hex32_as_uuid(&norm[norm.len() - 32..]);
+    Some((data_uuid, hash_uuid))
+}
+
+pub fn filter_auto_gpt_partitions<'a>(parts: &'a [PartInfo], type_guid: &str) -> Vec<&'a PartInfo> {
+    parts
+        .iter()
+        .filter(|p| {
+            (p.gpt_flags & GPT_FLAG_NO_AUTO) == 0
+                && p.part_type_guid
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(type_guid))
+        })
+        .collect()
+}
+
+pub fn select_gpt_verity_pair_for_hash<'a>(
+    parts: &'a [PartInfo],
+    root_type_guid: &str,
+    verity_type_guid: &str,
+    root_hash: &str,
+) -> Option<(&'a PartInfo, &'a PartInfo)> {
+    let roots = filter_auto_gpt_partitions(parts, root_type_guid);
+    let verities = filter_auto_gpt_partitions(parts, verity_type_guid);
+    if roots.is_empty() || verities.is_empty() {
+        return None;
+    }
+
+    let uuids = verity_root_hash_to_part_uuids(root_hash);
+
+    let root = uuids
+        .as_ref()
+        .and_then(|(data_uuid, _)| {
+            roots
+                .iter()
+                .copied()
+                .find(|p| p.part_uuid.eq_ignore_ascii_case(data_uuid))
+        })
+        .or_else(|| {
+            if roots.len() == 1 {
+                Some(roots[0])
+            } else {
+                roots.first().copied()
+            }
+        })?;
+
+    let verity = uuids
+        .as_ref()
+        .and_then(|(_, hash_uuid)| {
+            verities
+                .iter()
+                .copied()
+                .find(|p| p.part_uuid.eq_ignore_ascii_case(hash_uuid))
+        })
+        .or_else(|| {
+            if verities.len() == 1 {
+                Some(verities[0])
+            } else {
+                verities.first().copied()
+            }
+        })?;
+
+    Some((root, verity))
+}
+
+pub fn select_gpt_verity_for_root<'a>(
+    parts: &'a [PartInfo],
+    verity_type_guid: &str,
+    root_hash: &str,
+) -> Option<&'a PartInfo> {
+    let verities = filter_auto_gpt_partitions(parts, verity_type_guid);
+    if verities.is_empty() {
+        return None;
+    }
+
+    if let Some((_, hash_uuid)) = verity_root_hash_to_part_uuids(root_hash)
+        && let Some(matched) = verities
+            .iter()
+            .copied()
+            .find(|p| p.part_uuid.eq_ignore_ascii_case(&hash_uuid))
+    {
+        return Some(matched);
+    }
+
+    if verities.len() == 1 {
+        Some(verities[0])
+    } else {
+        None
+    }
+}
+
+pub fn select_gpt_auto_verity_triplet<'a>(
+    root_part_uuid: &str,
+    parts: &'a [PartInfo],
+    verity_type_guid: &str,
+    sig_entries: &[(&'a PartInfo, VeritySigPartitionData)],
+) -> io::Result<Option<(&'a PartInfo, VeritySigPartitionData)>> {
+    let verities = filter_auto_gpt_partitions(parts, verity_type_guid);
+    if verities.is_empty() || sig_entries.is_empty() {
+        return Ok(None);
+    }
+
+    for (_, sig_data) in sig_entries {
+        if let Some((data_uuid, hash_uuid)) = verity_root_hash_to_part_uuids(&sig_data.root_hash)
+            && root_part_uuid.eq_ignore_ascii_case(&data_uuid)
+            && let Some(verity) = verities
+                .iter()
+                .copied()
+                .find(|p| p.part_uuid.eq_ignore_ascii_case(&hash_uuid))
+        {
+            return Ok(Some((verity, sig_data.clone())));
+        }
+    }
+
+    if verities.len() == 1 && sig_entries.len() == 1 {
+        return Ok(Some((verities[0], sig_entries[0].1.clone())));
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "ambiguous GPT verity / verity-sig partitions on disk; partition UUIDs do not match rootHash",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +694,284 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parse_verity_sig_partition_valid_with_nul_padding() {
+        let hash = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut raw =
+            format!(r#"  {{ "rootHash": "{hash}", "signature": "AQID\nBA==" }}  "#).into_bytes();
+        raw.extend_from_slice(&[0u8; 64]);
+
+        let parsed = parse_verity_sig_partition_bytes(&raw).unwrap();
+        assert_eq!(parsed.root_hash, hash.to_ascii_lowercase());
+        assert_eq!(parsed.signature, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn parse_verity_sig_partition_rejects_malformed() {
+        assert!(parse_verity_sig_partition_bytes(&[]).is_err());
+        assert!(parse_verity_sig_partition_bytes(&[0u8; 128]).is_err());
+        assert!(parse_verity_sig_partition_bytes(b"not json").is_err());
+        assert!(parse_verity_sig_partition_bytes(b"[]").is_err());
+        assert!(parse_verity_sig_partition_bytes(br#"{"signature":"AQID"}"#).is_err());
+        assert!(
+            parse_verity_sig_partition_bytes(br#"{"rootHash":"zzzz","signature":"AQID"}"#).is_err()
+        );
+        assert!(
+            parse_verity_sig_partition_bytes(br#"{"rootHash":"0123456789abcdef","signature":""}"#)
+                .is_err()
+        );
+        assert!(
+            parse_verity_sig_partition_bytes(
+                br#"{"rootHash":"0123456789abcdef","signature":"!!!"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_verity_sig_partition_from_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rooster_verity_sig_part_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("sig_part.bin");
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut content = format!(r#"{{"rootHash":"{hash}","signature":"q83v"}}"#).into_bytes();
+        content.resize(512, 0);
+        fs::write(&path, &content).unwrap();
+
+        let parsed = read_verity_sig_partition(&path).unwrap();
+        assert_eq!(parsed.root_hash, hash);
+        assert_eq!(parsed.signature, vec![0xab, 0xcd, 0xef]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verity_root_hash_to_part_uuids_derives_first_and_last_128_bits() {
+        let hash = "0123456789abcdef0123456789abcdef89abcdef0123456789abcdef01234567";
+        let (data_uuid, hash_uuid) = verity_root_hash_to_part_uuids(hash).unwrap();
+        assert_eq!(data_uuid, "01234567-89ab-cdef-0123-456789abcdef");
+        assert_eq!(hash_uuid, "89abcdef-0123-4567-89ab-cdef01234567");
+
+        assert!(verity_root_hash_to_part_uuids("0123456789abcdef").is_none());
+        assert!(verity_root_hash_to_part_uuids("zzzz").is_none());
+    }
+
+    #[test]
+    fn select_gpt_auto_verity_triplet_matches_ab_slots_and_single_slot_fallback() {
+        let root_guid = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709";
+        let verity_guid = "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5";
+        let sig_guid = "41092b05-9fc8-4523-994f-2def0408b176";
+
+        let hash_a = "1111111111111111111111111111111122222222222222222222222222222222";
+        let (data_a, verity_a) = verity_root_hash_to_part_uuids(hash_a).unwrap();
+        let hash_b = "3333333333333333333333333333333344444444444444444444444444444444";
+        let (data_b, verity_b) = verity_root_hash_to_part_uuids(hash_b).unwrap();
+
+        let parts = vec![
+            PartInfo {
+                part_num: 1,
+                part_uuid: data_a.clone(),
+                part_label: Some("root_a".to_string()),
+                part_type_guid: Some(root_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 2,
+                part_uuid: verity_a.clone(),
+                part_label: Some("verity_a".to_string()),
+                part_type_guid: Some(verity_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 3,
+                part_uuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".to_string(),
+                part_label: Some("sig_a".to_string()),
+                part_type_guid: Some(sig_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 4,
+                part_uuid: data_b.clone(),
+                part_label: Some("root_b".to_string()),
+                part_type_guid: Some(root_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 5,
+                part_uuid: verity_b.clone(),
+                part_label: Some("verity_b".to_string()),
+                part_type_guid: Some(verity_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 6,
+                part_uuid: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".to_string(),
+                part_label: Some("sig_b".to_string()),
+                part_type_guid: Some(sig_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 7,
+                part_uuid: verity_a.clone(),
+                part_label: Some("verity_no_auto".to_string()),
+                part_type_guid: Some(verity_guid.to_string()),
+                gpt_flags: GPT_FLAG_NO_AUTO,
+            },
+        ];
+
+        let sig_a_data = VeritySigPartitionData {
+            root_hash: hash_a.to_string(),
+            signature: vec![0x0a],
+        };
+        let sig_b_data = VeritySigPartitionData {
+            root_hash: hash_b.to_string(),
+            signature: vec![0x0b],
+        };
+        let sig_entries = vec![
+            (&parts[2], sig_a_data.clone()),
+            (&parts[5], sig_b_data.clone()),
+        ];
+
+        let (sel_verity_a, sel_sig_a) =
+            select_gpt_auto_verity_triplet(&data_a, &parts, verity_guid, &sig_entries)
+                .unwrap()
+                .unwrap();
+        assert_eq!(sel_verity_a.part_num, 2);
+        assert_eq!(sel_sig_a, sig_a_data);
+
+        let (sel_verity_b, sel_sig_b) =
+            select_gpt_auto_verity_triplet(&data_b, &parts, verity_guid, &sig_entries)
+                .unwrap()
+                .unwrap();
+        assert_eq!(sel_verity_b.part_num, 5);
+        assert_eq!(sel_sig_b, sig_b_data);
+
+        // NO_AUTO verity partitions are filtered out.
+        assert_eq!(filter_auto_gpt_partitions(&parts, verity_guid).len(), 2);
+
+        // Single-slot fallback when PARTUUIDs are arbitrary random UUIDs.
+        let single_parts = vec![
+            PartInfo {
+                part_num: 1,
+                part_uuid: "12345678-1234-1234-1234-123456789012".to_string(),
+                part_label: None,
+                part_type_guid: Some(root_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 2,
+                part_uuid: "22345678-1234-1234-1234-123456789012".to_string(),
+                part_label: None,
+                part_type_guid: Some(verity_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 3,
+                part_uuid: "32345678-1234-1234-1234-123456789012".to_string(),
+                part_label: None,
+                part_type_guid: Some(sig_guid.to_string()),
+                gpt_flags: 0,
+            },
+        ];
+        let single_sigs = vec![(&single_parts[2], sig_a_data.clone())];
+        let (fallback_verity, fallback_sig) = select_gpt_auto_verity_triplet(
+            &single_parts[0].part_uuid,
+            &single_parts,
+            verity_guid,
+            &single_sigs,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fallback_verity.part_num, 2);
+        assert_eq!(fallback_sig, sig_a_data);
+
+        // Ambiguous multi-slot disk with non-matching PARTUUIDs must fail closed.
+        let err = select_gpt_auto_verity_triplet(
+            "99999999-9999-9999-9999-999999999999",
+            &parts,
+            verity_guid,
+            &sig_entries,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn select_gpt_verity_pair_for_hash_matches_ab_slots() {
+        let root_guid = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709";
+        let verity_guid = "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5";
+        let hash_a = "aaaa0000000000000000000000000000bbbb0000000000000000000000000000";
+        let (data_a, verity_a) = verity_root_hash_to_part_uuids(hash_a).unwrap();
+        let hash_b = "cccc0000000000000000000000000000dddd0000000000000000000000000000";
+        let (data_b, verity_b) = verity_root_hash_to_part_uuids(hash_b).unwrap();
+
+        let parts = vec![
+            PartInfo {
+                part_num: 1,
+                part_uuid: data_a,
+                part_label: None,
+                part_type_guid: Some(root_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 2,
+                part_uuid: verity_a,
+                part_label: None,
+                part_type_guid: Some(verity_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 3,
+                part_uuid: data_b,
+                part_label: None,
+                part_type_guid: Some(root_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 4,
+                part_uuid: verity_b,
+                part_label: None,
+                part_type_guid: Some(verity_guid.to_string()),
+                gpt_flags: 0,
+            },
+        ];
+
+        let (r_a, v_a) =
+            select_gpt_verity_pair_for_hash(&parts, root_guid, verity_guid, hash_a).unwrap();
+        assert_eq!(r_a.part_num, 1);
+        assert_eq!(v_a.part_num, 2);
+
+        let (r_b, v_b) =
+            select_gpt_verity_pair_for_hash(&parts, root_guid, verity_guid, hash_b).unwrap();
+        assert_eq!(r_b.part_num, 3);
+        assert_eq!(v_b.part_num, 4);
+
+        let single = vec![
+            PartInfo {
+                part_num: 1,
+                part_uuid: "11111111-1111-1111-1111-111111111111".to_string(),
+                part_label: None,
+                part_type_guid: Some(root_guid.to_string()),
+                gpt_flags: 0,
+            },
+            PartInfo {
+                part_num: 2,
+                part_uuid: "22222222-2222-2222-2222-222222222222".to_string(),
+                part_label: None,
+                part_type_guid: Some(verity_guid.to_string()),
+                gpt_flags: 0,
+            },
+        ];
+        let (r_s, v_s) =
+            select_gpt_verity_pair_for_hash(&single, root_guid, verity_guid, hash_a).unwrap();
+        assert_eq!(r_s.part_num, 1);
+        assert_eq!(v_s.part_num, 2);
     }
 }
