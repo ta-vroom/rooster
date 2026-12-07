@@ -951,14 +951,14 @@ pub fn find_parent_disk_name(dev_name: &str) -> Option<String> {
     }
 }
 
-#[cfg(any(test, feature = "verity"))]
+#[cfg(feature = "verity")]
 pub fn probe_disk_gpt_partitions(disk_name: &str) -> io::Result<Vec<PartInfo>> {
     let disk_dev = PathBuf::from("/dev").join(disk_name);
     let mut file = File::open(disk_dev)?;
     probe_gpt_partitions(&mut file)
 }
 
-#[cfg(any(test, feature = "verity"))]
+#[cfg(feature = "verity")]
 pub fn find_partition_dev_name(parent_disk: &str, part_num: u32) -> Option<String> {
     let sys_disk = Path::new("/sys/class/block").join(parent_disk);
     if let Ok(entries) = fs::read_dir(&sys_disk) {
@@ -991,7 +991,7 @@ pub fn find_partition_dev_name(parent_disk: &str, part_num: u32) -> Option<Strin
     }
 }
 
-#[cfg(any(test, feature = "verity"))]
+#[cfg(feature = "verity")]
 pub fn part_spec_for_sibling(parent_disk: &str, part: &PartInfo) -> RootSpec {
     if let Some(dev) = find_partition_dev_name(parent_disk, part.part_num) {
         RootSpec::Path(format!("/dev/{dev}"))
