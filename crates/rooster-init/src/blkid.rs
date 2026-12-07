@@ -2,8 +2,53 @@ use rooster_common::cmdline::{BootParams, RootSpec, normalize_uuid};
 use rooster_common::config::InitConfig;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+
+pub trait ReadAt {
+    fn read_at_pos(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+    fn stream_len_bytes(&mut self) -> io::Result<u64>;
+}
+
+impl ReadAt for File {
+    fn read_at_pos(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let mut read_total = 0;
+        while read_total < buf.len() {
+            match FileExt::read_at(self, &mut buf[read_total..], offset + read_total as u64) {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(read_total)
+    }
+
+    fn stream_len_bytes(&mut self) -> io::Result<u64> {
+        self.seek(SeekFrom::End(0))
+    }
+}
+
+impl<T: AsRef<[u8]>> ReadAt for io::Cursor<T> {
+    fn read_at_pos(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let data = self.get_ref().as_ref();
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if start >= data.len() {
+            return Ok(0);
+        }
+        let avail = &data[start..];
+        let to_copy = avail.len().min(buf.len());
+        buf[..to_copy].copy_from_slice(&avail[..to_copy]);
+        Ok(to_copy)
+    }
+
+    fn stream_len_bytes(&mut self) -> io::Result<u64> {
+        Ok(self.get_ref().as_ref().len() as u64)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeOpts {
@@ -228,22 +273,12 @@ pub struct DeviceProbe {
     pub major_minor: Option<(u32, u32)>,
 }
 
-fn read_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+fn read_at<R: ReadAt>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
     Ok(read_at_up_to(r, offset, buf)? == buf.len())
 }
 
-fn read_at_up_to<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-    r.seek(SeekFrom::Start(offset))?;
-    let mut read_total = 0;
-    while read_total < buf.len() {
-        match r.read(&mut buf[read_total..]) {
-            Ok(0) => break,
-            Ok(n) => read_total += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(read_total)
+fn read_at_up_to<R: ReadAt>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    r.read_at_pos(offset, buf)
 }
 
 fn format_uuid_be(b: &[u8; 16]) -> String {
@@ -375,7 +410,7 @@ fn probe_mdraid_head(head: &[u8]) -> Option<FsInfo> {
     None
 }
 
-fn probe_mdraid_tail<R: Read + Seek>(
+fn probe_mdraid_tail<R: ReadAt>(
     reader: &mut R,
     head: &[u8],
     dev_size: u64,
@@ -426,7 +461,7 @@ fn probe_mdraid_tail<R: Read + Seek>(
     Ok(None)
 }
 
-fn probe_zfs_member<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
+fn probe_zfs_member<R: ReadAt>(reader: &mut R) -> io::Result<Option<FsInfo>> {
     const ZFS_UBERBLOCK_MAGIC: u64 = 0x00ba_b10c;
     let mut nv_hdr = [0u8; 4];
     if !read_at(reader, 0x4000, &mut nv_hdr)? {
@@ -461,11 +496,11 @@ fn probe_zfs_member<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>
 }
 
 #[cfg(test)]
-pub fn probe_filesystem<R: Read + Seek>(reader: &mut R) -> io::Result<Option<FsInfo>> {
+pub fn probe_filesystem<R: ReadAt>(reader: &mut R) -> io::Result<Option<FsInfo>> {
     probe_filesystem_with_opts(reader, ProbeOpts::all())
 }
 
-pub fn probe_filesystem_with_opts<R: Read + Seek>(
+pub fn probe_filesystem_with_opts<R: ReadAt>(
     reader: &mut R,
     opts: ProbeOpts,
 ) -> io::Result<Option<FsInfo>> {
@@ -480,7 +515,7 @@ pub fn probe_filesystem_with_opts<R: Read + Seek>(
     }
 
     let dev_size = if opts.check_md_tail || opts.check_zfs {
-        Some(reader.seek(SeekFrom::End(0))?)
+        Some(reader.stream_len_bytes()?)
     } else {
         None
     };
@@ -784,7 +819,7 @@ fn parse_gpt_entry(entry: &[u8], part_num: u32) -> Option<PartInfo> {
     })
 }
 
-fn find_gpt_header<R: Read + Seek>(reader: &mut R) -> io::Result<Option<(u64, u64, u32, u32)>> {
+fn find_gpt_header<R: ReadAt>(reader: &mut R) -> io::Result<Option<(u64, u64, u32, u32)>> {
     for sector_size in [512u64, 4096u64] {
         let mut hdr = [0u8; 92];
         if !read_at(reader, sector_size, &mut hdr)? {
@@ -804,7 +839,7 @@ fn find_gpt_header<R: Read + Seek>(reader: &mut R) -> io::Result<Option<(u64, u6
     Ok(None)
 }
 
-pub fn probe_gpt_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
+pub fn probe_gpt_partitions<R: ReadAt>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
     let Some((sector_size, part_lba, num_entries, entry_size)) = find_gpt_header(reader)? else {
         return Ok(Vec::new());
     };
@@ -825,7 +860,7 @@ pub fn probe_gpt_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<Pa
     Ok(parts)
 }
 
-pub fn probe_gpt_partition_by_num<R: Read + Seek>(
+pub fn probe_gpt_partition_by_num<R: ReadAt>(
     reader: &mut R,
     part_num: u32,
 ) -> io::Result<Option<PartInfo>> {
@@ -848,7 +883,7 @@ pub fn probe_gpt_partition_by_num<R: Read + Seek>(
     Ok(parse_gpt_entry(&entry, part_num))
 }
 
-pub fn probe_mbr_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
+pub fn probe_mbr_partitions<R: ReadAt>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
     let mut mbr = [0u8; 512];
     if !read_at(reader, 0, &mut mbr)? {
         return Ok(Vec::new());
@@ -1599,18 +1634,14 @@ mod tests {
             end_seeks: usize,
         }
 
-        impl Read for CountingSeekReader {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                self.inner.read(buf)
+        impl ReadAt for CountingSeekReader {
+            fn read_at_pos(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read_at_pos(offset, buf)
             }
-        }
 
-        impl Seek for CountingSeekReader {
-            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-                if matches!(pos, SeekFrom::End(_)) {
-                    self.end_seeks += 1;
-                }
-                self.inner.seek(pos)
+            fn stream_len_bytes(&mut self) -> io::Result<u64> {
+                self.end_seeks += 1;
+                self.inner.seek(SeekFrom::End(0))
             }
         }
 

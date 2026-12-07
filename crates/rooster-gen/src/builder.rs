@@ -6,12 +6,14 @@ use crate::modules::{
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use rooster_common::config::{Compression, GeneratorConfig, InitConfig};
-use rooster_common::cpio::{CpioEntry, CpioWriter, read_cpio_entries};
+use rooster_common::cpio::{
+    CpioEntry, CpioWriter, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, visit_cpio_entries,
+};
 use rooster_common::features::parse_init_features_from_binary;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -1037,34 +1039,51 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     })
 }
 
-fn decode_image(path: &Path) -> io::Result<DecodedImage> {
-    let raw = fs::read(path)?;
-    let file_bytes = raw.len() as u64;
+fn open_image_stream(path: &Path) -> io::Result<(Compression, u64, Box<dyn Read>)> {
+    let mut file = File::open(path)?;
+    let file_bytes = file.metadata()?.len();
+    let mut magic = [0u8; 6];
+    let n = file.read(&mut magic)?;
+    file.seek(io::SeekFrom::Start(0))?;
+    let buffered = BufReader::with_capacity(256 * 1024, file);
 
-    let (compression, cpio_data) = if raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        let dec = zstd::stream::decode_all(raw.as_slice())?;
-        (Compression::Zstd, dec)
-    } else if raw.starts_with(&[0x1F, 0x8B]) {
-        let mut dec = GzDecoder::new(raw.as_slice());
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out)?;
-        (Compression::Gzip, out)
-    } else if raw.starts_with(b"070701") {
-        (Compression::None, raw)
+    if n >= 4 && magic[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+        let dec = zstd::stream::read::Decoder::with_buffer(buffered)?;
+        Ok((Compression::Zstd, file_bytes, Box::new(dec)))
+    } else if n >= 2 && magic[..2] == [0x1F, 0x8B] {
+        let dec = GzDecoder::new(buffered);
+        Ok((Compression::Gzip, file_bytes, Box::new(dec)))
+    } else if n == 6 && &magic == b"070701" {
+        Ok((Compression::None, file_bytes, Box::new(buffered)))
     } else {
-        return Err(io::Error::new(
+        Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unrecognized initramfs format (expected zstd, gzip, or newc cpio)",
-        ));
-    };
+        ))
+    }
+}
 
-    let cpio_bytes = cpio_data.len();
-    let entries = read_cpio_entries(cpio_data.as_slice())?;
+fn decode_image(path: &Path) -> io::Result<DecodedImage> {
+    let (compression, file_bytes, mut stream) = open_image_stream(path)?;
+    let mut entries = Vec::new();
+    let consumed = visit_cpio_entries(&mut stream, |name, mode, filesize, payload| {
+        let mut data = Vec::with_capacity(filesize);
+        if filesize > 0 {
+            payload.read_to_end(&mut data)?;
+        }
+        entries.push(CpioEntry {
+            name: name.to_string(),
+            mode,
+            data,
+        });
+        Ok(true)
+    })?;
+    let trailing = io::copy(&mut stream, &mut io::sink())? as usize;
 
     Ok(DecodedImage {
         compression,
         file_bytes,
-        cpio_bytes,
+        cpio_bytes: consumed + trailing,
         entries,
     })
 }
@@ -1168,30 +1187,33 @@ fn resolve_symlink_target(link_path: &str, target: &str) -> io::Result<String> {
 pub fn read_image_file(image: &Path, archive_path: &str) -> io::Result<Vec<u8>> {
     const MAX_SYMLINK_HOPS: usize = 16;
 
-    let decoded = decode_image(image)?;
     let mut current = normalize_archive_path(archive_path)?;
 
     for _ in 0..MAX_SYMLINK_HOPS {
-        let entry = decoded
-            .entries
-            .iter()
-            .rev()
-            .find(|e| {
-                sanitize_archive_entry_path(&e.name)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(current.as_str())
-            })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("entry '{current}' not found in {}", image.display()),
-                )
-            })?;
+        let (_, _, stream) = open_image_stream(image)?;
+        let mut matched: Option<(u32, Vec<u8>)> = None;
+        visit_cpio_entries(stream, |name, mode, filesize, payload| {
+            if sanitize_archive_entry_path(name).ok().flatten().as_deref() == Some(current.as_str())
+            {
+                let mut data = Vec::with_capacity(filesize);
+                if filesize > 0 {
+                    payload.read_to_end(&mut data)?;
+                }
+                matched = Some((mode, data));
+            }
+            Ok(true)
+        })?;
 
-        if entry.is_symlink() {
-            let target = std::str::from_utf8(&entry.data).map_err(|_| {
+        let (mode, data) = matched.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("entry '{current}' not found in {}", image.display()),
+            )
+        })?;
+
+        let kind = mode & S_IFMT;
+        if kind == S_IFLNK {
+            let target = std::str::from_utf8(&data).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("symlink '{current}' has non-UTF-8 target"),
@@ -1200,14 +1222,14 @@ pub fn read_image_file(image: &Path, archive_path: &str) -> io::Result<Vec<u8>> 
             current = resolve_symlink_target(&current, target)?;
             continue;
         }
-        if entry.is_dir() {
+        if kind == S_IFDIR {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("entry '{current}' is a directory"),
             ));
         }
-        if entry.is_file() {
-            return Ok(entry.data.clone());
+        if kind == S_IFREG {
+            return Ok(data);
         }
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1302,7 +1324,7 @@ fn remove_existing_for_overwrite(path: &Path, force: bool) -> io::Result<()> {
 }
 
 pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractStats> {
-    let decoded = decode_image(image)?;
+    let (_, _, stream) = open_image_stream(image)?;
     let filters: Vec<String> = opts
         .paths
         .iter()
@@ -1317,9 +1339,9 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
     let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
 
-    for entry in &decoded.entries {
-        let Some(rel_path) = sanitize_archive_entry_path(&entry.name)? else {
-            continue;
+    visit_cpio_entries(stream, |name, mode, filesize, payload| {
+        let Some(rel_path) = sanitize_archive_entry_path(name)? else {
+            return Ok(true);
         };
 
         if !filters.is_empty() {
@@ -1335,13 +1357,14 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
                 }
             }
             if !any_match {
-                continue;
+                return Ok(true);
             }
         }
 
         let target_path = canon_dest.join(&rel_path);
+        let kind = mode & S_IFMT;
 
-        if entry.is_dir() {
+        if kind == S_IFDIR {
             ensure_safe_parent(&canon_dest, &rel_path, &mut verified_dirs)?;
             match fs::symlink_metadata(&target_path) {
                 Ok(meta) => {
@@ -1366,31 +1389,40 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
                 }
                 Err(e) => return Err(e),
             }
-            deferred_dir_modes.push((target_path, entry.mode & 0o777));
+            deferred_dir_modes.push((target_path, mode & 0o777));
             stats.dirs += 1;
             stats.entries += 1;
-        } else if entry.is_file() {
+        } else if kind == S_IFREG {
             ensure_safe_parent(&canon_dest, &rel_path, &mut verified_dirs)?;
             remove_existing_for_overwrite(&target_path, opts.force)?;
-            fs::write(&target_path, &entry.data)?;
-            fs::set_permissions(&target_path, fs::Permissions::from_mode(entry.mode & 0o777))?;
+            let mut data = Vec::with_capacity(filesize);
+            if filesize > 0 {
+                payload.read_to_end(&mut data)?;
+            }
+            fs::write(&target_path, &data)?;
+            fs::set_permissions(&target_path, fs::Permissions::from_mode(mode & 0o777))?;
             stats.files += 1;
             stats.entries += 1;
-        } else if entry.is_symlink() {
+        } else if kind == S_IFLNK {
             ensure_safe_parent(&canon_dest, &rel_path, &mut verified_dirs)?;
             remove_existing_for_overwrite(&target_path, opts.force)?;
-            symlink(OsStr::from_bytes(&entry.data), &target_path)?;
+            let mut data = Vec::with_capacity(filesize);
+            if filesize > 0 {
+                payload.read_to_end(&mut data)?;
+            }
+            symlink(OsStr::from_bytes(&data), &target_path)?;
             stats.symlinks += 1;
             stats.entries += 1;
         } else {
             stats.skipped += 1;
-            continue;
+            return Ok(true);
         }
 
         if opts.verbose {
             println!("{rel_path}");
         }
-    }
+        Ok(true)
+    })?;
 
     if !filters.is_empty() {
         let missing: Vec<&str> = filters

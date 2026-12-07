@@ -3,7 +3,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -99,48 +99,92 @@ fn open_netlink_socket() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+fn signal_eventfd(fd: &OwnedFd) {
+    let val = 1u64.to_ne_bytes();
+    let _ = unsafe { libc::write(fd.as_raw_fd(), val.as_ptr().cast(), val.len()) };
+}
+
+fn drain_eventfd(fd: &OwnedFd) {
+    let mut val = 0u64;
+    let _ = unsafe { libc::read(fd.as_raw_fd(), (&mut val as *mut u64).cast(), 8) };
+}
+
+struct ListenerInner {
+    nl_fd: OwnedFd,
+    wakeup_fd: Arc<OwnedFd>,
+    synthetic_rx: Mutex<mpsc::Receiver<Uevent>>,
+}
+
 pub struct UeventListener {
-    fd: Mutex<Option<OwnedFd>>,
+    inner: Mutex<Option<Arc<ListenerInner>>>,
     stop_coldplug: Arc<AtomicBool>,
 }
 
 impl UeventListener {
     pub fn new_lazy() -> Self {
         Self {
-            fd: Mutex::new(None),
+            inner: Mutex::new(None),
             stop_coldplug: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn ensure_started(&self) -> io::Result<libc::c_int> {
+    fn ensure_inner(&self) -> io::Result<Arc<ListenerInner>> {
         let mut guard = self
-            .fd
+            .inner
             .lock()
             .map_err(|_| io::Error::other("uevent listener mutex poisoned"))?;
-        if let Some(ref fd) = *guard {
-            return Ok(fd.as_raw_fd());
+        if let Some(ref inner) = *guard {
+            return Ok(Arc::clone(inner));
         }
 
         // Open and bind netlink socket before spawning coldplug so no events are missed.
-        let fd = open_netlink_socket()?;
-        let raw_fd = fd.as_raw_fd();
-        *guard = Some(fd);
+        let nl_fd = open_netlink_socket()?;
+        let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw_efd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wakeup_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_efd) });
+        let (tx, rx) = mpsc::channel::<Uevent>();
+
+        let inner = Arc::new(ListenerInner {
+            nl_fd,
+            wakeup_fd: Arc::clone(&wakeup_fd),
+            synthetic_rx: Mutex::new(rx),
+        });
+        *guard = Some(Arc::clone(&inner));
         drop(guard);
 
         let stop = Arc::clone(&self.stop_coldplug);
         thread::spawn(move || {
-            trigger_coldplug(Path::new("/sys"), &stop);
+            trigger_coldplug_with_sender(Path::new("/sys"), &stop, Some((&tx, &wakeup_fd)));
         });
 
-        Ok(raw_fd)
+        Ok(inner)
+    }
+
+    pub fn ensure_started(&self) -> io::Result<libc::c_int> {
+        Ok(self.ensure_inner()?.nl_fd.as_raw_fd())
     }
 
     pub fn stop(&self) {
         self.stop_coldplug.store(true, Ordering::Relaxed);
     }
 
+    fn try_recv_synthetic(inner: &ListenerInner) -> Option<Uevent> {
+        inner
+            .synthetic_rx
+            .lock()
+            .ok()
+            .and_then(|rx| rx.try_recv().ok())
+    }
+
     pub fn poll_event(&self, timeout_ms: i32) -> io::Result<Option<Uevent>> {
-        let raw_fd = self.ensure_started()?;
+        let inner = self.ensure_inner()?;
+        if let Some(ev) = Self::try_recv_synthetic(&inner) {
+            return Ok(Some(ev));
+        }
+
+        let raw_fd = inner.nl_fd.as_raw_fd();
         let mut buf = [0u8; 8192];
         let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n >= 0 {
@@ -154,12 +198,24 @@ impl UeventListener {
             return Ok(None);
         }
 
-        let mut pfd = libc::pollfd {
-            fd: raw_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        drain_eventfd(&inner.wakeup_fd);
+        if let Some(ev) = Self::try_recv_synthetic(&inner) {
+            return Ok(Some(ev));
+        }
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: inner.wakeup_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -167,7 +223,16 @@ impl UeventListener {
             }
             return Err(err);
         }
-        if rc == 0 || (pfd.revents & libc::POLLIN) == 0 {
+        if rc == 0 {
+            return Ok(None);
+        }
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            drain_eventfd(&inner.wakeup_fd);
+            if let Some(ev) = Self::try_recv_synthetic(&inner) {
+                return Ok(Some(ev));
+            }
+        }
+        if (pfds[0].revents & libc::POLLIN) == 0 {
             return Ok(None);
         }
 
@@ -201,7 +266,12 @@ const SKIP_COLDPLUG_BUSES: &[&str] = &[
     "workqueue",
 ];
 
-fn trigger_bus_devices(bus_dir: &Path, stop: &AtomicBool) {
+fn trigger_bus_devices(
+    bus_dir: &Path,
+    bus_name: &str,
+    stop: &AtomicBool,
+    synthetic: Option<(&mpsc::Sender<Uevent>, &OwnedFd)>,
+) {
     let devices_dir = bus_dir.join("devices");
     let Ok(entries) = fs::read_dir(&devices_dir) else {
         return;
@@ -214,6 +284,24 @@ fn trigger_bus_devices(bus_dir: &Path, stop: &AtomicBool) {
         if dev_path.join("driver").exists() {
             continue;
         }
+        if let Some((tx, wakeup_fd)) = synthetic
+            && let Ok(raw_modalias) = fs::read_to_string(dev_path.join("modalias"))
+        {
+            let modalias = raw_modalias.trim();
+            if !modalias.is_empty()
+                && tx
+                    .send(Uevent {
+                        action: "add".to_string(),
+                        subsystem: bus_name.to_string(),
+                        modalias: Some(modalias.to_string()),
+                        ..Default::default()
+                    })
+                    .is_ok()
+            {
+                signal_eventfd(wakeup_fd);
+                continue;
+            }
+        }
         let uevent_path = dev_path.join("uevent");
         if uevent_path.is_file() {
             let _ = fs::write(&uevent_path, b"add\n");
@@ -224,7 +312,16 @@ fn trigger_bus_devices(bus_dir: &Path, stop: &AtomicBool) {
 /// Triggers coldplug uevents for unbound devices under `/sys/bus/*/devices/*`
 /// (prioritizing storage/input buses), plus `/sys/class/block`, falling back to
 /// walking `/sys/devices` when `bus/` is absent. Exits early if `stop` is set.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn trigger_coldplug(sys_dir: &Path, stop: &AtomicBool) {
+    trigger_coldplug_with_sender(sys_dir, stop, None);
+}
+
+fn trigger_coldplug_with_sender(
+    sys_dir: &Path,
+    stop: &AtomicBool,
+    synthetic: Option<(&mpsc::Sender<Uevent>, &OwnedFd)>,
+) {
     let bus_root = sys_dir.join("bus");
     if bus_root.is_dir() {
         for &bname in PRIORITY_COLDPLUG_BUSES {
@@ -233,7 +330,7 @@ pub fn trigger_coldplug(sys_dir: &Path, stop: &AtomicBool) {
             }
             let bdir = bus_root.join(bname);
             if bdir.is_dir() {
-                trigger_bus_devices(&bdir, stop);
+                trigger_bus_devices(&bdir, bname, stop, synthetic);
             }
         }
         if let Ok(buses) = fs::read_dir(&bus_root) {
@@ -249,7 +346,7 @@ pub fn trigger_coldplug(sys_dir: &Path, stop: &AtomicBool) {
                 {
                     continue;
                 }
-                trigger_bus_devices(&entry.path(), stop);
+                trigger_bus_devices(&entry.path(), bname, stop, synthetic);
             }
         }
         if let Ok(blocks) = fs::read_dir(sys_dir.join("class/block")) {
@@ -366,6 +463,49 @@ mod tests {
         assert_eq!(fs::read_to_string(unbound.join("uevent")).unwrap(), "add\n");
         assert_eq!(fs::read_to_string(bound.join("uevent")).unwrap(), "");
         assert_eq!(fs::read_to_string(virt.join("uevent")).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coldplug_reads_modalias_directly_in_userspace_when_sender_provided() {
+        let dir = std::env::temp_dir().join(format!(
+            "rooster_coldplug_direct_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let with_modalias = dir.join("bus/pci/devices/0000:00:01.0");
+        let without_modalias = dir.join("bus/pci/devices/0000:00:02.0");
+        fs::create_dir_all(&with_modalias).unwrap();
+        fs::create_dir_all(&without_modalias).unwrap();
+        fs::write(with_modalias.join("modalias"), "pci:v00001AF4d00001001\n").unwrap();
+        fs::write(with_modalias.join("uevent"), "").unwrap();
+        fs::write(without_modalias.join("uevent"), "").unwrap();
+
+        let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(raw_efd >= 0);
+        let wakeup_fd = unsafe { OwnedFd::from_raw_fd(raw_efd) };
+        let (tx, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+
+        trigger_coldplug_with_sender(&dir, &stop, Some((&tx, &wakeup_fd)));
+
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev.action, "add");
+        assert_eq!(ev.subsystem, "pci");
+        assert_eq!(ev.modalias.as_deref(), Some("pci:v00001AF4d00001001"));
+        assert!(rx.try_recv().is_err());
+
+        // Direct modalias path skipped writing to sysfs uevent; fallback path wrote "add\n".
+        assert_eq!(
+            fs::read_to_string(with_modalias.join("uevent")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            fs::read_to_string(without_modalias.join("uevent")).unwrap(),
+            "add\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
