@@ -194,6 +194,12 @@ pub struct ZfsConfig {
     pub force_import: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClevisConfig {
+    pub enable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InitConfig {
@@ -208,6 +214,7 @@ pub struct InitConfig {
     pub lvm: LvmConfig,
     pub mdraid: MdraidConfig,
     pub zfs: ZfsConfig,
+    pub clevis: ClevisConfig,
 }
 
 impl Default for InitConfig {
@@ -224,6 +231,7 @@ impl Default for InitConfig {
             lvm: LvmConfig::default(),
             mdraid: MdraidConfig::default(),
             zfs: ZfsConfig::default(),
+            clevis: ClevisConfig::default(),
         }
     }
 }
@@ -249,6 +257,7 @@ pub struct GeneratorConfig {
     pub lvm: LvmConfig,
     pub mdraid: MdraidConfig,
     pub zfs: ZfsConfig,
+    pub clevis: ClevisConfig,
 }
 
 impl Default for GeneratorConfig {
@@ -271,6 +280,7 @@ impl Default for GeneratorConfig {
             lvm: LvmConfig::default(),
             mdraid: MdraidConfig::default(),
             zfs: ZfsConfig::default(),
+            clevis: ClevisConfig::default(),
         }
     }
 }
@@ -315,6 +325,19 @@ mod tests {
         assert!(cfg.zfs.pool.is_none());
         assert!(cfg.zfs.cachefile.is_none());
         assert!(cfg.zfs.hostid.is_none());
+        assert!(!cfg.clevis.enable);
+    }
+
+    #[test]
+    fn clevis_config_roundtrip() {
+        let cfg = GeneratorConfig {
+            clevis: ClevisConfig { enable: true },
+            ..GeneratorConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+        assert!(parsed.clevis.enable);
     }
 
     #[test]

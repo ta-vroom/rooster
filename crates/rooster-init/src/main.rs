@@ -1,4 +1,6 @@
 mod blkid;
+#[cfg(feature = "clevis")]
+mod clevis;
 #[cfg(any(feature = "luks2", feature = "verity", feature = "lvm"))]
 mod dm;
 #[cfg(feature = "ssh")]
@@ -16,7 +18,7 @@ mod mdraid;
 mod modules;
 #[cfg(feature = "net")]
 mod net;
-#[cfg(any(feature = "fido2", feature = "ssh"))]
+#[cfg(any(feature = "fido2", feature = "ssh", feature = "clevis"))]
 mod p256;
 #[cfg(feature = "luks2")]
 mod prompt;
@@ -44,32 +46,40 @@ use crate::ssh::{HostKey, SshUnlockServer, parse_authorized_keys, parse_openssh_
 use crate::uevent::UeventListener;
 #[cfg(feature = "ab")]
 use rooster_common::ab::{AB_STATE_SIZE, AbState, Slot};
-#[cfg(feature = "luks2")]
-use rooster_common::cmdline::LuksMapping;
 #[cfg(any(feature = "verity", feature = "ab"))]
 use rooster_common::cmdline::parse_root_spec;
 use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline};
+#[cfg(feature = "luks2")]
+use rooster_common::cmdline::{KeyfileSource, LuksHeaderSource, LuksMapping};
 #[cfg(feature = "net")]
 use rooster_common::cmdline::{parse_ipv4, parse_ipv4_cidr};
 use rooster_common::config::InitConfig;
 use rooster_common::features::{INIT_FEATURES_PREFIX, INIT_FEATURES_SUFFIX};
 use std::fs as stdfs;
-#[cfg(feature = "ab")]
+#[cfg(any(feature = "luks2", feature = "ab"))]
 use std::fs::OpenOptions;
 use std::io;
-#[cfg(any(feature = "verity", feature = "ab"))]
+#[cfg(any(feature = "luks2", feature = "verity", feature = "ab"))]
 use std::io::Read;
-#[cfg(feature = "ab")]
+#[cfg(any(feature = "luks2", feature = "ab"))]
 use std::io::Write;
+#[cfg(feature = "luks2")]
+use std::io::{Seek, SeekFrom};
 #[cfg(feature = "ssh")]
 use std::net::SocketAddr;
+#[cfg(feature = "luks2")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(feature = "luks2")]
+use zeroize::Zeroizing;
 
 const ENABLED_FEATURES: &[&str] = &[
     #[cfg(feature = "ab")]
     "ab",
+    #[cfg(feature = "clevis")]
+    "clevis",
     #[cfg(feature = "fido2")]
     "fido2",
     #[cfg(feature = "luks2")]
@@ -438,7 +448,9 @@ fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>,
         "aesni_intel",
         "cbc",
         "essiv",
+        "sha1_generic",
         "sha256_generic",
+        "sha512_generic",
         "cryptd",
         "crypto_simd",
     ] {
@@ -490,6 +502,277 @@ fn load_dm_verity_modules(
 }
 
 #[cfg(feature = "luks2")]
+const MAX_LUKS_AUX_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "luks2")]
+fn read_file_slice(
+    path: &Path,
+    offset: u64,
+    size: Option<usize>,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut f = stdfs::File::open(path)?;
+    if offset > 0 {
+        f.seek(SeekFrom::Start(offset))?;
+    }
+    let max_read = size
+        .unwrap_or(MAX_LUKS_AUX_FILE_BYTES)
+        .min(MAX_LUKS_AUX_FILE_BYTES);
+    let mut out = Zeroizing::new(Vec::new());
+    let mut limited = f.take(max_read as u64);
+    limited.read_to_end(&mut out)?;
+    if let Some(req_size) = size
+        && out.len() < req_size
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "short read from {} (expected {} bytes, got {})",
+                path.display(),
+                req_size,
+                out.len()
+            ),
+        ));
+    }
+    if out.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("empty file/slice at {}", path.display()),
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "luks2")]
+#[allow(clippy::too_many_arguments)]
+fn read_from_device_file(
+    dev_spec: &RootSpec,
+    fstype_override: Option<&str>,
+    rel_path: &str,
+    offset: u64,
+    size: Option<usize>,
+    mount_tag: &str,
+    probe_opts: ProbeOpts,
+    params: &BootParams,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let probe = discover_block_device(
+        dev_spec, probe_opts, params, loader, listener, timeout, logger,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("timed out waiting for auxiliary LUKS device ({dev_spec:?})"),
+        )
+    })?;
+
+    let mnt_dir = PathBuf::from(format!("/run/rooster/aux-{mount_tag}"));
+    stdfs::create_dir_all(&mnt_dir)?;
+    let mnt_str = mnt_dir.to_string_lossy().into_owned();
+    let dev_str = probe.dev_path.to_string_lossy().into_owned();
+    let flags =
+        (libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong;
+
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(fs) = fstype_override {
+        candidates.push(fs);
+    } else if let Some(ref info) = probe.fs {
+        candidates.push(info.fs_type);
+    } else {
+        candidates.extend(["ext4", "vfat", "ext2", "xfs", "btrfs"]);
+    }
+
+    let mut mounted = false;
+    let mut last_err = None;
+    for fs_cand in candidates {
+        match syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None) {
+            Ok(()) => {
+                mounted = true;
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
+                let _ = loader.load_module(fs_cand, Some(logger));
+                match syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None) {
+                    Ok(()) => {
+                        mounted = true;
+                        break;
+                    }
+                    Err(e2) => last_err = Some(e2),
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if !mounted {
+        let _ = stdfs::remove_dir(&mnt_dir);
+        return Err(last_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to mount {} for {rel_path}",
+                    probe.dev_path.display()
+                ),
+            )
+        }));
+    }
+
+    let file_path = mnt_dir.join(rel_path.trim_start_matches('/'));
+    let read_res = read_file_slice(&file_path, offset, size);
+    let _ = syscall::umount2(&mnt_str, 0);
+    let _ = stdfs::remove_dir(&mnt_dir);
+    read_res
+}
+
+#[cfg(feature = "luks2")]
+#[allow(clippy::too_many_arguments)]
+fn resolve_luks_header_path(
+    mapping: &LuksMapping,
+    data_dev_path: &Path,
+    vol_idx: usize,
+    probe_opts: ProbeOpts,
+    params: &BootParams,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let Some(ref hdr_src) = mapping.header else {
+        return Ok((data_dev_path.to_path_buf(), None));
+    };
+
+    match hdr_src {
+        LuksHeaderSource::PathOrDevice(RootSpec::Path(p)) if !p.starts_with("/dev/") => {
+            let path = PathBuf::from(p);
+            if !path.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "detached LUKS header not found in initramfs: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok((path, None))
+        }
+        LuksHeaderSource::PathOrDevice(spec) => {
+            let hdr_probe =
+                discover_block_device(spec, probe_opts, params, loader, listener, timeout, logger)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("timed out waiting for detached LUKS header device ({spec:?})"),
+                        )
+                    })?;
+            Ok((hdr_probe.dev_path, None))
+        }
+        LuksHeaderSource::DeviceFile {
+            device,
+            fstype,
+            path,
+        } => {
+            let data = read_from_device_file(
+                device,
+                fstype.as_deref(),
+                path,
+                0,
+                None,
+                &format!("hdr-{vol_idx}"),
+                probe_opts,
+                params,
+                loader,
+                listener,
+                timeout,
+                logger,
+            )?;
+            stdfs::create_dir_all("/run/rooster")?;
+            let tmp_path = PathBuf::from(format!("/run/rooster/luks-header-{vol_idx}"));
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            tmp.write_all(&data)?;
+            tmp.sync_all()?;
+            Ok((tmp_path.clone(), Some(tmp_path)))
+        }
+    }
+}
+
+#[cfg(feature = "luks2")]
+#[allow(clippy::too_many_arguments)]
+fn preload_luks_keyfiles(
+    mapping: &LuksMapping,
+    vol_idx: usize,
+    probe_opts: ProbeOpts,
+    params: &BootParams,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut loaded = Vec::new();
+    for (kf_idx, kf) in mapping.keyfiles.iter().enumerate() {
+        let res = match &kf.source {
+            KeyfileSource::Initramfs { path } => {
+                read_file_slice(Path::new(path), kf.offset, kf.size)
+            }
+            KeyfileSource::RawDevice { device } => {
+                match discover_block_device(
+                    device, probe_opts, params, loader, listener, timeout, logger,
+                ) {
+                    Some(dev_probe) => read_file_slice(&dev_probe.dev_path, kf.offset, kf.size),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out waiting for raw keyfile device ({device:?})"),
+                    )),
+                }
+            }
+            KeyfileSource::DeviceFile {
+                device,
+                fstype,
+                path,
+            } => read_from_device_file(
+                device,
+                fstype.as_deref(),
+                path,
+                kf.offset,
+                kf.size,
+                &format!("kf-{vol_idx}-{kf_idx}"),
+                probe_opts,
+                params,
+                loader,
+                listener,
+                timeout,
+                logger,
+            ),
+        };
+        match res {
+            Ok(bytes) => {
+                logger.debug(&format!(
+                    "loaded keyfile #{} ({} bytes) for {}",
+                    kf_idx + 1,
+                    bytes.len(),
+                    mapping.name
+                ));
+                loaded.push(bytes);
+            }
+            Err(e) => {
+                logger.warn(&format!(
+                    "failed to load keyfile #{} for {}: {e}",
+                    kf_idx + 1,
+                    mapping.name
+                ));
+            }
+        }
+    }
+    loaded
+}
+
+#[cfg(feature = "luks2")]
 #[allow(clippy::too_many_arguments)]
 fn unlock_luks_mappings(
     mappings: &[LuksMapping],
@@ -497,18 +780,15 @@ fn unlock_luks_mappings(
     params: &BootParams,
     enable_tpm2: bool,
     enable_fido2: bool,
+    enable_clevis: bool,
+    network_available: bool,
     #[cfg(feature = "ssh")] ssh_server: Option<&SshUnlockServer>,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> io::Result<()> {
-    #[cfg(feature = "ssh")]
-    let mappings_iter = mappings.iter().enumerate();
-    #[cfg(not(feature = "ssh"))]
-    let mappings_iter = mappings.iter().map(|m| (0usize, m));
-
-    for (vol_idx, mapping) in mappings_iter {
+    for (vol_idx, mapping) in mappings.iter().enumerate() {
         logger.info(&format!(
             "waiting for encrypted device {:?} -> {}",
             mapping.device, mapping.name
@@ -525,7 +805,7 @@ fn unlock_luks_mappings(
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("timed out waiting for LUKS2 device ({:?})", mapping.device),
+                format!("timed out waiting for LUKS device ({:?})", mapping.device),
             )
         })?;
 
@@ -533,39 +813,78 @@ fn unlock_luks_mappings(
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "missing major:minor for LUKS2 backing device {}",
+                    "missing major:minor for LUKS backing device {}",
                     probe.dev_path.display()
                 ),
             )
         })?;
 
-        let mut dev_file = stdfs::File::open(&probe.dev_path)?;
-        let header = luks2::parse_luks2_header(&mut dev_file)?;
-        logger.debug(&format!(
-            "LUKS2 header on {}: uuid={} label={:?}",
-            probe.dev_path.display(),
-            header.uuid,
-            header.label
-        ));
-        drop(dev_file);
-
-        let unlocked = prompt::coordinate_luks_unlock(
+        let (header_path, temp_header) = resolve_luks_header_path(
+            mapping,
             &probe.dev_path,
+            vol_idx,
+            probe_opts,
+            params,
+            loader,
+            listener,
+            timeout,
+            logger,
+        )?;
+
+        let parse_res = (|| -> io::Result<luks2::LuksHeader> {
+            let mut hdr_file = stdfs::File::open(&header_path)?;
+            luks2::parse_luks_header(&mut hdr_file)
+        })();
+        let header = match parse_res {
+            Ok(h) => h,
+            Err(e) => {
+                if let Some(ref tmp) = temp_header {
+                    let _ = stdfs::remove_file(tmp);
+                }
+                return Err(e);
+            }
+        };
+        logger.debug(&format!(
+            "LUKS{} header on {}: uuid={} label={:?}",
+            header.version(),
+            header_path.display(),
+            header.uuid(),
+            header.label()
+        ));
+
+        let preloaded_keyfiles = preload_luks_keyfiles(
+            mapping, vol_idx, probe_opts, params, loader, listener, timeout, logger,
+        );
+
+        let unlocked_res = prompt::coordinate_luks_unlock(
+            &probe.dev_path,
+            &header_path,
             &header,
             mapping,
             vol_idx,
+            &preloaded_keyfiles,
             enable_tpm2,
             enable_fido2,
+            enable_clevis,
+            network_available,
             #[cfg(feature = "ssh")]
             ssh_server,
             loader,
             logger,
-        )?;
+        );
+        if let Some(ref tmp) = temp_header {
+            let _ = stdfs::remove_file(tmp);
+        }
+        let unlocked = unlocked_res?;
 
         let vol = unlocked.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("failed to unlock LUKS2 volume {}", mapping.name),
+                format!(
+                    "failed to unlock LUKS{} volume {}",
+                    header.version(),
+                    mapping.name
+                ),
             )
         })?;
 
@@ -574,7 +893,8 @@ fn unlock_luks_mappings(
 
         let mapper_path = dm::activate_crypt_device(mapping, &probe.dev_path, maj_min, &vol)?;
         logger.info(&format!(
-            "unlocked LUKS2 volume {} -> {}",
+            "unlocked LUKS{} volume {} -> {}",
+            vol.luks_version,
             probe.dev_path.display(),
             mapper_path.display()
         ));
@@ -1549,6 +1869,10 @@ fn run() -> io::Result<()> {
                 allow_discards: false,
                 no_read_workqueue: false,
                 no_write_workqueue: false,
+                keyfiles: Vec::new(),
+                keyfile_offset: 0,
+                keyfile_size: None,
+                header: None,
             });
         }
         list
@@ -1562,10 +1886,21 @@ fn run() -> io::Result<()> {
         logger.warn("SSH unlock requested, but rooster-init was built without the 'ssh' feature");
     }
 
+    #[cfg(not(feature = "clevis"))]
+    if has_luks_mappings && params.luks_clevis && config.clevis.enable {
+        logger.warn(
+            "Clevis auto-unlock configured, but rooster-init was built without the 'clevis' feature",
+        );
+    }
+
+    #[cfg(feature = "net")]
+    let clevis_wants_net =
+        cfg!(feature = "clevis") && has_luks_mappings && params.luks_clevis && config.clevis.enable;
     #[cfg(all(feature = "net", feature = "ssh"))]
-    let net_cfg = resolve_effective_network(&params, &config, ssh_cfg.is_some());
+    let net_cfg =
+        resolve_effective_network(&params, &config, ssh_cfg.is_some() || clevis_wants_net);
     #[cfg(all(feature = "net", not(feature = "ssh")))]
-    let net_cfg = resolve_effective_network(&params, &config, false);
+    let net_cfg = resolve_effective_network(&params, &config, clevis_wants_net);
     #[cfg(not(feature = "net"))]
     if params.neednet
         || config.network.enable
@@ -1607,6 +1942,11 @@ fn run() -> io::Result<()> {
         None
     };
 
+    #[cfg(all(feature = "luks2", feature = "net"))]
+    let network_available = configured_net.is_some();
+    #[cfg(all(feature = "luks2", not(feature = "net")))]
+    let network_available = false;
+
     #[cfg(feature = "luks2")]
     let unlock_res = unlock_luks_mappings(
         &effective_luks_mappings,
@@ -1614,6 +1954,8 @@ fn run() -> io::Result<()> {
         &params,
         params.luks_tpm2,
         params.luks_fido2,
+        params.luks_clevis,
+        network_available,
         #[cfg(feature = "ssh")]
         ssh_server.as_ref(),
         &mut loader,

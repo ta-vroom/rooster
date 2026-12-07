@@ -225,8 +225,13 @@ pub fn activate_crypt_device(
     let spec_size = std::mem::size_of::<DmTargetSpec>();
 
     // 1. DM_DEV_CREATE
+    let prefix = if vol.luks_version == 1 {
+        "CRYPT-LUKS1"
+    } else {
+        "CRYPT-LUKS2"
+    };
     let dm_uuid = format!(
-        "CRYPT-LUKS2-{}-{}",
+        "{prefix}-{}-{}",
         vol.luks_uuid.replace('-', ""),
         mapping.name
     );
@@ -730,6 +735,7 @@ mod tests {
     #[test]
     fn formats_dm_crypt_table_params() {
         let vol = UnlockedVolume {
+            luks_version: 2,
             volume_key: Zeroizing::new(vec![0xab, 0xcd, 0xef, 0x01]),
             luks_uuid: "1234-5678".to_string(),
             cipher: "aes-xts-plain64".to_string(),
@@ -744,15 +750,29 @@ mod tests {
             allow_discards: false,
             no_read_workqueue: false,
             no_write_workqueue: false,
+            keyfiles: Vec::new(),
+            keyfile_offset: 0,
+            keyfile_size: None,
+            header: None,
         };
         assert_eq!(
             format_dm_crypt_params(&plain, (254, 2), &vol).as_str(),
             "aes-xts-plain64 abcdef01 0 254:2 32768"
         );
 
+        let vol_detached = UnlockedVolume {
+            luks_version: 1,
+            data_offset_bytes: 0,
+            ..vol
+        };
+        assert_eq!(
+            format_dm_crypt_params(&plain, (254, 2), &vol_detached).as_str(),
+            "aes-xts-plain64 abcdef01 0 254:2 0"
+        );
+
         let vol_4k = UnlockedVolume {
             sector_size: 4096,
-            ..vol
+            ..vol_detached
         };
         let opts = LuksMapping {
             allow_discards: true,
@@ -762,7 +782,7 @@ mod tests {
         };
         assert_eq!(
             format_dm_crypt_params(&opts, (8, 2), &vol_4k).as_str(),
-            "aes-xts-plain64 abcdef01 0 8:2 32768 4 sector_size:4096 allow_discards no_read_workqueue no_write_workqueue"
+            "aes-xts-plain64 abcdef01 0 8:2 0 4 sector_size:4096 allow_discards no_read_workqueue no_write_workqueue"
         );
     }
 

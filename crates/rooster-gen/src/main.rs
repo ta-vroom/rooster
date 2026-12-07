@@ -102,6 +102,9 @@ enum Commands {
         /// Path to ZFS pool cachefile to bundle (defaults to /etc/zfs/zpool.cache if present)
         #[arg(long)]
         zfs_cachefile: Option<PathBuf>,
+        /// Enable Clevis (Tang/NBDE) automatic LUKS unlock (enables early network)
+        #[arg(long)]
+        enable_clevis: bool,
     },
     /// Inspect an existing initramfs image
     Inspect {
@@ -212,6 +215,7 @@ fn main() {
             enable_mdraid,
             enable_zfs,
             zfs_cachefile,
+            enable_clevis,
         } => {
             let mut gen_cfg = if let Some(cfg_path) = config {
                 let raw = match fs::read_to_string(&cfg_path) {
@@ -280,6 +284,10 @@ fn main() {
             if let Some(cachefile_path) = zfs_cachefile {
                 gen_cfg.zfs.enable = true;
                 gen_cfg.zfs.cachefile = Some(cachefile_path.to_string_lossy().into_owned());
+            }
+            if enable_clevis {
+                gen_cfg.clevis.enable = true;
+                gen_cfg.network.enable = true;
             }
             gen_cfg.modules.extend(add_modules);
             gen_cfg.modules_force_load.extend(force_load);
@@ -391,6 +399,9 @@ fn main() {
                             "storage: lvm={}, mdraid={}, zfs={}, zfs_pool={:?}",
                             cfg.lvm.enable, cfg.mdraid.enable, cfg.zfs.enable, cfg.zfs.pool
                         );
+                    }
+                    if cfg.clevis.enable {
+                        println!("clevis: enable=true");
                     }
                 }
                 if list {

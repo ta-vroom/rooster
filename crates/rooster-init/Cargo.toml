@@ -9,7 +9,7 @@ name = "rooster-init"
 path = "src/main.rs"
 
 [features]
-default = ["luks2", "tpm2", "fido2", "net", "ssh", "verity", "ab", "selinux", "lvm", "mdraid", "zfs"]
+default = ["luks2", "tpm2", "fido2", "clevis", "net", "ssh", "verity", "ab", "selinux", "lvm", "mdraid", "zfs"]
 luks2 = [
     "dep:serde",
     "dep:argon2",
@@ -23,6 +23,7 @@ luks2 = [
 ]
 tpm2 = ["luks2"]
 fido2 = ["luks2"]
+clevis = ["net", "luks2"]
 net = []
 ssh = ["net", "luks2"]
 verity = ["dep:base64"]
