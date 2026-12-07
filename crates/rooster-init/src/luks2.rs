@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use pbkdf2::pbkdf2_hmac;
 use serde::Deserialize;
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use xts_mode::{Xts128, get_tweak_default};
 use zeroize::{Zeroize, Zeroizing};
@@ -45,10 +45,6 @@ pub struct Luks2Metadata {
     #[serde(default)]
     pub digests: BTreeMap<String, DigestEntry>,
     #[serde(default)]
-    #[cfg_attr(
-        not(any(feature = "tpm2", feature = "fido2", feature = "clevis", test)),
-        allow(dead_code)
-    )]
     pub tokens: BTreeMap<String, serde_json::Value>,
 }
 
@@ -150,7 +146,6 @@ impl LuksHeader {
     }
 }
 
-#[cfg(any(feature = "tpm2", feature = "fido2", feature = "clevis", test))]
 fn parse_token_keyslots(val: &serde_json::Value) -> Vec<String> {
     val.get("keyslots")
         .and_then(|v| v.as_array())
@@ -417,59 +412,71 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
+const SHA1_INIT: [u32; 5] = [
+    0x6745_2301,
+    0xEFCD_AB89,
+    0x98BA_DCFE,
+    0x1032_5476,
+    0xC3D2_E1F0,
+];
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+#[inline]
+fn sha1_compress(h: &mut [u32; 5], block: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
-                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
     }
+
+    let [mut a, mut b, mut c, mut d, mut e] = *h;
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+            20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+            _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(wi);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+}
+
+fn sha1_finalize_block(mut h: [u32; 5], data: &[u8], prefix_bytes: u64) -> [u8; 20] {
+    let mut block = [0u8; 64];
+    let mut offset = 0usize;
+    while data.len() - offset >= 64 {
+        block.copy_from_slice(&data[offset..offset + 64]);
+        sha1_compress(&mut h, &block);
+        offset += 64;
+    }
+    let rem = data.len() - offset;
+    block.fill(0);
+    block[..rem].copy_from_slice(&data[offset..]);
+    block[rem] = 0x80;
+    if rem >= 56 {
+        sha1_compress(&mut h, &block);
+        block.fill(0);
+    }
+    let total_bits = prefix_bytes.wrapping_add(data.len() as u64).wrapping_mul(8);
+    block[56..64].copy_from_slice(&total_bits.to_be_bytes());
+    sha1_compress(&mut h, &block);
 
     let mut out = [0u8; 20];
     for (i, word) in h.iter().enumerate() {
@@ -478,44 +485,96 @@ pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
     out
 }
 
-fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
-    let mut k_block = Zeroizing::new([0u8; 64]);
-    if key.len() > 64 {
-        let hashed = sha1_digest(key);
-        k_block[..20].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
+pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    sha1_finalize_block(SHA1_INIT, data, 0)
+}
+
+struct HmacSha1Midstate {
+    ipad: [u32; 5],
+    opad: [u32; 5],
+}
+
+impl Drop for HmacSha1Midstate {
+    fn drop(&mut self) {
+        self.ipad.zeroize();
+        self.opad.zeroize();
+    }
+}
+
+impl HmacSha1Midstate {
+    fn new(key: &[u8]) -> Self {
+        let mut k_block = Zeroizing::new([0u8; 64]);
+        if key.len() > 64 {
+            let hashed = sha1_digest(key);
+            k_block[..20].copy_from_slice(&hashed);
+        } else {
+            k_block[..key.len()].copy_from_slice(key);
+        }
+
+        let mut pad = Zeroizing::new([0u8; 64]);
+        for (dst, &b) in pad.iter_mut().zip(k_block.iter()) {
+            *dst = b ^ 0x36;
+        }
+        let mut ipad = SHA1_INIT;
+        sha1_compress(&mut ipad, &pad);
+
+        for (dst, &b) in pad.iter_mut().zip(k_block.iter()) {
+            *dst = b ^ 0x5c;
+        }
+        let mut opad = SHA1_INIT;
+        sha1_compress(&mut opad, &pad);
+
+        Self { ipad, opad }
     }
 
-    let mut inner = Vec::with_capacity(64 + data.len());
-    for &b in k_block.iter() {
-        inner.push(b ^ 0x36);
-    }
-    inner.extend_from_slice(data);
-    let inner_hash = sha1_digest(&inner);
-    inner.zeroize();
+    #[inline]
+    fn mac_block_20(&self, msg: &[u8; 20]) -> [u8; 20] {
+        const LEN_BITS_BYTES: [u8; 8] = 672u64.to_be_bytes();
+        let mut block = [0u8; 64];
+        block[..20].copy_from_slice(msg);
+        block[20] = 0x80;
+        block[56..64].copy_from_slice(&LEN_BITS_BYTES);
 
-    let mut outer = [0u8; 64 + 20];
-    for (i, &b) in k_block.iter().enumerate() {
-        outer[i] = b ^ 0x5c;
+        let mut inner_h = self.ipad;
+        sha1_compress(&mut inner_h, &block);
+
+        block.fill(0);
+        for (i, word) in inner_h.iter().enumerate() {
+            block[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        block[20] = 0x80;
+        block[56..64].copy_from_slice(&LEN_BITS_BYTES);
+
+        let mut outer_h = self.opad;
+        sha1_compress(&mut outer_h, &block);
+
+        let mut out = [0u8; 20];
+        for (i, word) in outer_h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
     }
-    outer[64..].copy_from_slice(&inner_hash);
-    sha1_digest(&outer)
+
+    fn mac_slice(&self, data: &[u8]) -> [u8; 20] {
+        let inner_hash = sha1_finalize_block(self.ipad, data, 64);
+        sha1_finalize_block(self.opad, &inner_hash, 64)
+    }
 }
 
 fn pbkdf2_hmac_sha1(pass: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+    let state = HmacSha1Midstate::new(pass);
     let mut block_idx = 1u32;
     let mut offset = 0usize;
-    let mut salt_buf = Vec::with_capacity(salt.len() + 4);
+    let mut salt_buf = Zeroizing::new(Vec::with_capacity(salt.len() + 4));
     while offset < out.len() {
         salt_buf.clear();
         salt_buf.extend_from_slice(salt);
         salt_buf.extend_from_slice(&block_idx.to_be_bytes());
 
-        let mut u = hmac_sha1(pass, &salt_buf);
+        let mut u = state.mac_slice(&salt_buf);
         let mut t = u;
         for _ in 1..iterations {
-            u = hmac_sha1(pass, &u);
+            u = state.mac_block_20(&u);
             for (dst, &src) in t.iter_mut().zip(u.iter()) {
                 *dst ^= src;
             }
@@ -748,20 +807,29 @@ pub fn parse_luksmeta_clevis_tokens<R: Read + Seek>(
         file_len.min(16 * 1024 * 1024)
     };
 
-    let mut hdr_buf = [0u8; 272];
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let mut chunk_buf = vec![0u8; CHUNK_SIZE];
     let mut found_hdr = None;
-    let mut off = 4096u64;
-    while off + 272 <= scan_limit {
-        reader.seek(SeekFrom::Start(off))?;
-        reader.read_exact(&mut hdr_buf)?;
-        if &hdr_buf[0..8] == LUKSMETA_MAGIC {
-            let ver = u32::from_be_bytes(hdr_buf[8..12].try_into().unwrap());
-            if ver == 1 {
-                found_hdr = Some(hdr_buf);
-                break;
+    let mut base_off = 4096u64;
+    while base_off + 272 <= scan_limit && found_hdr.is_none() {
+        let to_read = (scan_limit - base_off).min(CHUNK_SIZE as u64) as usize;
+        reader.seek(SeekFrom::Start(base_off))?;
+        reader.read_exact(&mut chunk_buf[..to_read])?;
+        let mut rel = 0usize;
+        while rel + 272 <= to_read {
+            let hdr_slice = &chunk_buf[rel..rel + 272];
+            if &hdr_slice[0..8] == LUKSMETA_MAGIC {
+                let ver = u32::from_be_bytes(hdr_slice[8..12].try_into().unwrap());
+                if ver == 1 {
+                    let mut hdr = [0u8; 272];
+                    hdr.copy_from_slice(hdr_slice);
+                    found_hdr = Some(hdr);
+                    break;
+                }
             }
+            rel += 4096;
         }
-        off += 4096;
+        base_off += CHUNK_SIZE as u64;
     }
 
     let Some(hdr) = found_hdr else {
@@ -1067,33 +1135,34 @@ fn af_diffuse(data: &mut [u8], hash: &str) -> io::Result<()> {
         }
     };
 
+    let mut digest_buf = [0u8; 64];
+    let mut sha1_in = [0u8; 24];
     let mut offset = 0usize;
     let mut counter = 0u32;
     while offset < data.len() {
         let chunk_len = (data.len() - offset).min(digest_len);
         let iv = counter.to_be_bytes();
-        let digest = match hash {
+        match hash {
             "sha1" => {
-                let mut input = Vec::with_capacity(4 + chunk_len);
-                input.extend_from_slice(&iv);
-                input.extend_from_slice(&data[offset..offset + chunk_len]);
-                sha1_digest(&input).to_vec()
+                sha1_in[..4].copy_from_slice(&iv);
+                sha1_in[4..4 + chunk_len].copy_from_slice(&data[offset..offset + chunk_len]);
+                digest_buf[..20].copy_from_slice(&sha1_digest(&sha1_in[..4 + chunk_len]));
             }
             "sha256" => {
                 let mut h = Sha256::new();
                 h.update(iv);
                 h.update(&data[offset..offset + chunk_len]);
-                h.finalize().to_vec()
+                digest_buf[..32].copy_from_slice(&h.finalize());
             }
             "sha512" => {
                 let mut h = Sha512::new();
                 h.update(iv);
                 h.update(&data[offset..offset + chunk_len]);
-                h.finalize().to_vec()
+                digest_buf[..64].copy_from_slice(&h.finalize());
             }
             _ => unreachable!(),
-        };
-        data[offset..offset + chunk_len].copy_from_slice(&digest[..chunk_len]);
+        }
+        data[offset..offset + chunk_len].copy_from_slice(&digest_buf[..chunk_len]);
         offset += chunk_len;
         counter += 1;
     }
@@ -1291,6 +1360,44 @@ pub fn unlock_luks_with_keyslots<R: Read + Seek>(
     }
 }
 
+fn ordered_luks2_keyslots<'a>(
+    header: &'a Luks2Header,
+    allowed_keyslots: Option<&[String]>,
+) -> Vec<(&'a String, &'a Keyslot)> {
+    if let Some(allowed) = allowed_keyslots
+        && !allowed.is_empty()
+    {
+        return header
+            .metadata
+            .keyslots
+            .iter()
+            .filter(|(slot_id, _)| allowed.iter().any(|id| id == *slot_id))
+            .collect();
+    }
+
+    let token_slots: HashSet<String> = header
+        .metadata
+        .tokens
+        .values()
+        .flat_map(parse_token_keyslots)
+        .collect();
+    if token_slots.is_empty() {
+        return header.metadata.keyslots.iter().collect();
+    }
+
+    let mut non_token = Vec::with_capacity(header.metadata.keyslots.len());
+    let mut token_backed = Vec::new();
+    for entry in &header.metadata.keyslots {
+        if token_slots.contains(entry.0) {
+            token_backed.push(entry);
+        } else {
+            non_token.push(entry);
+        }
+    }
+    non_token.extend(token_backed);
+    non_token
+}
+
 pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
     reader: &mut R,
     header: &Luks2Header,
@@ -1299,13 +1406,7 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
 ) -> io::Result<Option<UnlockedVolume>> {
     let mut last_err: Option<io::Error> = None;
 
-    for (slot_id, slot) in &header.metadata.keyslots {
-        if let Some(allowed) = allowed_keyslots
-            && !allowed.is_empty()
-            && !allowed.iter().any(|id| id == slot_id)
-        {
-            continue;
-        }
+    for (slot_id, slot) in ordered_luks2_keyslots(header, allowed_keyslots) {
         if slot.kind != "luks2" {
             continue;
         }
@@ -2156,5 +2257,82 @@ mod tests {
             meta_tokens[0].jwe.as_str(),
             Some("eyJhbGciOiJFQ0RILUVTIn0..AAAA.BBBB.CCCC")
         );
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha1_matches_rfc6070_vectors() {
+        let mut out1 = [0u8; 20];
+        pbkdf2_hmac_sha1(b"password", b"salt", 1, &mut out1);
+        assert_eq!(
+            out1,
+            [
+                0x0c, 0x60, 0xc8, 0x0f, 0x96, 0x1f, 0x0e, 0x71, 0xf3, 0xa9, 0xb5, 0x24, 0xaf, 0x60,
+                0x12, 0x06, 0x2f, 0xe0, 0x37, 0xa6,
+            ]
+        );
+
+        let mut out2 = [0u8; 20];
+        pbkdf2_hmac_sha1(b"password", b"salt", 2, &mut out2);
+        assert_eq!(
+            out2,
+            [
+                0xea, 0x6c, 0x01, 0x4d, 0xc7, 0x2d, 0x6f, 0x8c, 0xcd, 0x1e, 0xd9, 0x2a, 0xce, 0x1d,
+                0x41, 0xf0, 0xd8, 0xde, 0x89, 0x57,
+            ]
+        );
+
+        let mut out4096 = [0u8; 20];
+        pbkdf2_hmac_sha1(b"password", b"salt", 4096, &mut out4096);
+        assert_eq!(
+            out4096,
+            [
+                0x4b, 0x00, 0x79, 0x01, 0xb7, 0x65, 0x48, 0x9a, 0xbe, 0xad, 0x49, 0xd9, 0x26, 0xf7,
+                0x21, 0xd0, 0x65, 0xa4, 0x29, 0xc1,
+            ]
+        );
+
+        // Key longer than 64-byte SHA-1 block (exercises key pre-hashing branch).
+        let long_key = [b'x'; 80];
+        let mut out_long = [0u8; 25];
+        let mut expected = [0u8; 25];
+        pbkdf2_hmac_sha1(&long_key, b"saltSALTsaltSALTsalt", 4, &mut out_long);
+        // Cross-check against standalone sha1_digest reference.
+        let digest = sha1_digest(&long_key);
+        pbkdf2_hmac_sha1(&digest, b"saltSALTsaltSALTsalt", 4, &mut expected);
+        assert_eq!(out_long, expected);
+    }
+
+    #[test]
+    fn ordered_luks2_keyslots_prefers_non_token_slots_first() {
+        let json = r#"{
+            "keyslots": {
+                "0": { "type": "luks2" },
+                "1": { "type": "luks2" },
+                "2": { "type": "luks2" }
+            },
+            "tokens": {
+                "0": { "type": "systemd-tpm2", "keyslots": ["0"] },
+                "1": { "type": "clevis", "keyslots": [2] }
+            }
+        }"#;
+        let metadata: Luks2Metadata = serde_json::from_str(json).unwrap();
+        let hdr = Luks2Header {
+            label: None,
+            uuid: "1234".to_string(),
+            metadata,
+        };
+
+        let ordered: Vec<&str> = ordered_luks2_keyslots(&hdr, None)
+            .into_iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["1", "0", "2"]);
+
+        let explicit = vec!["0".to_string()];
+        let explicit_ordered: Vec<&str> = ordered_luks2_keyslots(&hdr, Some(&explicit))
+            .into_iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(explicit_ordered, vec!["0"]);
     }
 }
