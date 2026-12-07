@@ -1,8 +1,6 @@
 use crate::log::Logger;
 use crate::syscall;
-use rooster_common::kmod::{
-    ModuleDep, SoftDep, glob_match, normalize_mod_name, parse_modules_dep, parse_modules_softdep,
-};
+use rooster_common::kmod::{glob_match, normalize_mod_name};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
@@ -87,10 +85,96 @@ impl LoadCoordinator {
     }
 }
 
+#[derive(Default)]
+struct DepIndex {
+    source: String,
+    entries: HashMap<String, (Range<usize>, Vec<Range<usize>>)>,
+}
+
+impl DepIndex {
+    fn parse(source: String) -> Self {
+        let mut entries = HashMap::new();
+        let base = source.as_ptr() as usize;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((mod_path, deps_str)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let mod_path = mod_path.trim();
+            if mod_path.is_empty() {
+                continue;
+            }
+            let path_start = mod_path.as_ptr() as usize - base;
+            let path_range = path_start..(path_start + mod_path.len());
+            let mod_name = normalize_mod_name(mod_path);
+            let dep_ranges = deps_str
+                .split_whitespace()
+                .map(|dep| {
+                    let s = dep.as_ptr() as usize - base;
+                    s..(s + dep.len())
+                })
+                .collect();
+            entries.insert(mod_name, (path_range, dep_ranges));
+        }
+        Self { source, entries }
+    }
+}
+
+type SoftDepRanges = (Vec<Range<usize>>, Vec<Range<usize>>);
+
+#[derive(Default)]
+struct SoftDepIndex {
+    source: String,
+    entries: HashMap<String, SoftDepRanges>,
+}
+
+impl SoftDepIndex {
+    fn parse(source: String) -> Self {
+        let mut entries: HashMap<String, SoftDepRanges> = HashMap::new();
+        let base = source.as_ptr() as usize;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut tokens = trimmed.split_whitespace();
+            if tokens.next() != Some("softdep") {
+                continue;
+            }
+            let Some(target_raw) = tokens.next() else {
+                continue;
+            };
+            let target = normalize_mod_name(target_raw);
+            let entry = entries.entry(target).or_default();
+            let mut mode = 0u8;
+            for tok in tokens {
+                match tok {
+                    "pre:" => mode = 1,
+                    "post:" => mode = 2,
+                    _ if mode == 1 || mode == 2 => {
+                        let s = tok.as_ptr() as usize - base;
+                        let range = s..(s + tok.len());
+                        if mode == 1 {
+                            entry.0.push(range);
+                        } else {
+                            entry.1.push(range);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self { source, entries }
+    }
+}
+
 struct DepsSnapshot {
     modules_dir: PathBuf,
-    deps: HashMap<String, ModuleDep>,
-    softdeps: HashMap<String, SoftDep>,
+    deps: Arc<DepIndex>,
+    softdeps: Arc<SoftDepIndex>,
     builtins: HashSet<String>,
     blacklist: HashSet<String>,
     module_params: HashMap<String, Vec<String>>,
@@ -100,8 +184,8 @@ struct DepsSnapshot {
 fn load_module_coordinated<B: ModuleBackend>(
     name: &str,
     modules_dir: &Path,
-    deps: &HashMap<String, ModuleDep>,
-    softdeps: &HashMap<String, SoftDep>,
+    deps: &DepIndex,
+    softdeps: &SoftDepIndex,
     builtins: &HashSet<String>,
     blacklist: &HashSet<String>,
     module_params: &HashMap<String, Vec<String>>,
@@ -136,7 +220,7 @@ fn load_module_coordinated<B: ModuleBackend>(
         }
     }
 
-    let Some(entry) = deps.get(&norm) else {
+    let Some((path_range, dep_ranges)) = deps.entries.get(&norm) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("module '{norm}' not found in modules.dep"),
@@ -145,8 +229,9 @@ fn load_module_coordinated<B: ModuleBackend>(
 
     visiting.insert(norm.clone());
 
-    if let Some(sd) = softdeps.get(&norm) {
-        for pre in &sd.pre {
+    if let Some((pre_ranges, _)) = softdeps.entries.get(&norm) {
+        for pre_range in pre_ranges {
+            let pre = &softdeps.source[pre_range.clone()];
             if let Err(e) = load_module_coordinated(
                 pre,
                 modules_dir,
@@ -166,7 +251,8 @@ fn load_module_coordinated<B: ModuleBackend>(
         }
     }
 
-    for dep in &entry.deps {
+    for dep_range in dep_ranges {
+        let dep = &deps.source[dep_range.clone()];
         if let Err(e) = load_module_coordinated(
             dep,
             modules_dir,
@@ -222,7 +308,7 @@ fn load_module_coordinated<B: ModuleBackend>(
         .get(&norm)
         .map(|v| v.join(" "))
         .unwrap_or_default();
-    let ko_path = modules_dir.join(&entry.path);
+    let ko_path = modules_dir.join(&deps.source[path_range.clone()]);
     let res = backend.load_file(&ko_path, &params);
     visiting.remove(&norm);
 
@@ -253,8 +339,9 @@ fn load_module_coordinated<B: ModuleBackend>(
         }
     }
 
-    if let Some(sd) = softdeps.get(&norm) {
-        for post in &sd.post {
+    if let Some((_, post_ranges)) = softdeps.entries.get(&norm) {
+        for post_range in post_ranges {
+            let post = &softdeps.source[post_range.clone()];
             if let Err(e) = load_module_coordinated(
                 post,
                 modules_dir,
@@ -280,8 +367,8 @@ fn load_module_coordinated<B: ModuleBackend>(
 pub struct ModuleLoader<B: ModuleBackend> {
     modules_dir: PathBuf,
     deps_loaded: bool,
-    deps: HashMap<String, ModuleDep>,
-    softdeps: HashMap<String, SoftDep>,
+    deps: Arc<DepIndex>,
+    softdeps: Arc<SoftDepIndex>,
     aliases_loaded: bool,
     alias_source: String,
     aliases_by_prefix: AliasRangeMap,
@@ -377,8 +464,8 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         Self {
             modules_dir,
             deps_loaded: false,
-            deps: HashMap::new(),
-            softdeps: HashMap::new(),
+            deps: Arc::new(DepIndex::default()),
+            softdeps: Arc::new(SoftDepIndex::default()),
             aliases_loaded: false,
             alias_source: String::new(),
             aliases_by_prefix: HashMap::new(),
@@ -420,12 +507,16 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             return;
         }
         self.deps_loaded = true;
-        self.deps = fs::read_to_string(self.modules_dir.join("modules.dep"))
-            .map(|s| parse_modules_dep(&s))
-            .unwrap_or_default();
-        self.softdeps = fs::read_to_string(self.modules_dir.join("modules.softdep"))
-            .map(|s| parse_modules_softdep(&s))
-            .unwrap_or_default();
+        self.deps = Arc::new(
+            fs::read_to_string(self.modules_dir.join("modules.dep"))
+                .map(DepIndex::parse)
+                .unwrap_or_default(),
+        );
+        self.softdeps = Arc::new(
+            fs::read_to_string(self.modules_dir.join("modules.softdep"))
+                .map(SoftDepIndex::parse)
+                .unwrap_or_default(),
+        );
     }
 
     fn ensure_aliases_loaded(&mut self) {
@@ -528,8 +619,8 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
         self.ensure_deps_loaded();
         let snap = Arc::new(DepsSnapshot {
             modules_dir: self.modules_dir.clone(),
-            deps: self.deps.clone(),
-            softdeps: self.softdeps.clone(),
+            deps: Arc::clone(&self.deps),
+            softdeps: Arc::clone(&self.softdeps),
             builtins: self.builtins.clone(),
             blacklist: self.blacklist.clone(),
             module_params: self.module_params.clone(),
