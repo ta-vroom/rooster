@@ -27,8 +27,16 @@ impl ModuleBackend for KernelBackend {
     }
 }
 
-type AliasRangeMap = HashMap<String, Vec<(Range<usize>, Range<usize>)>>;
-type AliasRangeVec = Vec<(Range<usize>, Range<usize>)>;
+type AliasEntry = (Range<usize>, usize, Range<usize>);
+type AliasRangeVec = Vec<AliasEntry>;
+
+struct PrefixBucket {
+    sub_len: usize,
+    by_sub: HashMap<String, AliasRangeVec>,
+    rest: AliasRangeVec,
+}
+
+type AliasRangeMap = HashMap<String, PrefixBucket>;
 
 pub struct ModuleLoader<B: ModuleBackend> {
     modules_dir: PathBuf,
@@ -54,6 +62,14 @@ fn has_glob_meta(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
 }
 
+fn sub_prefix_len_for_bus(bus: &str) -> usize {
+    match bus {
+        "pci" => 13, // "pci:v0000XXXX"
+        "usb" => 9,  // "usb:vXXXX"
+        _ => 0,
+    }
+}
+
 fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
     let mut by_prefix: AliasRangeMap = HashMap::new();
     let mut wildcard: AliasRangeVec = Vec::new();
@@ -77,18 +93,34 @@ fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
 
         let pat_start = pattern.as_ptr() as usize - base;
         let pat_range = pat_start..(pat_start + pattern.len());
+        let lit_len = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
         let mod_start = mod_name.as_ptr() as usize - base;
         let mod_range = mod_start..(mod_start + mod_name.len());
 
         if let Some((prefix, _)) = pattern.split_once(':')
             && !has_glob_meta(prefix)
         {
-            by_prefix
+            let bucket = by_prefix
                 .entry(prefix.to_string())
-                .or_default()
-                .push((pat_range, mod_range));
+                .or_insert_with(|| PrefixBucket {
+                    sub_len: sub_prefix_len_for_bus(prefix),
+                    by_sub: HashMap::new(),
+                    rest: Vec::new(),
+                });
+            if bucket.sub_len > 0
+                && lit_len >= bucket.sub_len
+                && let Some(sub) = pattern.get(..bucket.sub_len)
+            {
+                bucket
+                    .by_sub
+                    .entry(sub.to_string())
+                    .or_default()
+                    .push((pat_range, lit_len, mod_range));
+            } else {
+                bucket.rest.push((pat_range, lit_len, mod_range));
+            }
         } else {
-            wildcard.push((pat_range, mod_range));
+            wildcard.push((pat_range, lit_len, mod_range));
         }
     }
 
@@ -134,6 +166,14 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             .drain(..)
             .map(|s| normalize_mod_name(&s))
             .collect();
+        if let Ok(content) = fs::read_to_string(self.modules_dir.join("modules.builtin")) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    self.builtins.insert(normalize_mod_name(trimmed));
+                }
+            }
+        }
     }
 
     fn ensure_deps_loaded(&mut self) {
@@ -254,19 +294,30 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             .and_then(|(prefix, _)| self.aliases_by_prefix.get(prefix));
 
         let mut matched: Vec<String> = Vec::new();
-        for (pat_range, mod_range) in prefix_bucket
-            .into_iter()
-            .flatten()
-            .chain(self.wildcard_aliases.iter())
-        {
-            let pattern = &self.alias_source[pat_range.clone()];
-            if glob_match(pattern, modalias) {
-                let mod_name = normalize_mod_name(&self.alias_source[mod_range.clone()]);
-                if !matched.contains(&mod_name) {
-                    matched.push(mod_name);
+        let check_slice = |entries: &[(Range<usize>, usize, Range<usize>)],
+                           alias_source: &str,
+                           matched: &mut Vec<String>| {
+            for (pat_range, lit_len, mod_range) in entries {
+                let pattern = &alias_source[pat_range.clone()];
+                if modalias.starts_with(&pattern[..*lit_len]) && glob_match(pattern, modalias) {
+                    let mod_name = normalize_mod_name(&alias_source[mod_range.clone()]);
+                    if !matched.contains(&mod_name) {
+                        matched.push(mod_name);
+                    }
                 }
             }
+        };
+
+        if let Some(bucket) = prefix_bucket {
+            if bucket.sub_len > 0
+                && let Some(sub_key) = modalias.get(..bucket.sub_len)
+                && let Some(sub_entries) = bucket.by_sub.get(sub_key)
+            {
+                check_slice(sub_entries, &self.alias_source, &mut matched);
+            }
+            check_slice(&bucket.rest, &self.alias_source, &mut matched);
         }
+        check_slice(&self.wildcard_aliases, &self.alias_source, &mut matched);
         for mod_name in matched {
             if let Err(e) = self.load_module(&mod_name, logger)
                 && let Some(l) = logger
@@ -422,6 +473,44 @@ alias crypto-aes* crypto_drv
             loaded_paths,
             vec!["pci_drv.ko", "wild_drv.ko", "crypto_drv.ko"]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_modules_builtin_file_lazily_and_matches_pci_usb_subbuckets() {
+        let dir = setup_temp_moddir("builtins_subbucket");
+        fs::write(
+            dir.join("modules.dep"),
+            "kernel/virtio_blk.ko:\nkernel/usb_storage.ko:\nkernel/builtin_xfs.ko:\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("modules.alias"),
+            "alias pci:v00001AF4d00001001* virtio_blk\nalias usb:v1D6Bp0002* usb_storage\n",
+        )
+        .unwrap();
+        fs::write(dir.join("modules.builtin"), "builtin-xfs\n").unwrap();
+
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            Vec::<String>::new(),
+            HashSet::new(),
+            HashMap::new(),
+            MockBackend::new(),
+        );
+        loader.load_module("builtin_xfs", None).unwrap();
+        assert!(!loader.deps_loaded);
+
+        loader.load_by_modalias("pci:v00001AF4d00001001sv00000000", None);
+        loader.load_by_modalias("usb:v1D6Bp0002d0600", None);
+
+        let calls = loader.backend.calls.borrow();
+        let loaded_paths: Vec<String> = calls
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(loaded_paths, vec!["virtio_blk.ko", "usb_storage.ko"]);
 
         let _ = fs::remove_dir_all(&dir);
     }

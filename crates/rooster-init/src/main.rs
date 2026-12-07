@@ -48,7 +48,7 @@ use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 #[cfg(feature = "ssh")]
 use crate::ssh::{HostKey, SshUnlockServer, parse_authorized_keys, parse_openssh_private_key};
-use crate::uevent::UeventListener;
+use crate::uevent::{Uevent, UeventListener};
 #[cfg(feature = "verity")]
 use rooster_common::cmdline::parse_root_spec;
 use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline};
@@ -160,6 +160,27 @@ fn scan_existing_block_devices(
     probe_opts: ProbeOpts,
     logger: &Logger,
 ) -> Option<DeviceProbe> {
+    if let RootSpec::Path(p) = spec {
+        let candidate = stdfs::canonicalize(p)
+            .ok()
+            .and_then(|c| {
+                c.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+            })
+            .or_else(|| {
+                p.strip_prefix("/dev/")
+                    .filter(|s| !s.contains('/'))
+                    .map(ToString::to_string)
+            });
+        if let Some(name) = candidate
+            && let Some(probe) = probe_block_device_for_spec(&name, spec, probe_opts)
+            && matches_root_spec(&probe, spec)
+        {
+            return Some(probe);
+        }
+    }
+
     let entries = stdfs::read_dir("/sys/class/block").ok()?;
     let block_dir = Path::new("/sys/class/block");
     let mut parts = Vec::new();
@@ -214,6 +235,31 @@ fn assemble_storage(
     }
 }
 
+fn handle_uevent_for_spec(
+    ev: &Uevent,
+    spec: &RootSpec,
+    probe_opts: ProbeOpts,
+    loader: &mut ModuleLoader<KernelBackend>,
+    logger: &Logger,
+) -> (Option<DeviceProbe>, bool) {
+    if let Some(ref modalias) = ev.modalias {
+        loader.load_by_modalias(modalias, Some(logger));
+    }
+    if ev.subsystem == "block"
+        && (ev.action == "add" || ev.action == "change")
+        && let Some(ref devname) = ev.devname
+    {
+        let short = devname.rsplit('/').next().unwrap_or(devname);
+        if let Some(probe) = probe_block_device_for_spec(short, spec, probe_opts)
+            && matches_root_spec(&probe, spec)
+        {
+            return (Some(probe), true);
+        }
+        return (None, true);
+    }
+    (None, false)
+}
+
 fn discover_block_device(
     spec: &RootSpec,
     probe_opts: ProbeOpts,
@@ -226,6 +272,8 @@ fn discover_block_device(
     if let Some(found) = scan_existing_block_devices(spec, probe_opts, logger) {
         return Some(found);
     }
+    // Start netlink + background coldplug before storage assembly so uevents queue up immediately.
+    let _ = listener.ensure_started();
     if assemble_storage(params, loader, logger)
         && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
     {
@@ -241,24 +289,24 @@ fn discover_block_device(
         let poll_ms = remaining.as_millis().min(200) as i32;
         match listener.poll_event(poll_ms) {
             Ok(Some(ev)) => {
-                if let Some(ref modalias) = ev.modalias {
-                    loader.load_by_modalias(modalias, Some(logger));
+                let (found, mut saw_block) =
+                    handle_uevent_for_spec(&ev, spec, probe_opts, loader, logger);
+                if let Some(probe) = found {
+                    return Some(probe);
                 }
-                if ev.subsystem == "block"
-                    && (ev.action == "add" || ev.action == "change")
-                    && let Some(ref devname) = ev.devname
-                {
-                    let short = devname.rsplit('/').next().unwrap_or(devname);
-                    if let Some(probe) = probe_block_device_for_spec(short, spec, probe_opts)
-                        && matches_root_spec(&probe, spec)
-                    {
+                while let Ok(Some(queued)) = listener.poll_event(0) {
+                    let (q_found, q_block) =
+                        handle_uevent_for_spec(&queued, spec, probe_opts, loader, logger);
+                    if let Some(probe) = q_found {
                         return Some(probe);
                     }
-                    if assemble_storage(params, loader, logger)
-                        && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
-                    {
-                        return Some(found);
-                    }
+                    saw_block |= q_block;
+                }
+                if saw_block
+                    && assemble_storage(params, loader, logger)
+                    && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
+                {
+                    return Some(found);
                 }
             }
             Ok(None) => {

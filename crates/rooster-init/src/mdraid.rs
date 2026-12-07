@@ -1,4 +1,4 @@
-use crate::blkid::probe_block_device;
+use crate::blkid::{is_zero_size_block_dev, read_uevent_info};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 use rooster_common::cmdline::BootParams;
@@ -382,16 +382,15 @@ pub fn assemble_mdraid(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("md") || active_slaves.contains(&name) {
+        if name.starts_with("md") || active_slaves.contains(&name) || is_zero_size_block_dev(&name)
+        {
             continue;
         }
-        let Some(probe) = probe_block_device(&name) else {
+        let (Some(maj_min), _, _) = read_uevent_info(&name) else {
             continue;
         };
-        let Some(maj_min) = probe.major_minor else {
-            continue;
-        };
-        let Ok(mut file) = File::open(&probe.dev_path) else {
+        let dev_path = PathBuf::from("/dev").join(&name);
+        let Ok(mut file) = File::open(&dev_path) else {
             continue;
         };
         let Ok(dev_size) = file.seek(SeekFrom::End(0)) else {
@@ -410,7 +409,7 @@ pub fn assemble_mdraid(
         }
 
         arrays.entry(uuid_hex).or_default().push(MdMember {
-            dev_path: probe.dev_path,
+            dev_path,
             major_minor: maj_min,
             sb,
         });

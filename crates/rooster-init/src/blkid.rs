@@ -589,7 +589,17 @@ pub fn probe_filesystem_with_opts<R: Read + Seek>(
     // 5. Check Linux swap / hibernation suspend headers across common page sizes.
     for page_size in [4096u64, 16384u64, 65536u64] {
         let mut magic = [0u8; 10];
-        if !read_at(reader, page_size - 10, &mut magic)? {
+        let magic_ok = if page_size == 4096 {
+            if let Some(slice) = head.get(4086..4096) {
+                magic.copy_from_slice(slice);
+                true
+            } else {
+                false
+            }
+        } else {
+            read_at(reader, page_size - 10, &mut magic)?
+        };
+        if !magic_ok {
             continue;
         }
         let fs_type = if &magic == b"SWAPSPACE2" {
@@ -611,7 +621,13 @@ pub fn probe_filesystem_with_opts<R: Read + Seek>(
 
         if let Some(fs_type) = fs_type {
             let mut info = [0u8; 44];
-            let (uuid, label) = if read_at(reader, 1024, &mut info)? {
+            let has_info = if let Some(slice) = head.get(1024..1068) {
+                info.copy_from_slice(slice);
+                true
+            } else {
+                read_at(reader, 1024, &mut info)?
+            };
+            let (uuid, label) = if has_info {
                 let raw_uuid: [u8; 16] = info[12..28].try_into().unwrap();
                 let uuid = if is_all_zero(&raw_uuid) {
                     None
@@ -786,12 +802,14 @@ fn find_parent_disk_name(dev_name: &str) -> Option<String> {
     }
 }
 
-fn is_zero_size_block_dev(dev_name: &str) -> bool {
+pub(crate) fn is_zero_size_block_dev(dev_name: &str) -> bool {
     let size_path = Path::new("/sys/class/block").join(dev_name).join("size");
     matches!(fs::read_to_string(size_path), Ok(s) if s.trim() == "0")
 }
 
-fn read_uevent_info(dev_name: &str) -> (Option<(u32, u32)>, Option<u32>, Option<String>) {
+pub(crate) fn read_uevent_info(
+    dev_name: &str,
+) -> (Option<(u32, u32)>, Option<u32>, Option<String>) {
     let uevent_path = Path::new("/sys/class/block").join(dev_name).join("uevent");
     let uevent_txt = fs::read_to_string(uevent_path).unwrap_or_default();
     parse_sysfs_uevent(&uevent_txt)

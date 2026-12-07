@@ -1,4 +1,4 @@
-use crate::blkid::probe_block_device;
+use crate::blkid::{is_zero_size_block_dev, read_uevent_info};
 use crate::dm::{self, DmTarget};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
@@ -659,13 +659,14 @@ pub fn assemble_lvm(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(probe) = probe_block_device(&name) else {
+        if is_zero_size_block_dev(&name) {
+            continue;
+        }
+        let (Some(maj_min), _, _) = read_uevent_info(&name) else {
             continue;
         };
-        let Some(maj_min) = probe.major_minor else {
-            continue;
-        };
-        let Ok(mut file) = File::open(&probe.dev_path) else {
+        let dev_path = PathBuf::from("/dev").join(&name);
+        let Ok(mut file) = File::open(&dev_path) else {
             continue;
         };
         let Ok(Some(pv_label)) = parse_pv_label(&mut file) else {
