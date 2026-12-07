@@ -243,7 +243,7 @@ fn handle_uevent_for_spec(
     logger: &Logger,
 ) -> (Option<DeviceProbe>, bool) {
     if let Some(ref modalias) = ev.modalias {
-        loader.load_by_modalias(modalias, Some(logger));
+        loader.load_by_modalias_async(modalias, Some(logger));
     }
     if ev.subsystem == "block"
         && (ev.action == "add" || ev.action == "change")
@@ -364,7 +364,7 @@ fn wait_for_zfs_members(
         match listener.poll_event(poll_ms) {
             Ok(Some(ev)) => {
                 if let Some(ref modalias) = ev.modalias {
-                    loader.load_by_modalias(modalias, Some(logger));
+                    loader.load_by_modalias_async(modalias, Some(logger));
                 }
                 if ev.subsystem == "block" {
                     let _ = assemble_storage(params, loader, logger);

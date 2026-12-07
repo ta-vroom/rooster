@@ -273,7 +273,7 @@ fn find_network_interface(
         match listener.poll_event(poll_ms) {
             Ok(Some(ev)) => {
                 if let Some(ref modalias) = ev.modalias {
-                    loader.load_by_modalias(modalias, Some(logger));
+                    loader.load_by_modalias_async(modalias, Some(logger));
                 }
                 if ev.subsystem == "net"
                     && let Some(found) = pick(&list_ethernet_interfaces())

@@ -9,11 +9,14 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread;
 
 pub trait ModuleBackend {
     fn load_file(&self, path: &Path, params: &str) -> io::Result<()>;
 }
 
+#[derive(Clone, Copy)]
 pub struct KernelBackend;
 
 impl ModuleBackend for KernelBackend {
@@ -38,6 +41,242 @@ struct PrefixBucket {
 
 type AliasRangeMap = HashMap<String, PrefixBucket>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadStatus {
+    Loading,
+    Loaded,
+    Failed,
+}
+
+struct LoadCoordinator {
+    status: Mutex<HashMap<String, LoadStatus>>,
+    cv: Condvar,
+    in_flight: Mutex<usize>,
+    idle_cv: Condvar,
+}
+
+impl LoadCoordinator {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+            in_flight: Mutex::new(0),
+            idle_cv: Condvar::new(),
+        }
+    }
+
+    fn begin_task(&self) {
+        let mut guard = self.in_flight.lock().unwrap();
+        *guard += 1;
+    }
+
+    fn end_task(&self) {
+        let mut guard = self.in_flight.lock().unwrap();
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            self.idle_cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let mut guard = self.in_flight.lock().unwrap();
+        while *guard > 0 {
+            guard = self.idle_cv.wait(guard).unwrap();
+        }
+    }
+}
+
+struct DepsSnapshot {
+    modules_dir: PathBuf,
+    deps: HashMap<String, ModuleDep>,
+    softdeps: HashMap<String, SoftDep>,
+    builtins: HashSet<String>,
+    blacklist: HashSet<String>,
+    module_params: HashMap<String, Vec<String>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_module_coordinated<B: ModuleBackend>(
+    name: &str,
+    modules_dir: &Path,
+    deps: &HashMap<String, ModuleDep>,
+    softdeps: &HashMap<String, SoftDep>,
+    builtins: &HashSet<String>,
+    blacklist: &HashSet<String>,
+    module_params: &HashMap<String, Vec<String>>,
+    coord: &LoadCoordinator,
+    backend: &B,
+    visiting: &mut HashSet<String>,
+    logger: Option<&Logger>,
+) -> io::Result<()> {
+    let norm = normalize_mod_name(name);
+    if norm.is_empty() || builtins.contains(&norm) || blacklist.contains(&norm) {
+        return Ok(());
+    }
+    if visiting.contains(&norm) {
+        return Ok(());
+    }
+
+    {
+        let mut guard = coord.status.lock().unwrap();
+        loop {
+            match guard.get(&norm).copied() {
+                Some(LoadStatus::Loaded) => return Ok(()),
+                Some(LoadStatus::Failed) => {
+                    return Err(io::Error::other(format!(
+                        "module '{norm}' previously failed"
+                    )));
+                }
+                Some(LoadStatus::Loading) => {
+                    guard = coord.cv.wait(guard).unwrap();
+                }
+                None => break,
+            }
+        }
+    }
+
+    let Some(entry) = deps.get(&norm) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("module '{norm}' not found in modules.dep"),
+        ));
+    };
+
+    visiting.insert(norm.clone());
+
+    if let Some(sd) = softdeps.get(&norm) {
+        for pre in &sd.pre {
+            if let Err(e) = load_module_coordinated(
+                pre,
+                modules_dir,
+                deps,
+                softdeps,
+                builtins,
+                blacklist,
+                module_params,
+                coord,
+                backend,
+                visiting,
+                logger,
+            ) && let Some(l) = logger
+            {
+                l.debug(&format!("softdep pre '{pre}' for '{norm}' skipped: {e}"));
+            }
+        }
+    }
+
+    for dep in &entry.deps {
+        if let Err(e) = load_module_coordinated(
+            dep,
+            modules_dir,
+            deps,
+            softdeps,
+            builtins,
+            blacklist,
+            module_params,
+            coord,
+            backend,
+            visiting,
+            logger,
+        ) {
+            visiting.remove(&norm);
+            return Err(e);
+        }
+    }
+
+    let should_load = {
+        let mut guard = coord.status.lock().unwrap();
+        loop {
+            match guard.get(&norm).copied() {
+                Some(LoadStatus::Loaded) => break Ok(false),
+                Some(LoadStatus::Failed) => {
+                    break Err(io::Error::other(format!(
+                        "module '{norm}' previously failed"
+                    )));
+                }
+                Some(LoadStatus::Loading) => {
+                    guard = coord.cv.wait(guard).unwrap();
+                }
+                None => {
+                    guard.insert(norm.clone(), LoadStatus::Loading);
+                    break Ok(true);
+                }
+            }
+        }
+    };
+
+    match should_load {
+        Ok(false) => {
+            visiting.remove(&norm);
+            return Ok(());
+        }
+        Err(e) => {
+            visiting.remove(&norm);
+            return Err(e);
+        }
+        Ok(true) => {}
+    }
+
+    let params = module_params
+        .get(&norm)
+        .map(|v| v.join(" "))
+        .unwrap_or_default();
+    let ko_path = modules_dir.join(&entry.path);
+    let res = backend.load_file(&ko_path, &params);
+    visiting.remove(&norm);
+
+    {
+        let mut guard = coord.status.lock().unwrap();
+        match &res {
+            Ok(()) => {
+                guard.insert(norm.clone(), LoadStatus::Loaded);
+            }
+            Err(_) => {
+                guard.insert(norm.clone(), LoadStatus::Failed);
+            }
+        }
+        coord.cv.notify_all();
+    }
+
+    match res {
+        Ok(()) => {
+            if let Some(l) = logger {
+                l.debug(&format!("loaded module {norm}"));
+            }
+        }
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("finit_module({}): {e}", ko_path.display()),
+            ));
+        }
+    }
+
+    if let Some(sd) = softdeps.get(&norm) {
+        for post in &sd.post {
+            if let Err(e) = load_module_coordinated(
+                post,
+                modules_dir,
+                deps,
+                softdeps,
+                builtins,
+                blacklist,
+                module_params,
+                coord,
+                backend,
+                visiting,
+                logger,
+            ) && let Some(l) = logger
+            {
+                l.debug(&format!("softdep post '{post}' for '{norm}' skipped: {e}"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub struct ModuleLoader<B: ModuleBackend> {
     modules_dir: PathBuf,
     deps_loaded: bool,
@@ -53,8 +292,8 @@ pub struct ModuleLoader<B: ModuleBackend> {
     builtins: HashSet<String>,
     blacklist: HashSet<String>,
     module_params: HashMap<String, Vec<String>>,
-    loaded: HashSet<String>,
-    loading: HashSet<String>,
+    coord: Arc<LoadCoordinator>,
+    worker_tx: Option<mpsc::Sender<(String, String, bool)>>,
     backend: B,
 }
 
@@ -150,8 +389,8 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             builtins: HashSet::new(),
             blacklist,
             module_params,
-            loaded: HashSet::new(),
-            loading: HashSet::new(),
+            coord: Arc::new(LoadCoordinator::new()),
+            worker_tx: None,
             backend,
         }
     }
@@ -204,88 +443,34 @@ impl<B: ModuleBackend> ModuleLoader<B> {
 
     pub fn load_module(&mut self, name: &str, logger: Option<&Logger>) -> io::Result<()> {
         let norm = normalize_mod_name(name);
-        if norm.is_empty() || self.loaded.contains(&norm) {
+        if norm.is_empty() {
             return Ok(());
         }
         self.ensure_builtins_loaded();
-        if self.builtins.contains(&norm)
-            || self.blacklist.contains(&norm)
-            || self.loading.contains(&norm)
-        {
+        if self.builtins.contains(&norm) || self.blacklist.contains(&norm) {
             return Ok(());
         }
 
         self.ensure_deps_loaded();
-
-        let Some(entry) = self.deps.get(&norm).cloned() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("module '{norm}' not found in modules.dep"),
-            ));
-        };
-
-        self.loading.insert(norm.clone());
-
-        // Best-effort pre softdeps.
-        if let Some(sd) = self.softdeps.get(&norm).cloned() {
-            for pre in sd.pre {
-                if let Err(e) = self.load_module(&pre, logger)
-                    && let Some(l) = logger
-                {
-                    l.debug(&format!("softdep pre '{pre}' for '{norm}' skipped: {e}"));
-                }
-            }
-        }
-
-        // Hard dependencies.
-        for dep in &entry.deps {
-            if let Err(e) = self.load_module(dep, logger) {
-                self.loading.remove(&norm);
-                return Err(e);
-            }
-        }
-
-        let params = self
-            .module_params
-            .get(&norm)
-            .map(|v| v.join(" "))
-            .unwrap_or_default();
-        let ko_path = self.modules_dir.join(&entry.path);
-        let res = self.backend.load_file(&ko_path, &params);
-        self.loading.remove(&norm);
-
-        match res {
-            Ok(()) => {
-                self.loaded.insert(norm.clone());
-                if let Some(l) = logger {
-                    l.debug(&format!("loaded module {norm}"));
-                }
-            }
-            Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("finit_module({}): {e}", ko_path.display()),
-                ));
-            }
-        }
-
-        // Best-effort post softdeps.
-        if let Some(sd) = self.softdeps.get(&norm).cloned() {
-            for post in sd.post {
-                if let Err(e) = self.load_module(&post, logger)
-                    && let Some(l) = logger
-                {
-                    l.debug(&format!("softdep post '{post}' for '{norm}' skipped: {e}"));
-                }
-            }
-        }
-
-        Ok(())
+        let mut visiting = HashSet::new();
+        load_module_coordinated(
+            &norm,
+            &self.modules_dir,
+            &self.deps,
+            &self.softdeps,
+            &self.builtins,
+            &self.blacklist,
+            &self.module_params,
+            &self.coord,
+            &self.backend,
+            &mut visiting,
+            logger,
+        )
     }
 
-    pub fn load_by_modalias(&mut self, modalias: &str, logger: Option<&Logger>) {
+    fn match_modalias_names(&mut self, modalias: &str) -> Vec<String> {
         if !self.seen_modaliases.insert(modalias.to_string()) {
-            return;
+            return Vec::new();
         }
         self.ensure_aliases_loaded();
 
@@ -318,6 +503,11 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             check_slice(&bucket.rest, &self.alias_source, &mut matched);
         }
         check_slice(&self.wildcard_aliases, &self.alias_source, &mut matched);
+        matched
+    }
+
+    pub fn load_by_modalias(&mut self, modalias: &str, logger: Option<&Logger>) {
+        let matched = self.match_modalias_names(modalias);
         for mod_name in matched {
             if let Err(e) = self.load_module(&mod_name, logger)
                 && let Some(l) = logger
@@ -325,6 +515,114 @@ impl<B: ModuleBackend> ModuleLoader<B> {
                 l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
             }
         }
+    }
+}
+
+impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
+    fn ensure_worker_pool(&mut self) -> &mpsc::Sender<(String, String, bool)> {
+        if let Some(ref tx) = self.worker_tx {
+            return tx;
+        }
+        self.ensure_builtins_loaded();
+        self.ensure_deps_loaded();
+        let snap = Arc::new(DepsSnapshot {
+            modules_dir: self.modules_dir.clone(),
+            deps: self.deps.clone(),
+            softdeps: self.softdeps.clone(),
+            builtins: self.builtins.clone(),
+            blacklist: self.blacklist.clone(),
+            module_params: self.module_params.clone(),
+        });
+        let (tx, rx) = mpsc::channel::<(String, String, bool)>();
+        let rx = Arc::new(Mutex::new(rx));
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8);
+        for _ in 0..workers {
+            let rx_w = Arc::clone(&rx);
+            let snap_w = Arc::clone(&snap);
+            let coord_w = Arc::clone(&self.coord);
+            let backend_w = self.backend.clone();
+            thread::spawn(move || {
+                let mut debug_logger: Option<Logger> = None;
+                let mut visiting = HashSet::new();
+                loop {
+                    let msg = {
+                        let guard = rx_w.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok((mod_name, modalias, debug)) = msg else {
+                        break;
+                    };
+                    if debug && debug_logger.is_none() {
+                        debug_logger = Some(Logger::new(true));
+                    }
+                    let log_ref = if debug { debug_logger.as_ref() } else { None };
+                    visiting.clear();
+                    if let Err(e) = load_module_coordinated(
+                        &mod_name,
+                        &snap_w.modules_dir,
+                        &snap_w.deps,
+                        &snap_w.softdeps,
+                        &snap_w.builtins,
+                        &snap_w.blacklist,
+                        &snap_w.module_params,
+                        &coord_w,
+                        &backend_w,
+                        &mut visiting,
+                        log_ref,
+                    ) && let Some(l) = log_ref
+                    {
+                        l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
+                    }
+                    coord_w.end_task();
+                }
+            });
+        }
+        self.worker_tx.insert(tx)
+    }
+
+    pub fn load_by_modalias_async(&mut self, modalias: &str, logger: Option<&Logger>) {
+        let matched = self.match_modalias_names(modalias);
+        if matched.is_empty() {
+            return;
+        }
+        self.ensure_builtins_loaded();
+        let debug = logger.is_some_and(Logger::is_debug);
+
+        let mut pending = Vec::new();
+        {
+            let guard = self.coord.status.lock().unwrap();
+            for mod_name in matched {
+                let norm = normalize_mod_name(&mod_name);
+                if norm.is_empty()
+                    || self.builtins.contains(&norm)
+                    || self.blacklist.contains(&norm)
+                    || matches!(guard.get(&norm), Some(LoadStatus::Loaded))
+                {
+                    continue;
+                }
+                pending.push(norm);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+
+        let tx = self.ensure_worker_pool().clone();
+        let modalias_owned = modalias.to_string();
+        for mod_name in pending {
+            self.coord.begin_task();
+            if tx.send((mod_name, modalias_owned.clone(), debug)).is_err() {
+                self.coord.end_task();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn wait_idle(&self) {
+        self.coord.wait_idle();
     }
 }
 
@@ -511,6 +809,77 @@ alias crypto-aes* crypto_drv
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(loaded_paths, vec!["virtio_blk.ko", "usb_storage.ko"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone)]
+    struct ConcurrentMockBackend {
+        barrier: Arc<std::sync::Barrier>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ModuleBackend for ConcurrentMockBackend {
+        fn load_file(&self, path: &Path, _params: &str) -> io::Result<()> {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "mod_a.ko" || name == "mod_b.ko" {
+                // Both independent modules must reach load_file concurrently before either returns.
+                self.barrier.wait();
+            }
+            self.calls.lock().unwrap().push(name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn loads_independent_modaliases_concurrently_while_respecting_shared_deps() {
+        let dir = setup_temp_moddir("parallel_modalias");
+        fs::write(
+            dir.join("modules.dep"),
+            "\
+kernel/shared_dep.ko:
+kernel/mod_a.ko: kernel/shared_dep.ko
+kernel/mod_b.ko: kernel/shared_dep.ko
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("modules.alias"),
+            "\
+alias pci:v00001111* mod_a
+alias pci:v00002222* mod_b
+",
+        )
+        .unwrap();
+
+        let backend = ConcurrentMockBackend {
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            Vec::<String>::new(),
+            HashSet::new(),
+            HashMap::new(),
+            backend.clone(),
+        );
+
+        loader.load_by_modalias_async("pci:v00001111d00000001", None);
+        loader.load_by_modalias_async("pci:v00002222d00000002", None);
+        loader.wait_idle();
+
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|n| n.as_str() == "shared_dep.ko")
+                .count(),
+            1
+        );
+        let shared_idx = calls.iter().position(|n| n == "shared_dep.ko").unwrap();
+        let a_idx = calls.iter().position(|n| n == "mod_a.ko").unwrap();
+        let b_idx = calls.iter().position(|n| n == "mod_b.ko").unwrap();
+        assert!(shared_idx < a_idx && shared_idx < b_idx);
 
         let _ = fs::remove_dir_all(&dir);
     }

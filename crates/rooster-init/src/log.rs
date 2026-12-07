@@ -21,6 +21,10 @@ impl Logger {
         }
     }
 
+    pub fn is_debug(&self) -> bool {
+        self.debug
+    }
+
     pub fn info(&self, msg: &str) {
         self.write_line(6, msg);
     }
