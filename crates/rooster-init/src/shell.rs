@@ -86,7 +86,7 @@ pub fn is_newroot_mounted(root_path: &Path, newroot_path: &Path) -> bool {
 
 fn write_shell_banner(reason: &str, attach_console: bool) {
     let banner = format!(
-        "\nrooster emergency shell\nBoot failed: {reason}\nMount the real root filesystem on /newroot and exit 0 to continue booting,\nor run `reboot -f` / `poweroff -f`.\n\n"
+        "\nRooster emergency shell\nBoot failed: {reason}\nMount the real root filesystem on /newroot and exit 0 to continue booting,\nor run `reboot -f` / `poweroff -f`.\n\n"
     );
     if attach_console
         && let Ok(mut console) = stdfs::OpenOptions::new().write(true).open("/dev/console")
