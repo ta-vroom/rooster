@@ -1,20 +1,24 @@
 //! Minimal pure-Rust SSH-2.0 server for remote LUKS2 volume unlocking.
 //!
 //! Supported algorithms:
-//! - KEX: `ecdh-sha2-nistp256`
-//! - Host keys / UserAuth public keys: `ssh-ed25519`, `ecdsa-sha2-nistp256`
+//! - KEX: `mlkem768x25519-sha256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp256` (deprecated fallback)
+//! - Host keys / UserAuth public keys: `ecdsa-sha2-nistp384`, `ssh-ed25519` (deprecated), `ecdsa-sha2-nistp256` (deprecated)
 //! - Ciphers: `aes256-ctr`, `aes128-ctr`
 //! - MACs: `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-256`
 
-use crate::ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
+use crate::ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify, x25519, x25519_public_key};
 use crate::log::Logger;
+use crate::mlkem768;
 use crate::p256::{SecretKey as P256SecretKey, ecdsa_sign, ecdsa_verify};
+use crate::p384::{
+    SecretKey as P384SecretKey, ecdsa_sign as p384_ecdsa_sign, ecdsa_verify as p384_ecdsa_verify,
+};
 use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -63,19 +67,33 @@ pub enum AuthorizedKey {
         pub_point: Vec<u8>, // 65 bytes 0x04 || x || y
         blob: Vec<u8>,
     },
+    EcdsaP384 {
+        pub_point: Vec<u8>, // 97 bytes 0x04 || x || y
+        blob: Vec<u8>,
+    },
 }
 
 impl AuthorizedKey {
-    fn algorithm_name(&self) -> &'static str {
+    pub fn algorithm_name(&self) -> &'static str {
         match self {
             AuthorizedKey::Ed25519 { .. } => "ssh-ed25519",
             AuthorizedKey::EcdsaP256 { .. } => "ecdsa-sha2-nistp256",
+            AuthorizedKey::EcdsaP384 { .. } => "ecdsa-sha2-nistp384",
         }
+    }
+
+    pub fn is_deprecated_256bit(&self) -> bool {
+        matches!(
+            self,
+            AuthorizedKey::Ed25519 { .. } | AuthorizedKey::EcdsaP256 { .. }
+        )
     }
 
     fn key_blob(&self) -> &[u8] {
         match self {
-            AuthorizedKey::Ed25519 { blob, .. } | AuthorizedKey::EcdsaP256 { blob, .. } => blob,
+            AuthorizedKey::Ed25519 { blob, .. }
+            | AuthorizedKey::EcdsaP256 { blob, .. }
+            | AuthorizedKey::EcdsaP384 { blob, .. } => blob,
         }
     }
 }
@@ -89,14 +107,35 @@ pub enum HostKey {
         priv_scalar: Zeroizing<[u8; 32]>,
         blob: Vec<u8>,
     },
+    EcdsaP384 {
+        priv_scalar: Zeroizing<[u8; 48]>,
+        blob: Vec<u8>,
+    },
+}
+
+fn ecdsa_pubkey_blob(alg: &str, curve: &str, pub_point: &[u8]) -> Vec<u8> {
+    let mut blob = Vec::new();
+    write_ssh_string(&mut blob, alg.as_bytes());
+    write_ssh_string(&mut blob, curve.as_bytes());
+    write_ssh_string(&mut blob, pub_point);
+    blob
+}
+
+fn ecdsa_sig_blob(alg: &str, r: &[u8], s: &[u8]) -> Vec<u8> {
+    let mut rs_blob = Vec::new();
+    write_mpint(&mut rs_blob, r);
+    write_mpint(&mut rs_blob, s);
+    let mut out = Vec::new();
+    write_ssh_string(&mut out, alg.as_bytes());
+    write_ssh_string(&mut out, &rs_blob);
+    out
 }
 
 impl HostKey {
-    pub fn generate_ephemeral_ed25519() -> io::Result<Self> {
-        let mut seed = Zeroizing::new([0u8; 32]);
-        let mut f = fs::File::open("/dev/urandom")?;
-        f.read_exact(&mut *seed)?;
-        Ok(Self::from_ed25519_seed(*seed))
+    pub fn generate_ephemeral_ecdsa_p384() -> io::Result<Self> {
+        let sk = P384SecretKey::generate()?;
+        let priv_bytes = sk.to_be_bytes();
+        Self::from_ecdsa_p384_scalar(*priv_bytes)
     }
 
     pub fn from_ed25519_seed(seed_bytes: [u8; 32]) -> Self {
@@ -116,11 +155,23 @@ impl HostKey {
         pub_point.extend_from_slice(&px);
         pub_point.extend_from_slice(&py);
 
-        let mut blob = Vec::new();
-        write_ssh_string(&mut blob, b"ecdsa-sha2-nistp256");
-        write_ssh_string(&mut blob, b"nistp256");
-        write_ssh_string(&mut blob, &pub_point);
+        let blob = ecdsa_pubkey_blob("ecdsa-sha2-nistp256", "nistp256", &pub_point);
         Ok(Self::EcdsaP256 {
+            priv_scalar: Zeroizing::new(priv_bytes),
+            blob,
+        })
+    }
+
+    pub fn from_ecdsa_p384_scalar(priv_bytes: [u8; 48]) -> io::Result<Self> {
+        let sk = P384SecretKey::from_bytes(&priv_bytes)?;
+        let (px, py) = sk.public_key()?;
+        let mut pub_point = Vec::with_capacity(97);
+        pub_point.push(0x04);
+        pub_point.extend_from_slice(&px);
+        pub_point.extend_from_slice(&py);
+
+        let blob = ecdsa_pubkey_blob("ecdsa-sha2-nistp384", "nistp384", &pub_point);
+        Ok(Self::EcdsaP384 {
             priv_scalar: Zeroizing::new(priv_bytes),
             blob,
         })
@@ -130,12 +181,19 @@ impl HostKey {
         match self {
             HostKey::Ed25519 { .. } => "ssh-ed25519",
             HostKey::EcdsaP256 { .. } => "ecdsa-sha2-nistp256",
+            HostKey::EcdsaP384 { .. } => "ecdsa-sha2-nistp384",
         }
+    }
+
+    pub fn is_deprecated_256bit(&self) -> bool {
+        matches!(self, HostKey::Ed25519 { .. } | HostKey::EcdsaP256 { .. })
     }
 
     pub fn public_key_blob(&self) -> &[u8] {
         match self {
-            HostKey::Ed25519 { blob, .. } | HostKey::EcdsaP256 { blob, .. } => blob,
+            HostKey::Ed25519 { blob, .. }
+            | HostKey::EcdsaP256 { blob, .. }
+            | HostKey::EcdsaP384 { blob, .. } => blob,
         }
     }
 
@@ -146,24 +204,25 @@ impl HostKey {
     }
 
     fn sign_ssh(&self, data: &[u8]) -> io::Result<Vec<u8>> {
-        let mut out = Vec::new();
         match self {
             HostKey::Ed25519 { seed, .. } => {
+                let mut out = Vec::new();
                 let sig = ed25519_sign(seed, data);
                 write_ssh_string(&mut out, b"ssh-ed25519");
                 write_ssh_string(&mut out, &sig);
+                Ok(out)
             }
             HostKey::EcdsaP256 { priv_scalar, .. } => {
                 let digest: [u8; 32] = Sha256::digest(data).into();
                 let (r, s) = ecdsa_sign(priv_scalar, &digest)?;
-                let mut rs_blob = Vec::new();
-                write_mpint(&mut rs_blob, &r);
-                write_mpint(&mut rs_blob, &s);
-                write_ssh_string(&mut out, b"ecdsa-sha2-nistp256");
-                write_ssh_string(&mut out, &rs_blob);
+                Ok(ecdsa_sig_blob("ecdsa-sha2-nistp256", &r, &s))
+            }
+            HostKey::EcdsaP384 { priv_scalar, .. } => {
+                let digest: [u8; 48] = Sha384::digest(data).into();
+                let (r, s) = p384_ecdsa_sign(priv_scalar, &digest)?;
+                Ok(ecdsa_sig_blob("ecdsa-sha2-nistp384", &r, &s))
             }
         }
-        Ok(out)
     }
 }
 
@@ -317,10 +376,9 @@ pub fn parse_authorized_keys(contents: &str) -> Vec<AuthorizedKey> {
             continue;
         }
         let tokens = tokenize_authorized_key_line(line);
-        let Some(pos) = tokens
-            .iter()
-            .position(|t| t == "ssh-ed25519" || t == "ecdsa-sha2-nistp256")
-        else {
+        let Some(pos) = tokens.iter().position(|t| {
+            t == "ssh-ed25519" || t == "ecdsa-sha2-nistp256" || t == "ecdsa-sha2-nistp384"
+        }) else {
             continue;
         };
         let key_type = &tokens[pos];
@@ -355,6 +413,16 @@ pub fn parse_authorized_keys(contents: &str) -> Vec<AuthorizedKey> {
             && point[0] == 0x04
         {
             keys.push(AuthorizedKey::EcdsaP256 {
+                pub_point: point.to_vec(),
+                blob,
+            });
+        } else if key_type == "ecdsa-sha2-nistp384"
+            && let (Ok(curve), Ok(point)) = (r.read_str(), r.read_string())
+            && curve == "nistp384"
+            && point.len() == 97
+            && point[0] == 0x04
+        {
+            keys.push(AuthorizedKey::EcdsaP384 {
                 pub_point: point.to_vec(),
                 blob,
             });
@@ -459,22 +527,43 @@ pub fn parse_openssh_private_key(pem: &str) -> io::Result<HostKey> {
             }
             let _pub_q = pr.read_string()?;
             let priv_mpint = pr.read_string()?;
-            let stripped = priv_mpint
-                .iter()
-                .position(|&b| b != 0)
-                .map(|idx| &priv_mpint[idx..])
-                .unwrap_or(&[]);
-            if stripped.is_empty() || stripped.len() > 32 {
+            let mut scalar = Zeroizing::new(
+                mpint_to_fixed::<32>(priv_mpint)
+                    .filter(|s| s.iter().any(|&b| b != 0))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid P-256 private scalar length",
+                        )
+                    })?,
+            );
+            let hk = HostKey::from_ecdsa_p256_scalar(*scalar);
+            scalar.zeroize();
+            hk
+        }
+        "ecdsa-sha2-nistp384" => {
+            let curve = pr.read_str()?;
+            if curve != "nistp384" {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid P-256 private scalar length",
+                    format!("unsupported ECDSA curve '{curve}'"),
                 ));
             }
-            let mut scalar = [0u8; 32];
-            scalar[32 - stripped.len()..].copy_from_slice(stripped);
-            let hk = HostKey::from_ecdsa_p256_scalar(scalar)?;
+            let _pub_q = pr.read_string()?;
+            let priv_mpint = pr.read_string()?;
+            let mut scalar = Zeroizing::new(
+                mpint_to_fixed::<48>(priv_mpint)
+                    .filter(|s| s.iter().any(|&b| b != 0))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid P-384 private scalar length",
+                        )
+                    })?,
+            );
+            let hk = HostKey::from_ecdsa_p384_scalar(*scalar);
             scalar.zeroize();
-            Ok(hk)
+            hk
         }
         other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -936,7 +1025,10 @@ fn build_server_kexinit(host_key_alg: &str) -> io::Result<Vec<u8>> {
     let mut payload = Vec::with_capacity(256);
     payload.push(SSH_MSG_KEXINIT);
     payload.extend_from_slice(&cookie);
-    write_name_list(&mut payload, "ecdh-sha2-nistp256");
+    write_name_list(
+        &mut payload,
+        "mlkem768x25519-sha256,ecdh-sha2-nistp384,ecdh-sha2-nistp256",
+    );
     write_name_list(&mut payload, host_key_alg);
     write_name_list(&mut payload, "aes256-ctr,aes128-ctr");
     write_name_list(&mut payload, "aes256-ctr,aes128-ctr");
@@ -961,7 +1053,21 @@ fn negotiate_alg(client_csv: &str, server_prefs: &[&str]) -> Option<String> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KexKind {
+    MlKem768X25519Sha256,
+    EcdhNistP384,
+    EcdhNistP256,
+}
+
+impl KexKind {
+    fn uses_sha384(self) -> bool {
+        matches!(self, KexKind::EcdhNistP384)
+    }
+}
+
 struct KexSelection {
+    kex: KexKind,
     cipher_c2s: CipherKind,
     cipher_s2c: CipherKind,
     etm_c2s: bool,
@@ -990,8 +1096,21 @@ fn parse_client_kexinit(payload: &[u8], host_key_alg: &str) -> io::Result<KexSel
     let first_follows = r.read_bool()?;
     let _reserved = r.read_u32()?;
 
-    let kex = negotiate_alg(kex_algs, &["ecdh-sha2-nistp256"])
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no common SSH KEX algorithm"))?;
+    let kex = negotiate_alg(
+        kex_algs,
+        &[
+            "mlkem768x25519-sha256",
+            "ecdh-sha2-nistp384",
+            "ecdh-sha2-nistp256",
+        ],
+    )
+    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no common SSH KEX algorithm"))?;
+    let kex_kind = match kex.as_str() {
+        "mlkem768x25519-sha256" => KexKind::MlKem768X25519Sha256,
+        "ecdh-sha2-nistp384" => KexKind::EcdhNistP384,
+        "ecdh-sha2-nistp256" => KexKind::EcdhNistP256,
+        _ => unreachable!(),
+    };
     let _host = negotiate_alg(host_algs, &[host_key_alg]).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1034,6 +1153,7 @@ fn parse_client_kexinit(payload: &[u8], host_key_alg: &str) -> io::Result<KexSel
     let discard_guessed_kex = first_follows && client_first_kex != kex;
 
     Ok(KexSelection {
+        kex: kex_kind,
         cipher_c2s: c_c2s,
         cipher_s2c: c_s2c,
         etm_c2s: m_c2s == "hmac-sha2-256-etm@openssh.com",
@@ -1042,28 +1162,48 @@ fn parse_client_kexinit(payload: &[u8], host_key_alg: &str) -> io::Result<KexSel
     })
 }
 
+fn hash_kex_step(
+    use_sha384: bool,
+    shared_k_wire: &[u8],
+    exchange_hash: &[u8],
+    tail: &[u8],
+) -> Vec<u8> {
+    if use_sha384 {
+        let mut h = Sha384::new();
+        h.update(shared_k_wire);
+        h.update(exchange_hash);
+        h.update(tail);
+        h.finalize().to_vec()
+    } else {
+        let mut h = Sha256::new();
+        h.update(shared_k_wire);
+        h.update(exchange_hash);
+        h.update(tail);
+        h.finalize().to_vec()
+    }
+}
+
 fn derive_ssh_key(
-    shared_k_mpint: &[u8],
-    exchange_hash: &[u8; 32],
+    shared_k_wire: &[u8],
+    exchange_hash: &[u8],
     letter: u8,
-    session_id: &[u8; 32],
+    session_id: &[u8],
     needed_len: usize,
+    use_sha384: bool,
 ) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(needed_len.max(32)));
-    let mut h = Sha256::new();
-    h.update(shared_k_mpint);
-    h.update(exchange_hash);
-    h.update([letter]);
-    h.update(session_id);
-    let k1: [u8; 32] = h.finalize().into();
-    out.extend_from_slice(&k1);
+    let mut out = Zeroizing::new(Vec::with_capacity(needed_len.max(48)));
+    let mut first_tail = Vec::with_capacity(1 + session_id.len());
+    first_tail.push(letter);
+    first_tail.extend_from_slice(session_id);
+    out.extend_from_slice(&hash_kex_step(
+        use_sha384,
+        shared_k_wire,
+        exchange_hash,
+        &first_tail,
+    ));
 
     while out.len() < needed_len {
-        let mut h2 = Sha256::new();
-        h2.update(shared_k_mpint);
-        h2.update(exchange_hash);
-        h2.update(&*out);
-        let kn: [u8; 32] = h2.finalize().into();
+        let kn = hash_kex_step(use_sha384, shared_k_wire, exchange_hash, &out);
         out.extend_from_slice(&kn);
     }
     out.truncate(needed_len);
@@ -1102,26 +1242,36 @@ fn verify_userauth_signature(
             let (Ok(r_mp), Ok(s_mp)) = (sr.read_string(), sr.read_string()) else {
                 return false;
             };
-            let Some(r_32) = mpint_to_32(r_mp) else {
-                return false;
-            };
-            let Some(s_32) = mpint_to_32(s_mp) else {
+            let (Some(r_32), Some(s_32)) = (mpint_to_fixed::<32>(r_mp), mpint_to_fixed::<32>(s_mp))
+            else {
                 return false;
             };
             let digest: [u8; 32] = Sha256::digest(signed_data).into();
             ecdsa_verify(pub_point, &digest, &r_32, &s_32)
         }
+        AuthorizedKey::EcdsaP384 { pub_point, .. } => {
+            let mut sr = WireReader::new(sig_bytes);
+            let (Ok(r_mp), Ok(s_mp)) = (sr.read_string(), sr.read_string()) else {
+                return false;
+            };
+            let (Some(r_48), Some(s_48)) = (mpint_to_fixed::<48>(r_mp), mpint_to_fixed::<48>(s_mp))
+            else {
+                return false;
+            };
+            let digest: [u8; 48] = Sha384::digest(signed_data).into();
+            p384_ecdsa_verify(pub_point, &digest, &r_48, &s_48)
+        }
     }
 }
 
-fn mpint_to_32(mp: &[u8]) -> Option<[u8; 32]> {
+fn mpint_to_fixed<const N: usize>(mp: &[u8]) -> Option<[u8; N]> {
     let first_nz = mp.iter().position(|&b| b != 0).unwrap_or(mp.len());
     let stripped = &mp[first_nz..];
-    if stripped.len() > 32 {
+    if stripped.len() > N {
         return None;
     }
-    let mut out = [0u8; 32];
-    out[32 - stripped.len()..].copy_from_slice(stripped);
+    let mut out = [0u8; N];
+    out[N - stripped.len()..].copy_from_slice(stripped);
     Some(out)
 }
 
@@ -1169,6 +1319,25 @@ impl SshUnlockServer {
             local_addr,
             host_key.fingerprint_sha256()
         ));
+        if host_key.is_deprecated_256bit() {
+            logger.warn(&format!(
+                "SSH host key uses deprecated 256-bit algorithm '{}'; migrate to ecdsa-sha2-nistp384 (ssh-keygen -t ecdsa -b 384)",
+                host_key.algorithm_name()
+            ));
+        }
+        let mut deprecated_algs: Vec<&'static str> = authorized_keys
+            .iter()
+            .filter(|k| k.is_deprecated_256bit())
+            .map(AuthorizedKey::algorithm_name)
+            .collect();
+        deprecated_algs.sort_unstable();
+        deprecated_algs.dedup();
+        if !deprecated_algs.is_empty() {
+            logger.warn(&format!(
+                "SSH authorized_keys contains deprecated 256-bit key(s) ({}); migrate to ecdsa-sha2-nistp384 (ssh-keygen -t ecdsa -b 384)",
+                deprecated_algs.join(", ")
+            ));
+        }
 
         let state = Arc::new((Mutex::new(UnlockPromptState::default()), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1269,12 +1438,18 @@ impl Drop for SshUnlockServer {
     }
 }
 
+struct SessionSecurityInfo {
+    kex: KexKind,
+    auth_key_alg: &'static str,
+    auth_key_deprecated: bool,
+}
+
 fn perform_kex_and_auth(
     transport: &mut SshTransport,
     client_banner: &str,
     host_key: &HostKey,
     authorized_keys: &[AuthorizedKey],
-) -> io::Result<()> {
+) -> io::Result<SessionSecurityInfo> {
     let server_kexinit = build_server_kexinit(host_key.algorithm_name())?;
     transport.send_packet(&server_kexinit)?;
 
@@ -1293,25 +1468,85 @@ fn perform_kex_and_auth(
     }
     let mut kr = WireReader::new(&kex_init_pkt[1..]);
     let q_c = kr.read_string()?;
-    if q_c.len() != 65 || q_c[0] != 0x04 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid client P-256 ECDH public point",
-        ));
+
+    let mut q_s;
+    let mut shared_k_wire = Zeroizing::new(Vec::new());
+
+    match kex_sel.kex {
+        KexKind::MlKem768X25519Sha256 => {
+            if q_c.len() != mlkem768::EK_LEN + 32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid client mlkem768x25519-sha256 C_INIT length",
+                ));
+            }
+            let ek = &q_c[..mlkem768::EK_LEN];
+            let c_x25519: [u8; 32] = q_c[mlkem768::EK_LEN..].try_into().unwrap();
+            let (ct, k_pq) = mlkem768::encaps(ek)?;
+
+            let mut s_sk = Zeroizing::new([0u8; 32]);
+            let mut f = fs::File::open("/dev/urandom")?;
+            f.read_exact(&mut *s_sk)?;
+            let s_pk = x25519_public_key(&s_sk);
+            let k_cl = Zeroizing::new(x25519(&s_sk, &c_x25519));
+            if k_cl.iter().all(|&b| b == 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "X25519 shared secret is all-zero",
+                ));
+            }
+
+            let mut k_in = Zeroizing::new([0u8; 64]);
+            k_in[..32].copy_from_slice(&*k_pq);
+            k_in[32..].copy_from_slice(&*k_cl);
+            let k_hash = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(*k_in)));
+            write_ssh_string(&mut shared_k_wire, &*k_hash);
+
+            q_s = Vec::with_capacity(mlkem768::CT_LEN + 32);
+            q_s.extend_from_slice(&ct);
+            q_s.extend_from_slice(&s_pk);
+        }
+        KexKind::EcdhNistP384 => {
+            if q_c.len() != 97 || q_c[0] != 0x04 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid client P-384 ECDH public point",
+                ));
+            }
+            let q_c_x: [u8; 48] = q_c[1..49].try_into().unwrap();
+            let q_c_y: [u8; 48] = q_c[49..97].try_into().unwrap();
+
+            let eph_sk = P384SecretKey::generate()?;
+            let (q_s_x, q_s_y) = eph_sk.public_key()?;
+            q_s = Vec::with_capacity(97);
+            q_s.push(0x04);
+            q_s.extend_from_slice(&q_s_x);
+            q_s.extend_from_slice(&q_s_y);
+
+            let shared_secret = eph_sk.ecdh(&q_c_x, &q_c_y)?;
+            write_mpint(&mut shared_k_wire, &*shared_secret);
+        }
+        KexKind::EcdhNistP256 => {
+            if q_c.len() != 65 || q_c[0] != 0x04 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid client P-256 ECDH public point",
+                ));
+            }
+            let q_c_x: [u8; 32] = q_c[1..33].try_into().unwrap();
+            let q_c_y: [u8; 32] = q_c[33..65].try_into().unwrap();
+
+            let eph_sk = P256SecretKey::generate()?;
+            let (q_s_x, q_s_y) = eph_sk.public_key()?;
+            q_s = Vec::with_capacity(65);
+            q_s.push(0x04);
+            q_s.extend_from_slice(&q_s_x);
+            q_s.extend_from_slice(&q_s_y);
+
+            let shared_secret = eph_sk.ecdh(&q_c_x, &q_c_y)?;
+            write_mpint(&mut shared_k_wire, &*shared_secret);
+        }
     }
-    let q_c_x: [u8; 32] = q_c[1..33].try_into().unwrap();
-    let q_c_y: [u8; 32] = q_c[33..65].try_into().unwrap();
-
-    let eph_sk = P256SecretKey::generate()?;
-    let (q_s_x, q_s_y) = eph_sk.public_key()?;
-    let mut q_s = Vec::with_capacity(65);
-    q_s.push(0x04);
-    q_s.extend_from_slice(&q_s_x);
-    q_s.extend_from_slice(&q_s_y);
-
-    let shared_secret = eph_sk.ecdh(&q_c_x, &q_c_y)?;
-    let mut shared_k_mpint = Zeroizing::new(Vec::new());
-    write_mpint(&mut shared_k_mpint, &*shared_secret);
 
     let mut hash_input = Vec::new();
     write_ssh_string(&mut hash_input, client_banner.as_bytes());
@@ -1321,10 +1556,15 @@ fn perform_kex_and_auth(
     write_ssh_string(&mut hash_input, host_key.public_key_blob());
     write_ssh_string(&mut hash_input, q_c);
     write_ssh_string(&mut hash_input, &q_s);
-    hash_input.extend_from_slice(&shared_k_mpint);
+    hash_input.extend_from_slice(&shared_k_wire);
 
-    let exchange_hash: [u8; 32] = Sha256::digest(&hash_input).into();
-    let session_id = exchange_hash;
+    let use_sha384 = kex_sel.kex.uses_sha384();
+    let exchange_hash: Vec<u8> = if use_sha384 {
+        Sha384::digest(&hash_input).to_vec()
+    } else {
+        Sha256::digest(&hash_input).to_vec()
+    };
+    let session_id = exchange_hash.clone();
     let host_sig = host_key.sign_ssh(&exchange_hash)?;
 
     let mut reply = Vec::new();
@@ -1343,34 +1583,60 @@ fn perform_kex_and_auth(
         ));
     }
 
-    let iv_c2s: [u8; 16] = derive_ssh_key(&shared_k_mpint, &exchange_hash, b'A', &session_id, 16)
-        .as_slice()
+    let iv_c2s: [u8; 16] = derive_ssh_key(
+        &shared_k_wire,
+        &exchange_hash,
+        b'A',
+        &session_id,
+        16,
+        use_sha384,
+    )[..16]
         .try_into()
         .unwrap();
-    let iv_s2c: [u8; 16] = derive_ssh_key(&shared_k_mpint, &exchange_hash, b'B', &session_id, 16)
-        .as_slice()
+    let iv_s2c: [u8; 16] = derive_ssh_key(
+        &shared_k_wire,
+        &exchange_hash,
+        b'B',
+        &session_id,
+        16,
+        use_sha384,
+    )[..16]
         .try_into()
         .unwrap();
     let enc_c2s = derive_ssh_key(
-        &shared_k_mpint,
+        &shared_k_wire,
         &exchange_hash,
         b'C',
         &session_id,
         kex_sel.cipher_c2s.key_len(),
+        use_sha384,
     );
     let enc_s2c = derive_ssh_key(
-        &shared_k_mpint,
+        &shared_k_wire,
         &exchange_hash,
         b'D',
         &session_id,
         kex_sel.cipher_s2c.key_len(),
+        use_sha384,
     );
-    let mac_c2s: [u8; 32] = derive_ssh_key(&shared_k_mpint, &exchange_hash, b'E', &session_id, 32)
-        .as_slice()
+    let mac_c2s: [u8; 32] = derive_ssh_key(
+        &shared_k_wire,
+        &exchange_hash,
+        b'E',
+        &session_id,
+        32,
+        use_sha384,
+    )[..32]
         .try_into()
         .unwrap();
-    let mac_s2c: [u8; 32] = derive_ssh_key(&shared_k_mpint, &exchange_hash, b'F', &session_id, 32)
-        .as_slice()
+    let mac_s2c: [u8; 32] = derive_ssh_key(
+        &shared_k_wire,
+        &exchange_hash,
+        b'F',
+        &session_id,
+        32,
+        use_sha384,
+    )[..32]
         .try_into()
         .unwrap();
 
@@ -1473,7 +1739,11 @@ fn perform_kex_and_auth(
 
         if verify_userauth_signature(auth_key, alg, sig_blob, &signed_data) {
             transport.send_packet(&[SSH_MSG_USERAUTH_SUCCESS])?;
-            return Ok(());
+            return Ok(SessionSecurityInfo {
+                kex: kex_sel.kex,
+                auth_key_alg: auth_key.algorithm_name(),
+                auth_key_deprecated: auth_key.is_deprecated_256bit(),
+            });
         } else {
             send_failure(transport)?;
         }
@@ -1549,8 +1819,19 @@ fn handle_ssh_client(
 
     let client_banner = read_banner(&mut stream)?;
     let mut transport = SshTransport::new(stream);
-    perform_kex_and_auth(&mut transport, &client_banner, host_key, authorized_keys)?;
+    let sec_info = perform_kex_and_auth(&mut transport, &client_banner, host_key, authorized_keys)?;
     logger.info(&format!("authenticated SSH unlock client from {peer}"));
+    if sec_info.kex == KexKind::EcdhNistP256 {
+        logger.warn(&format!(
+            "SSH client {peer} negotiated deprecated KEX 'ecdh-sha2-nistp256'; upgrade client to support mlkem768x25519-sha256 or ecdh-sha2-nistp384"
+        ));
+    }
+    if sec_info.auth_key_deprecated {
+        logger.warn(&format!(
+            "SSH client {peer} authenticated with deprecated 256-bit key '{}'; migrate to ecdsa-sha2-nistp384 (ssh-keygen -t ecdsa -b 384)",
+            sec_info.auth_key_alg
+        ));
+    }
 
     // Wait for session channel open + shell/exec request.
     let mut peer_chan: Option<u32> = None;
@@ -1646,6 +1927,27 @@ fn handle_ssh_client(
         .set_read_timeout(Some(Duration::from_millis(100)))?;
 
     let newline = if has_pty { "\r\n" } else { "\n" };
+    if sec_info.kex == KexKind::EcdhNistP256 {
+        send_channel_data(
+            &mut transport,
+            peer_chan,
+            format!(
+                "WARNING: Session negotiated deprecated KEX 'ecdh-sha2-nistp256'; upgrade client to mlkem768x25519-sha256 or ecdh-sha2-nistp384.{newline}"
+            )
+            .as_bytes(),
+        )?;
+    }
+    if sec_info.auth_key_deprecated {
+        send_channel_data(
+            &mut transport,
+            peer_chan,
+            format!(
+                "WARNING: Authenticated with deprecated 256-bit SSH key '{}'; migrate to ecdsa-sha2-nistp384 (ssh-keygen -t ecdsa -b 384).{newline}",
+                sec_info.auth_key_alg
+            )
+            .as_bytes(),
+        )?;
+    }
     let mut line_buf = Zeroizing::new(Vec::<u8>::new());
     let mut last_prompted_vol: Option<usize> = None;
 
@@ -1915,21 +2217,28 @@ mod tests {
     #[test]
     fn authorized_keys_parsing_ed25519_and_ecdsa() {
         let ed = HostKey::from_ed25519_seed([7u8; 32]);
-        let ec = HostKey::from_ecdsa_p256_scalar([9u8; 32]).unwrap();
+        let ec256 = HostKey::from_ecdsa_p256_scalar([9u8; 32]).unwrap();
+        let ec384 = HostKey::from_ecdsa_p384_scalar([11u8; 48]).unwrap();
         let line1 = format!(
             "# comment\nno-port-forwarding,command=\"ignored\" ssh-ed25519 {} ed@host\n",
             BASE64.encode(ed.public_key_blob())
         );
         let line2 = format!(
-            "ecdsa-sha2-nistp256 {} ec@host\ninvalid-alg AAAA\n",
-            BASE64.encode(ec.public_key_blob())
+            "ecdsa-sha2-nistp256 {} ec256@host\necdsa-sha2-nistp384 {} ec384@host\ninvalid-alg AAAA\n",
+            BASE64.encode(ec256.public_key_blob()),
+            BASE64.encode(ec384.public_key_blob())
         );
         let parsed = parse_authorized_keys(&(line1 + &line2));
-        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].algorithm_name(), "ssh-ed25519");
+        assert!(parsed[0].is_deprecated_256bit());
         assert_eq!(parsed[0].key_blob(), ed.public_key_blob());
         assert_eq!(parsed[1].algorithm_name(), "ecdsa-sha2-nistp256");
-        assert_eq!(parsed[1].key_blob(), ec.public_key_blob());
+        assert!(parsed[1].is_deprecated_256bit());
+        assert_eq!(parsed[1].key_blob(), ec256.public_key_blob());
+        assert_eq!(parsed[2].algorithm_name(), "ecdsa-sha2-nistp384");
+        assert!(!parsed[2].is_deprecated_256bit());
+        assert_eq!(parsed[2].key_blob(), ec384.public_key_blob());
     }
 
     fn has_openssh_tools() -> bool {
@@ -1955,25 +2264,37 @@ mod tests {
         d
     }
 
-    fn run_ssh_unlock_scenario(key_type: &str, wrong_first: bool, reject_unauth: bool) {
+    fn run_ssh_unlock_scenario(
+        key_type: &str,
+        key_bits: Option<&str>,
+        kex_alg: Option<&str>,
+        wrong_first: bool,
+        reject_unauth: bool,
+        expect_warning: bool,
+    ) {
         if !has_openssh_tools() {
             return;
         }
-        let dir = make_temp_dir(&format!("{key_type}_{wrong_first}_{reject_unauth}"));
+        let dir = make_temp_dir(&format!(
+            "{key_type}_{}_{}_{wrong_first}_{reject_unauth}",
+            key_bits.unwrap_or("def"),
+            kex_alg.unwrap_or("default")
+        ));
         let host_key_path = dir.join("host_key");
         let client_key_path = dir.join("client_key");
         let other_key_path = dir.join("other_key");
 
-        for (path, kt) in [
-            (&host_key_path, key_type),
-            (&client_key_path, key_type),
-            (&other_key_path, "ed25519"),
+        for (path, kt, bits) in [
+            (&host_key_path, key_type, key_bits),
+            (&client_key_path, key_type, key_bits),
+            (&other_key_path, "ed25519", None),
         ] {
-            let status = Command::new("ssh-keygen")
-                .args(["-q", "-t", kt, "-N", "", "-f"])
-                .arg(path)
-                .status()
-                .unwrap();
+            let mut cmd = Command::new("ssh-keygen");
+            cmd.args(["-q", "-t", kt]);
+            if let Some(b) = bits {
+                cmd.args(["-b", b]);
+            }
+            let status = cmd.args(["-N", "", "-f"]).arg(path).status().unwrap();
             assert!(status.success());
         }
 
@@ -2010,7 +2331,7 @@ mod tests {
         });
 
         let common_ssh_args = |key: &std::path::Path| -> Vec<String> {
-            vec![
+            let mut args = vec![
                 "-F".into(),
                 "/dev/null".into(),
                 "-o".into(),
@@ -2023,13 +2344,20 @@ mod tests {
                 "IdentitiesOnly=yes".into(),
                 "-o".into(),
                 "ConnectTimeout=5".into(),
+            ];
+            if let Some(kex) = kex_alg {
+                args.push("-o".into());
+                args.push(format!("KexAlgorithms={kex}"));
+            }
+            args.extend([
                 "-p".into(),
                 addr.port().to_string(),
                 "-i".into(),
                 key.to_string_lossy().into_owned(),
                 "-T".into(),
                 "root@127.0.0.1".into(),
-            ]
+            ]);
+            args
         };
 
         if reject_unauth {
@@ -2075,6 +2403,7 @@ mod tests {
         );
         let stdout_str = String::from_utf8_lossy(&out.stdout);
         assert!(stdout_str.contains("Volume unlocked."));
+        assert_eq!(stdout_str.contains("WARNING:"), expect_warning);
         assert!(handler.join().unwrap());
 
         let _ = fs::remove_dir_all(&dir);
@@ -2082,11 +2411,47 @@ mod tests {
 
     #[test]
     fn openssh_real_client_ed25519_unlock() {
-        run_ssh_unlock_scenario("ed25519", false, true);
+        run_ssh_unlock_scenario("ed25519", None, None, false, true, true);
     }
 
     #[test]
     fn openssh_real_client_ecdsa_p256_and_retry_unlock() {
-        run_ssh_unlock_scenario("ecdsa", true, false);
+        run_ssh_unlock_scenario("ecdsa", Some("256"), None, true, false, true);
+    }
+
+    #[test]
+    fn openssh_real_client_ecdsa_p384_mlkem_unlock() {
+        run_ssh_unlock_scenario(
+            "ecdsa",
+            Some("384"),
+            Some("mlkem768x25519-sha256"),
+            false,
+            true,
+            false,
+        );
+    }
+
+    #[test]
+    fn openssh_real_client_ecdh_p384_unlock() {
+        run_ssh_unlock_scenario(
+            "ecdsa",
+            Some("384"),
+            Some("ecdh-sha2-nistp384"),
+            false,
+            false,
+            false,
+        );
+    }
+
+    #[test]
+    fn openssh_real_client_ecdh_p256_fallback_warns() {
+        run_ssh_unlock_scenario(
+            "ecdsa",
+            Some("384"),
+            Some("ecdh-sha2-nistp256"),
+            false,
+            false,
+            true,
+        );
     }
 }

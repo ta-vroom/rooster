@@ -234,6 +234,15 @@ impl Fe {
     fn eq_mod_p(&self, other: &Self) -> bool {
         self.canonical().0 == other.canonical().0
     }
+
+    fn cswap(swap: u64, a: &mut Self, b: &mut Self) {
+        let mask = 0u64.wrapping_sub(swap);
+        for i in 0..5 {
+            let dummy = mask & (a.0[i] ^ b.0[i]);
+            a.0[i] ^= dummy;
+            b.0[i] ^= dummy;
+        }
+    }
 }
 
 /// Extended homogeneous coordinates `(X : Y : Z : T)` with `x = X/Z`, `y = Y/Z`, `x*y = T/Z`.
@@ -556,6 +565,59 @@ pub fn ed25519_verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     lhs.eq_projective(&rhs)
 }
 
+/// Computes the X25519 scalar multiplication per RFC 7748 Section 5.
+pub fn x25519(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
+    let mut k = Zeroizing::new(*scalar);
+    k[0] &= 248;
+    k[31] &= 127;
+    k[31] |= 64;
+
+    let mut u_masked = *u_bytes;
+    u_masked[31] &= 0x7f;
+    let x_1 = Fe::from_bytes(&u_masked);
+
+    let mut x_2 = Fe::ONE;
+    let mut z_2 = Fe::ZERO;
+    let mut x_3 = x_1;
+    let mut z_3 = Fe::ONE;
+    let mut swap = 0u64;
+    let a24 = Fe([121665, 0, 0, 0, 0]);
+
+    for t in (0..255).rev() {
+        let k_t = ((k[t >> 3] >> (t & 7)) & 1) as u64;
+        swap ^= k_t;
+        Fe::cswap(swap, &mut x_2, &mut x_3);
+        Fe::cswap(swap, &mut z_2, &mut z_3);
+        swap = k_t;
+
+        let a = x_2.add(&z_2);
+        let aa = a.square();
+        let b = x_2.sub(&z_2);
+        let bb = b.square();
+        let e = aa.sub(&bb);
+        let c = x_3.add(&z_3);
+        let d = x_3.sub(&z_3);
+        let da = d.mul(&a);
+        let cb = c.mul(&b);
+        x_3 = da.add(&cb).square();
+        z_3 = x_1.mul(&da.sub(&cb).square());
+        x_2 = aa.mul(&bb);
+        z_2 = e.mul(&aa.add(&a24.mul(&e)));
+    }
+
+    Fe::cswap(swap, &mut x_2, &mut x_3);
+    Fe::cswap(swap, &mut z_2, &mut z_3);
+
+    x_2.mul(&z_2.pow_p_minus_2()).to_bytes()
+}
+
+/// Computes the X25519 public key from a 32-byte private scalar.
+pub fn x25519_public_key(scalar: &[u8; 32]) -> [u8; 32] {
+    let mut base = [0u8; 32];
+    base[0] = 9;
+    x25519(scalar, &base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +697,67 @@ mod tests {
         let mut bad_sig = sig3;
         bad_sig[63] ^= 0x01;
         assert!(!ed25519_verify(&pk3, &[0xaf, 0x82], &bad_sig));
+    }
+
+    #[test]
+    fn rfc7748_x25519_test_vectors() {
+        // RFC 7748 Section 6.1 test vector 1
+        let k1: [u8; 32] =
+            hex_to_vec("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+                .try_into()
+                .unwrap();
+        let u1: [u8; 32] =
+            hex_to_vec("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+                .try_into()
+                .unwrap();
+        let out1: [u8; 32] =
+            hex_to_vec("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+                .try_into()
+                .unwrap();
+        assert_eq!(x25519(&k1, &u1), out1);
+
+        // RFC 7748 Section 6.1 test vector 2 (high bit set on u)
+        let k2: [u8; 32] =
+            hex_to_vec("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+                .try_into()
+                .unwrap();
+        let u2: [u8; 32] =
+            hex_to_vec("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")
+                .try_into()
+                .unwrap();
+        let out2: [u8; 32] =
+            hex_to_vec("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")
+                .try_into()
+                .unwrap();
+        assert_eq!(x25519(&k2, &u2), out2);
+
+        // RFC 7748 Section 6.1 Diffie-Hellman exchange
+        let alice_sk: [u8; 32] =
+            hex_to_vec("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .try_into()
+                .unwrap();
+        let alice_pk_expected: [u8; 32] =
+            hex_to_vec("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+                .try_into()
+                .unwrap();
+        let bob_sk: [u8; 32] =
+            hex_to_vec("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+                .try_into()
+                .unwrap();
+        let bob_pk_expected: [u8; 32] =
+            hex_to_vec("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+                .try_into()
+                .unwrap();
+        let shared_expected: [u8; 32] =
+            hex_to_vec("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+                .try_into()
+                .unwrap();
+
+        let alice_pk = x25519_public_key(&alice_sk);
+        let bob_pk = x25519_public_key(&bob_sk);
+        assert_eq!(alice_pk, alice_pk_expected);
+        assert_eq!(bob_pk, bob_pk_expected);
+        assert_eq!(x25519(&alice_sk, &bob_pk), shared_expected);
+        assert_eq!(x25519(&bob_sk, &alice_pk), shared_expected);
     }
 }

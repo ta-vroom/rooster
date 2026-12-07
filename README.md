@@ -101,7 +101,7 @@ rooster build \
   --force-load virtio_blk \
   --enable-network \
   --ssh-authorized-keys /root/.ssh/authorized_keys \
-  --ssh-host-key /etc/ssh/ssh_host_ed25519_key \
+  --ssh-host-key /etc/ssh/ssh_host_ecdsa_key \
   --ssh-port 22 \
   --enable-verity \
   --verity-root-hash-sig /etc/rooster/root.p7s \
@@ -156,7 +156,7 @@ timeout_secs = 15
 enable = true
 port = 22
 authorized_keys = "/root/.ssh/authorized_keys"
-host_key = "/etc/ssh/ssh_host_ed25519_key"
+host_key = "/etc/ssh/ssh_host_ecdsa_key" # recommended: ecdsa-sha2-nistp384 (`ssh-keygen -t ecdsa -b 384`)
 
 [verity]
 enable = true
@@ -244,7 +244,7 @@ rooster ab mark-good /dev/disk/by-partlabel/ab_state --slot b
 | `rd.selinux.relabel=0\|1` / `rooster.selinux.relabel=0\|1` | Alias for `autorelabel` to force or suppress first-boot SELinux relabeling |
 | `ip=<spec>` | Early IPv4 network configuration: `off`/`none`, `dhcp` (`[<iface>:]dhcp`), `<ip>/<prefix>`, or `<client>:<server>:<gw>:<mask>:<host>:<dev>:<autoconf>` |
 | `rd.neednet=0\|1` | Force early network bring-up (defaults to `ip=dhcp` if `ip=` is unset) |
-| `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server (`ssh-ed25519`, `ecdsa-sha2-nistp256`) |
+| `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384` KEX, `ecdsa-sha2-nistp384` keys; deprecated 256-bit `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdh-sha2-nistp256` emit warnings) |
 | `rd.ssh.port=<port>` / `rooster.ssh.port=<port>` | Override SSH unlock server TCP listening port (default `22`) |
 | `roothash=<hex>` | `dm-verity` root digest (forces read-only verified mount) |
 | `systemd.verity_root_hash_sig=<spec>` / `verity.roothashsig=<spec>` / `rooster.verity.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 root hash signature (`base64:<b64>`, `key:<desc>`, or path inside initramfs) |
@@ -304,7 +304,7 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**LUKS2 / `dm-crypt` unlocking**~~ *(implemented)*: Passphrase unlock (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) and device-mapper (`dm-crypt`) volume activation via `/dev/mapper/control`.
 - ~~**TPM2 auto-unlock**~~ *(implemented)*: PCR-bound / sealed LUKS2 `systemd-tpm2` token unlocking via `/dev/tpmrm0` with automatic passphrase fallback.
 - ~~**FIDO2 hardware key unlock**~~ *(implemented)*: Pure-Rust P-256 ECDH + CTAP2/CTAPHID `hmac-secret` unlocking for LUKS2 `systemd-fido2` tokens over `/dev/hidraw*` with PIN, touch prompt, and passphrase fallback.
-- ~~**Network bring-up & remote SSH unlock**~~ *(implemented)*: Early NIC link-up, pure-Rust DHCPv4 / static IPv4 (`ip=`, `rd.neednet=`), and pure-Rust SSH-2.0 remote unlocking (`ecdh-sha2-nistp256`, `ssh-ed25519`, `ecdsa-sha2-nistp256`, `aes*-ctr`, `hmac-sha2-256*`) of encrypted LUKS2 volumes (`ssh-var-luks`, etc.) with local console coexistence and interface teardown before `switch_root`.
+- ~~**Network bring-up & remote SSH unlock**~~ *(implemented)*: Early NIC link-up, pure-Rust DHCPv4 / static IPv4 (`ip=`, `rd.neednet=`), and pure-Rust SSH-2.0 remote unlocking (`mlkem768x25519-sha256`, `ecdh-sha2-nistp384`, `ecdsa-sha2-nistp384`, plus deprecated `ecdh-sha2-nistp256`/`ssh-ed25519`/`ecdsa-sha2-nistp256` with warnings, `aes*-ctr`, `hmac-sha2-256*`) of encrypted LUKS2 volumes (`ssh-var-luks`, etc.) with local console coexistence and interface teardown before `switch_root`.
 - ~~**`dm-verity` / A/B verified rootfs**~~ *(implemented)*: Verified read-only `dm-verity` rootfs mounting (superblock parsing, `DM_READONLY_FLAG`, `roothash=` / `systemd.verity*`) and A/B slot selection (`rooster.ab=`, `rooster.slot=`, CRC32-protected `ab_state` partition with `tries_remaining` decrement and automatic fallback).
 - ~~**First-boot SELinux relabeling**~~ *(implemented)*: Running `setfiles` on first boot when `/.autorelabel` or `autorelabel` is active, remounting `ro` rootfs temporarily `rw` and removing `/.autorelabel` on success.
 - ~~**Additional storage, firmware & module formats**~~ *(implemented)*: Firmware bundling (`/lib/firmware` from `.modinfo` and explicit/glob configs), `.ko.xz` module decompression, pure-Rust LVM2 & software RAID (`md`) assembly, and ZFS pool import/root mounting (`root=ZFS=...`).

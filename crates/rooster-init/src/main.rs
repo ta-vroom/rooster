@@ -15,11 +15,15 @@ mod luks2;
 mod lvm;
 #[cfg(feature = "mdraid")]
 mod mdraid;
+#[cfg(feature = "ssh")]
+mod mlkem768;
 mod modules;
 #[cfg(feature = "net")]
 mod net;
 #[cfg(any(feature = "fido2", feature = "ssh", feature = "clevis"))]
 mod p256;
+#[cfg(feature = "ssh")]
+mod p384;
 #[cfg(feature = "luks2")]
 mod prompt;
 #[cfg(feature = "selinux")]
@@ -988,13 +992,13 @@ fn start_ssh_unlock_server(
             Ok(hk) => hk,
             Err(e) => {
                 logger.warn(&format!(
-                    "failed to load SSH host key {hk_path} ({e}); generating ephemeral Ed25519 host key"
+                    "failed to load SSH host key {hk_path} ({e}); generating ephemeral ECDSA P-384 host key"
                 ));
-                HostKey::generate_ephemeral_ed25519().ok()?
+                HostKey::generate_ephemeral_ecdsa_p384().ok()?
             }
         }
     } else {
-        HostKey::generate_ephemeral_ed25519().ok()?
+        HostKey::generate_ephemeral_ecdsa_p384().ok()?
     };
 
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));

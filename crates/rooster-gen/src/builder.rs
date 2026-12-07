@@ -461,6 +461,9 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
                     format!("failed to read SSH authorized_keys {auth_path}: {e}"),
                 )
             })?;
+            for msg in check_ssh_authorized_keys_warnings(&data) {
+                eprintln!("warning: {auth_path}: {msg}");
+            }
             let archive_path = "etc/rooster/authorized_keys";
             ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, archive_path)?;
             writer.add_file(archive_path, 0o600, &data)?;
@@ -474,6 +477,9 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
                     format!("failed to read SSH host_key {host_key_path}: {e}"),
                 )
             })?;
+            if let Some(msg) = check_ssh_host_key_warning(&data) {
+                eprintln!("warning: {host_key_path}: {msg}");
+            }
             let archive_path = "etc/rooster/ssh_host_key";
             ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, archive_path)?;
             writer.add_file(archive_path, 0o600, &data)?;
@@ -1126,6 +1132,173 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
     }
 
     Ok(stats)
+}
+
+fn tokenize_authorized_key_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+        } else if ch.is_ascii_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+pub fn check_ssh_authorized_keys_warnings(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data);
+    let mut warnings = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens = tokenize_authorized_key_line(line);
+        let Some(alg) = tokens.iter().find(|t| {
+            matches!(
+                t.as_str(),
+                "ssh-ed25519"
+                    | "ecdsa-sha2-nistp256"
+                    | "ecdsa-sha2-nistp384"
+                    | "ecdsa-sha2-nistp521"
+                    | "ssh-rsa"
+            )
+        }) else {
+            continue;
+        };
+        if matches!(alg.as_str(), "ssh-ed25519" | "ecdsa-sha2-nistp256") {
+            warnings.push(format!(
+                "line {}: deprecated 256-bit SSH authorized key '{alg}'; migrate to ecdsa-sha2-nistp384 (ssh-keygen -t ecdsa -b 384)",
+                idx + 1
+            ));
+        }
+    }
+    warnings
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if chunk[2] == b'=' {
+            None
+        } else {
+            Some(val(chunk[2])?)
+        };
+        let d = if chunk[3] == b'=' {
+            None
+        } else {
+            Some(val(chunk[3])?)
+        };
+        out.push((a << 2) | (b >> 4));
+        if let Some(cv) = c {
+            out.push((b << 4) | (cv >> 2));
+            if let Some(dv) = d {
+                out.push((cv << 6) | dv);
+            }
+        } else if d.is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn read_ssh_string<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let end_len = pos.checked_add(4)?;
+    let len_bytes: [u8; 4] = buf.get(*pos..end_len)?.try_into().ok()?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    *pos = end_len;
+    let end = pos.checked_add(len)?;
+    let slice = buf.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+pub fn check_ssh_host_key_warning(data: &[u8]) -> Option<String> {
+    let pem = std::str::from_utf8(data).ok()?;
+    let mut in_body = false;
+    let mut b64 = String::new();
+    for raw_line in pem.lines() {
+        let line = raw_line.trim();
+        if line == "-----BEGIN OPENSSH PRIVATE KEY-----" {
+            in_body = true;
+            continue;
+        }
+        if line == "-----END OPENSSH PRIVATE KEY-----" {
+            break;
+        }
+        if in_body {
+            b64.push_str(line);
+        }
+    }
+    if b64.is_empty() {
+        return None;
+    }
+    let raw = decode_base64(&b64)?;
+    const MAGIC: &[u8] = b"openssh-key-v1\0";
+    if !raw.starts_with(MAGIC) {
+        return None;
+    }
+    let mut pos = MAGIC.len();
+    let _ciphername = read_ssh_string(&raw, &mut pos)?;
+    let _kdfname = read_ssh_string(&raw, &mut pos)?;
+    let _kdfoptions = read_ssh_string(&raw, &mut pos)?;
+    let nkeys_bytes: [u8; 4] = raw.get(pos..pos + 4)?.try_into().ok()?;
+    pos += 4;
+    if u32::from_be_bytes(nkeys_bytes) == 0 {
+        return None;
+    }
+    let pub_blob = read_ssh_string(&raw, &mut pos)?;
+    let mut pub_pos = 0;
+    let key_type = std::str::from_utf8(read_ssh_string(pub_blob, &mut pub_pos)?).ok()?;
+    if matches!(key_type, "ssh-ed25519" | "ecdsa-sha2-nistp256") {
+        Some(format!(
+            "SSH host key uses deprecated 256-bit algorithm '{key_type}'; migrate to ecdsa-sha2-nistp384 (ssh-keygen -t ecdsa -b 384)"
+        ))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -2241,5 +2414,74 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
         assert!(!outside_dir.join("pwned.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssh_key_deprecation_warnings_cover_256bit_only() {
+        let auth_warnings = check_ssh_authorized_keys_warnings(
+            b"# comment\n\
+              no-port-forwarding,command=\"ssh-ed25519\" ecdsa-sha2-nistp384 AAAA good@host\n\
+              ssh-ed25519 AAAABBBB ed@host\n\
+              ecdsa-sha2-nistp256 AAAACCCC ec256@host\n",
+        );
+        assert_eq!(auth_warnings.len(), 2);
+        assert!(auth_warnings[0].contains("line 3"));
+        assert!(auth_warnings[0].contains("ssh-ed25519"));
+        assert!(auth_warnings[1].contains("line 4"));
+        assert!(auth_warnings[1].contains("ecdsa-sha2-nistp256"));
+
+        let build_openssh_pem = |key_type: &str| -> Vec<u8> {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"openssh-key-v1\0");
+            let push_str = |buf: &mut Vec<u8>, s: &[u8]| {
+                buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+                buf.extend_from_slice(s);
+            };
+            push_str(&mut raw, b"none");
+            push_str(&mut raw, b"none");
+            push_str(&mut raw, b"");
+            raw.extend_from_slice(&1u32.to_be_bytes());
+            let mut pub_blob = Vec::new();
+            push_str(&mut pub_blob, key_type.as_bytes());
+            push_str(&mut raw, &pub_blob);
+
+            const B64: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut b64 = String::new();
+            for chunk in raw.chunks(3) {
+                let b0 = chunk[0] as usize;
+                let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+                let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                b64.push(B64[(n >> 18) & 63] as char);
+                b64.push(B64[(n >> 12) & 63] as char);
+                b64.push(if chunk.len() > 1 {
+                    B64[(n >> 6) & 63] as char
+                } else {
+                    '='
+                });
+                b64.push(if chunk.len() > 2 {
+                    B64[n & 63] as char
+                } else {
+                    '='
+                });
+            }
+            format!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n{b64}\n-----END OPENSSH PRIVATE KEY-----\n"
+            )
+            .into_bytes()
+        };
+
+        assert!(
+            check_ssh_host_key_warning(&build_openssh_pem("ssh-ed25519"))
+                .unwrap()
+                .contains("ssh-ed25519")
+        );
+        assert!(
+            check_ssh_host_key_warning(&build_openssh_pem("ecdsa-sha2-nistp256"))
+                .unwrap()
+                .contains("ecdsa-sha2-nistp256")
+        );
+        assert!(check_ssh_host_key_warning(&build_openssh_pem("ecdsa-sha2-nistp384")).is_none());
     }
 }
