@@ -171,6 +171,7 @@ pub struct EmergencyShellConfig {
 #[serde(default)]
 pub struct InitConfig {
     pub modules_force_load: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub builtin_modules: Vec<String>,
     pub mount_timeout_secs: u64,
     pub debug: bool,

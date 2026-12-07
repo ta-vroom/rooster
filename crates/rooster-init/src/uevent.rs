@@ -141,6 +141,19 @@ impl UeventListener {
 
     pub fn poll_event(&self, timeout_ms: i32) -> io::Result<Option<Uevent>> {
         let raw_fd = self.ensure_started()?;
+        let mut buf = [0u8; 8192];
+        let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        if n >= 0 {
+            return Ok(Some(parse_uevent(&buf[..n as usize])));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return Err(err);
+        }
+        if timeout_ms == 0 {
+            return Ok(None);
+        }
+
         let mut pfd = libc::pollfd {
             fd: raw_fd,
             events: libc::POLLIN,
@@ -158,7 +171,6 @@ impl UeventListener {
             return Ok(None);
         }
 
-        let mut buf = [0u8; 8192];
         let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
             let err = io::Error::last_os_error();
@@ -172,9 +184,88 @@ impl UeventListener {
     }
 }
 
-/// Walks `/sys/devices` (and `/sys/bus`, `/sys/class` if needed) and writes `"add\n"` to `uevent` files.
-/// Prioritizes top-level `pci*` buses first and exits early if `stop` is set.
+const PRIORITY_COLDPLUG_BUSES: &[&str] = &[
+    "pci", "virtio", "nvme", "scsi", "usb", "hid", "acpi", "platform", "mmc",
+];
+
+const SKIP_COLDPLUG_BUSES: &[&str] = &[
+    "clockevents",
+    "clocksource",
+    "container",
+    "cpu",
+    "edac",
+    "event_source",
+    "machinecheck",
+    "memory",
+    "node",
+    "workqueue",
+];
+
+fn trigger_bus_devices(bus_dir: &Path, stop: &AtomicBool) {
+    let devices_dir = bus_dir.join("devices");
+    let Ok(entries) = fs::read_dir(&devices_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let dev_path = entry.path();
+        if dev_path.join("driver").exists() {
+            continue;
+        }
+        let uevent_path = dev_path.join("uevent");
+        if uevent_path.is_file() {
+            let _ = fs::write(&uevent_path, b"add\n");
+        }
+    }
+}
+
+/// Triggers coldplug uevents for unbound devices under `/sys/bus/*/devices/*`
+/// (prioritizing storage/input buses), plus `/sys/class/block`, falling back to
+/// walking `/sys/devices` when `bus/` is absent. Exits early if `stop` is set.
 pub fn trigger_coldplug(sys_dir: &Path, stop: &AtomicBool) {
+    let bus_root = sys_dir.join("bus");
+    if bus_root.is_dir() {
+        for &bname in PRIORITY_COLDPLUG_BUSES {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let bdir = bus_root.join(bname);
+            if bdir.is_dir() {
+                trigger_bus_devices(&bdir, stop);
+            }
+        }
+        if let Ok(buses) = fs::read_dir(&bus_root) {
+            for entry in buses.flatten() {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let fname = entry.file_name();
+                let Some(bname) = fname.to_str() else {
+                    continue;
+                };
+                if PRIORITY_COLDPLUG_BUSES.contains(&bname) || SKIP_COLDPLUG_BUSES.contains(&bname)
+                {
+                    continue;
+                }
+                trigger_bus_devices(&entry.path(), stop);
+            }
+        }
+        if let Ok(blocks) = fs::read_dir(sys_dir.join("class/block")) {
+            for entry in blocks.flatten() {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let uevent_path = entry.path().join("uevent");
+                if uevent_path.is_file() {
+                    let _ = fs::write(&uevent_path, b"add\n");
+                }
+            }
+        }
+        return;
+    }
+
     let devices_dir = sys_dir.join("devices");
     let root = if devices_dir.exists() {
         devices_dir
@@ -250,5 +341,32 @@ mod tests {
             ev.modalias.as_deref(),
             Some("pci:v00001AF4d00001001sv00001AF4sd00000002bc01sc00i00")
         );
+    }
+
+    #[test]
+    fn coldplug_triggers_unbound_bus_devices_and_skips_bound_and_virtual_buses() {
+        let dir =
+            std::env::temp_dir().join(format!("rooster_coldplug_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let unbound = dir.join("bus/pci/devices/0000:00:01.0");
+        let bound = dir.join("bus/pci/devices/0000:00:02.0");
+        let virt = dir.join("bus/cpu/devices/cpu0");
+        fs::create_dir_all(&unbound).unwrap();
+        fs::create_dir_all(bound.join("driver")).unwrap();
+        fs::create_dir_all(&virt).unwrap();
+
+        fs::write(unbound.join("uevent"), "").unwrap();
+        fs::write(bound.join("uevent"), "").unwrap();
+        fs::write(virt.join("uevent"), "").unwrap();
+
+        let stop = AtomicBool::new(false);
+        trigger_coldplug(&dir, &stop);
+
+        assert_eq!(fs::read_to_string(unbound.join("uevent")).unwrap(), "add\n");
+        assert_eq!(fs::read_to_string(bound.join("uevent")).unwrap(), "");
+        assert_eq!(fs::read_to_string(virt.join("uevent")).unwrap(), "");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

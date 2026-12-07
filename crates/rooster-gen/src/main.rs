@@ -339,12 +339,19 @@ fn main() {
                     println!("init features: {display}");
                 }
                 if let Some(cfg) = report.init_config {
+                    let builtin_count = report
+                        .entries
+                        .iter()
+                        .find(|e| e.name == "usr/lib/modules/modules.builtin")
+                        .map_or(cfg.builtin_modules.len(), |e| {
+                            String::from_utf8_lossy(&e.data)
+                                .lines()
+                                .filter(|l| !l.trim().is_empty())
+                                .count()
+                        });
                     println!(
                         "init config: timeout={}s, debug={}, force_load={:?}, builtins={}",
-                        cfg.mount_timeout_secs,
-                        cfg.debug,
-                        cfg.modules_force_load,
-                        cfg.builtin_modules.len()
+                        cfg.mount_timeout_secs, cfg.debug, cfg.modules_force_load, builtin_count
                     );
                     if cfg.network.enable || cfg.ssh.enable {
                         println!(

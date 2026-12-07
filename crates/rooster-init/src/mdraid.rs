@@ -1,4 +1,4 @@
-use crate::blkid::probe_block_device;
+use crate::blkid::{is_zero_size_block_dev, read_uevent_info};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 use rooster_common::cmdline::BootParams;
@@ -242,14 +242,17 @@ fn allocate_md_sysfs_array() -> io::Result<(String, PathBuf, PathBuf)> {
 
         let array_state_path = sys_md_dir.join("array_state");
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut backoff_ms = 2u64;
         while !array_state_path.exists() {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("timed out waiting for {}", array_state_path.display()),
                 ));
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+            backoff_ms = (backoff_ms * 2).min(50);
         }
 
         let dev_path = PathBuf::from(format!("/dev/{md_name}"));
@@ -360,6 +363,7 @@ fn find_mdadm_binary() -> Option<&'static Path> {
 pub fn assemble_mdraid(
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
+    non_md_cache: &mut HashSet<String>,
     logger: &Logger,
 ) -> usize {
     if !params.md_enabled {
@@ -382,22 +386,28 @@ pub fn assemble_mdraid(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("md") || active_slaves.contains(&name) {
+        if name.starts_with("md")
+            || active_slaves.contains(&name)
+            || non_md_cache.contains(&name)
+            || is_zero_size_block_dev(&name)
+        {
             continue;
         }
-        let Some(probe) = probe_block_device(&name) else {
+        let (Some(maj_min), _, _) = read_uevent_info(&name) else {
             continue;
         };
-        let Some(maj_min) = probe.major_minor else {
-            continue;
-        };
-        let Ok(mut file) = File::open(&probe.dev_path) else {
+        let dev_path = PathBuf::from("/dev").join(&name);
+        let Ok(mut file) = File::open(&dev_path) else {
             continue;
         };
         let Ok(dev_size) = file.seek(SeekFrom::End(0)) else {
             continue;
         };
-        let Ok(Some(sb)) = parse_md_superblock_1(&mut file, dev_size) else {
+        let Ok(sb_opt) = parse_md_superblock_1(&mut file, dev_size) else {
+            continue;
+        };
+        let Some(sb) = sb_opt else {
+            non_md_cache.insert(name);
             continue;
         };
 
@@ -410,7 +420,7 @@ pub fn assemble_mdraid(
         }
 
         arrays.entry(uuid_hex).or_default().push(MdMember {
-            dev_path: probe.dev_path,
+            dev_path,
             major_minor: maj_min,
             sb,
         });

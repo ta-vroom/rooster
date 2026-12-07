@@ -1,19 +1,20 @@
 use crate::log::Logger;
 use crate::syscall;
-use rooster_common::kmod::{
-    ModuleDep, SoftDep, glob_match, normalize_mod_name, parse_modules_dep, parse_modules_softdep,
-};
+use rooster_common::kmod::{glob_match, normalize_mod_name};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread;
 
 pub trait ModuleBackend {
     fn load_file(&self, path: &Path, params: &str) -> io::Result<()>;
 }
 
+#[derive(Clone, Copy)]
 pub struct KernelBackend;
 
 impl ModuleBackend for KernelBackend {
@@ -27,14 +28,347 @@ impl ModuleBackend for KernelBackend {
     }
 }
 
-type AliasRangeMap = HashMap<String, Vec<(Range<usize>, Range<usize>)>>;
-type AliasRangeVec = Vec<(Range<usize>, Range<usize>)>;
+type AliasEntry = (Range<usize>, usize, Range<usize>);
+type AliasRangeVec = Vec<AliasEntry>;
+
+struct PrefixBucket {
+    sub_len: usize,
+    by_sub: HashMap<String, AliasRangeVec>,
+    rest: AliasRangeVec,
+}
+
+type AliasRangeMap = HashMap<String, PrefixBucket>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadStatus {
+    Loading,
+    Loaded,
+    Failed,
+}
+
+struct LoadCoordinator {
+    status: Mutex<HashMap<String, LoadStatus>>,
+    cv: Condvar,
+    in_flight: Mutex<usize>,
+    idle_cv: Condvar,
+}
+
+impl LoadCoordinator {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+            in_flight: Mutex::new(0),
+            idle_cv: Condvar::new(),
+        }
+    }
+
+    fn begin_task(&self) {
+        let mut guard = self.in_flight.lock().unwrap();
+        *guard += 1;
+    }
+
+    fn end_task(&self) {
+        let mut guard = self.in_flight.lock().unwrap();
+        *guard = guard.saturating_sub(1);
+        if *guard == 0 {
+            self.idle_cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let mut guard = self.in_flight.lock().unwrap();
+        while *guard > 0 {
+            guard = self.idle_cv.wait(guard).unwrap();
+        }
+    }
+}
+
+#[derive(Default)]
+struct DepIndex {
+    source: String,
+    entries: HashMap<String, (Range<usize>, Vec<Range<usize>>)>,
+}
+
+impl DepIndex {
+    fn parse(source: String) -> Self {
+        let mut entries = HashMap::new();
+        let base = source.as_ptr() as usize;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((mod_path, deps_str)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let mod_path = mod_path.trim();
+            if mod_path.is_empty() {
+                continue;
+            }
+            let path_start = mod_path.as_ptr() as usize - base;
+            let path_range = path_start..(path_start + mod_path.len());
+            let mod_name = normalize_mod_name(mod_path);
+            let dep_ranges = deps_str
+                .split_whitespace()
+                .map(|dep| {
+                    let s = dep.as_ptr() as usize - base;
+                    s..(s + dep.len())
+                })
+                .collect();
+            entries.insert(mod_name, (path_range, dep_ranges));
+        }
+        Self { source, entries }
+    }
+}
+
+type SoftDepRanges = (Vec<Range<usize>>, Vec<Range<usize>>);
+
+#[derive(Default)]
+struct SoftDepIndex {
+    source: String,
+    entries: HashMap<String, SoftDepRanges>,
+}
+
+impl SoftDepIndex {
+    fn parse(source: String) -> Self {
+        let mut entries: HashMap<String, SoftDepRanges> = HashMap::new();
+        let base = source.as_ptr() as usize;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut tokens = trimmed.split_whitespace();
+            if tokens.next() != Some("softdep") {
+                continue;
+            }
+            let Some(target_raw) = tokens.next() else {
+                continue;
+            };
+            let target = normalize_mod_name(target_raw);
+            let entry = entries.entry(target).or_default();
+            let mut mode = 0u8;
+            for tok in tokens {
+                match tok {
+                    "pre:" => mode = 1,
+                    "post:" => mode = 2,
+                    _ if mode == 1 || mode == 2 => {
+                        let s = tok.as_ptr() as usize - base;
+                        let range = s..(s + tok.len());
+                        if mode == 1 {
+                            entry.0.push(range);
+                        } else {
+                            entry.1.push(range);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self { source, entries }
+    }
+}
+
+struct DepsSnapshot {
+    modules_dir: PathBuf,
+    deps: Arc<DepIndex>,
+    softdeps: Arc<SoftDepIndex>,
+    builtins: HashSet<String>,
+    blacklist: HashSet<String>,
+    module_params: HashMap<String, Vec<String>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_module_coordinated<B: ModuleBackend>(
+    name: &str,
+    modules_dir: &Path,
+    deps: &DepIndex,
+    softdeps: &SoftDepIndex,
+    builtins: &HashSet<String>,
+    blacklist: &HashSet<String>,
+    module_params: &HashMap<String, Vec<String>>,
+    coord: &LoadCoordinator,
+    backend: &B,
+    visiting: &mut HashSet<String>,
+    logger: Option<&Logger>,
+) -> io::Result<()> {
+    let norm = normalize_mod_name(name);
+    if norm.is_empty() || builtins.contains(&norm) || blacklist.contains(&norm) {
+        return Ok(());
+    }
+    if visiting.contains(&norm) {
+        return Ok(());
+    }
+
+    {
+        let mut guard = coord.status.lock().unwrap();
+        loop {
+            match guard.get(&norm).copied() {
+                Some(LoadStatus::Loaded) => return Ok(()),
+                Some(LoadStatus::Failed) => {
+                    return Err(io::Error::other(format!(
+                        "module '{norm}' previously failed"
+                    )));
+                }
+                Some(LoadStatus::Loading) => {
+                    guard = coord.cv.wait(guard).unwrap();
+                }
+                None => break,
+            }
+        }
+    }
+
+    let Some((path_range, dep_ranges)) = deps.entries.get(&norm) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("module '{norm}' not found in modules.dep"),
+        ));
+    };
+
+    visiting.insert(norm.clone());
+
+    if let Some((pre_ranges, _)) = softdeps.entries.get(&norm) {
+        for pre_range in pre_ranges {
+            let pre = &softdeps.source[pre_range.clone()];
+            if let Err(e) = load_module_coordinated(
+                pre,
+                modules_dir,
+                deps,
+                softdeps,
+                builtins,
+                blacklist,
+                module_params,
+                coord,
+                backend,
+                visiting,
+                logger,
+            ) && let Some(l) = logger
+            {
+                l.debug(&format!("softdep pre '{pre}' for '{norm}' skipped: {e}"));
+            }
+        }
+    }
+
+    for dep_range in dep_ranges {
+        let dep = &deps.source[dep_range.clone()];
+        if let Err(e) = load_module_coordinated(
+            dep,
+            modules_dir,
+            deps,
+            softdeps,
+            builtins,
+            blacklist,
+            module_params,
+            coord,
+            backend,
+            visiting,
+            logger,
+        ) {
+            visiting.remove(&norm);
+            return Err(e);
+        }
+    }
+
+    let should_load = {
+        let mut guard = coord.status.lock().unwrap();
+        loop {
+            match guard.get(&norm).copied() {
+                Some(LoadStatus::Loaded) => break Ok(false),
+                Some(LoadStatus::Failed) => {
+                    break Err(io::Error::other(format!(
+                        "module '{norm}' previously failed"
+                    )));
+                }
+                Some(LoadStatus::Loading) => {
+                    guard = coord.cv.wait(guard).unwrap();
+                }
+                None => {
+                    guard.insert(norm.clone(), LoadStatus::Loading);
+                    break Ok(true);
+                }
+            }
+        }
+    };
+
+    match should_load {
+        Ok(false) => {
+            visiting.remove(&norm);
+            return Ok(());
+        }
+        Err(e) => {
+            visiting.remove(&norm);
+            return Err(e);
+        }
+        Ok(true) => {}
+    }
+
+    let params = module_params
+        .get(&norm)
+        .map(|v| v.join(" "))
+        .unwrap_or_default();
+    let ko_path = modules_dir.join(&deps.source[path_range.clone()]);
+    let res = backend.load_file(&ko_path, &params);
+    visiting.remove(&norm);
+
+    {
+        let mut guard = coord.status.lock().unwrap();
+        match &res {
+            Ok(()) => {
+                guard.insert(norm.clone(), LoadStatus::Loaded);
+            }
+            Err(_) => {
+                guard.insert(norm.clone(), LoadStatus::Failed);
+            }
+        }
+        coord.cv.notify_all();
+    }
+
+    match res {
+        Ok(()) => {
+            if let Some(l) = logger {
+                l.debug(&format!("loaded module {norm}"));
+            }
+        }
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("finit_module({}): {e}", ko_path.display()),
+            ));
+        }
+    }
+
+    if let Some((_, post_ranges)) = softdeps.entries.get(&norm) {
+        for post_range in post_ranges {
+            let post = &softdeps.source[post_range.clone()];
+            if let Err(e) = load_module_coordinated(
+                post,
+                modules_dir,
+                deps,
+                softdeps,
+                builtins,
+                blacklist,
+                module_params,
+                coord,
+                backend,
+                visiting,
+                logger,
+            ) && let Some(l) = logger
+            {
+                l.debug(&format!("softdep post '{post}' for '{norm}' skipped: {e}"));
+            }
+        }
+    }
+
+    Ok(())
+}
 
 pub struct ModuleLoader<B: ModuleBackend> {
     modules_dir: PathBuf,
     deps_loaded: bool,
-    deps: HashMap<String, ModuleDep>,
-    softdeps: HashMap<String, SoftDep>,
+    deps: Arc<DepIndex>,
+    softdeps: Arc<SoftDepIndex>,
     aliases_loaded: bool,
     alias_source: String,
     aliases_by_prefix: AliasRangeMap,
@@ -45,13 +379,21 @@ pub struct ModuleLoader<B: ModuleBackend> {
     builtins: HashSet<String>,
     blacklist: HashSet<String>,
     module_params: HashMap<String, Vec<String>>,
-    loaded: HashSet<String>,
-    loading: HashSet<String>,
+    coord: Arc<LoadCoordinator>,
+    worker_tx: Option<mpsc::Sender<(String, String, bool)>>,
     backend: B,
 }
 
 fn has_glob_meta(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
+}
+
+fn sub_prefix_len_for_bus(bus: &str) -> usize {
+    match bus {
+        "pci" => 13, // "pci:v0000XXXX"
+        "usb" => 9,  // "usb:vXXXX"
+        _ => 0,
+    }
 }
 
 fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
@@ -77,18 +419,34 @@ fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
 
         let pat_start = pattern.as_ptr() as usize - base;
         let pat_range = pat_start..(pat_start + pattern.len());
+        let lit_len = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
         let mod_start = mod_name.as_ptr() as usize - base;
         let mod_range = mod_start..(mod_start + mod_name.len());
 
         if let Some((prefix, _)) = pattern.split_once(':')
             && !has_glob_meta(prefix)
         {
-            by_prefix
+            let bucket = by_prefix
                 .entry(prefix.to_string())
-                .or_default()
-                .push((pat_range, mod_range));
+                .or_insert_with(|| PrefixBucket {
+                    sub_len: sub_prefix_len_for_bus(prefix),
+                    by_sub: HashMap::new(),
+                    rest: Vec::new(),
+                });
+            if bucket.sub_len > 0
+                && lit_len >= bucket.sub_len
+                && let Some(sub) = pattern.get(..bucket.sub_len)
+            {
+                bucket
+                    .by_sub
+                    .entry(sub.to_string())
+                    .or_default()
+                    .push((pat_range, lit_len, mod_range));
+            } else {
+                bucket.rest.push((pat_range, lit_len, mod_range));
+            }
         } else {
-            wildcard.push((pat_range, mod_range));
+            wildcard.push((pat_range, lit_len, mod_range));
         }
     }
 
@@ -106,8 +464,8 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         Self {
             modules_dir,
             deps_loaded: false,
-            deps: HashMap::new(),
-            softdeps: HashMap::new(),
+            deps: Arc::new(DepIndex::default()),
+            softdeps: Arc::new(SoftDepIndex::default()),
             aliases_loaded: false,
             alias_source: String::new(),
             aliases_by_prefix: HashMap::new(),
@@ -118,8 +476,8 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             builtins: HashSet::new(),
             blacklist,
             module_params,
-            loaded: HashSet::new(),
-            loading: HashSet::new(),
+            coord: Arc::new(LoadCoordinator::new()),
+            worker_tx: None,
             backend,
         }
     }
@@ -134,6 +492,14 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             .drain(..)
             .map(|s| normalize_mod_name(&s))
             .collect();
+        if let Ok(content) = fs::read_to_string(self.modules_dir.join("modules.builtin")) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    self.builtins.insert(normalize_mod_name(trimmed));
+                }
+            }
+        }
     }
 
     fn ensure_deps_loaded(&mut self) {
@@ -141,12 +507,16 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             return;
         }
         self.deps_loaded = true;
-        self.deps = fs::read_to_string(self.modules_dir.join("modules.dep"))
-            .map(|s| parse_modules_dep(&s))
-            .unwrap_or_default();
-        self.softdeps = fs::read_to_string(self.modules_dir.join("modules.softdep"))
-            .map(|s| parse_modules_softdep(&s))
-            .unwrap_or_default();
+        self.deps = Arc::new(
+            fs::read_to_string(self.modules_dir.join("modules.dep"))
+                .map(DepIndex::parse)
+                .unwrap_or_default(),
+        );
+        self.softdeps = Arc::new(
+            fs::read_to_string(self.modules_dir.join("modules.softdep"))
+                .map(SoftDepIndex::parse)
+                .unwrap_or_default(),
+        );
     }
 
     fn ensure_aliases_loaded(&mut self) {
@@ -164,88 +534,34 @@ impl<B: ModuleBackend> ModuleLoader<B> {
 
     pub fn load_module(&mut self, name: &str, logger: Option<&Logger>) -> io::Result<()> {
         let norm = normalize_mod_name(name);
-        if norm.is_empty() || self.loaded.contains(&norm) {
+        if norm.is_empty() {
             return Ok(());
         }
         self.ensure_builtins_loaded();
-        if self.builtins.contains(&norm)
-            || self.blacklist.contains(&norm)
-            || self.loading.contains(&norm)
-        {
+        if self.builtins.contains(&norm) || self.blacklist.contains(&norm) {
             return Ok(());
         }
 
         self.ensure_deps_loaded();
-
-        let Some(entry) = self.deps.get(&norm).cloned() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("module '{norm}' not found in modules.dep"),
-            ));
-        };
-
-        self.loading.insert(norm.clone());
-
-        // Best-effort pre softdeps.
-        if let Some(sd) = self.softdeps.get(&norm).cloned() {
-            for pre in sd.pre {
-                if let Err(e) = self.load_module(&pre, logger)
-                    && let Some(l) = logger
-                {
-                    l.debug(&format!("softdep pre '{pre}' for '{norm}' skipped: {e}"));
-                }
-            }
-        }
-
-        // Hard dependencies.
-        for dep in &entry.deps {
-            if let Err(e) = self.load_module(dep, logger) {
-                self.loading.remove(&norm);
-                return Err(e);
-            }
-        }
-
-        let params = self
-            .module_params
-            .get(&norm)
-            .map(|v| v.join(" "))
-            .unwrap_or_default();
-        let ko_path = self.modules_dir.join(&entry.path);
-        let res = self.backend.load_file(&ko_path, &params);
-        self.loading.remove(&norm);
-
-        match res {
-            Ok(()) => {
-                self.loaded.insert(norm.clone());
-                if let Some(l) = logger {
-                    l.debug(&format!("loaded module {norm}"));
-                }
-            }
-            Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("finit_module({}): {e}", ko_path.display()),
-                ));
-            }
-        }
-
-        // Best-effort post softdeps.
-        if let Some(sd) = self.softdeps.get(&norm).cloned() {
-            for post in sd.post {
-                if let Err(e) = self.load_module(&post, logger)
-                    && let Some(l) = logger
-                {
-                    l.debug(&format!("softdep post '{post}' for '{norm}' skipped: {e}"));
-                }
-            }
-        }
-
-        Ok(())
+        let mut visiting = HashSet::new();
+        load_module_coordinated(
+            &norm,
+            &self.modules_dir,
+            &self.deps,
+            &self.softdeps,
+            &self.builtins,
+            &self.blacklist,
+            &self.module_params,
+            &self.coord,
+            &self.backend,
+            &mut visiting,
+            logger,
+        )
     }
 
-    pub fn load_by_modalias(&mut self, modalias: &str, logger: Option<&Logger>) {
+    fn match_modalias_names(&mut self, modalias: &str) -> Vec<String> {
         if !self.seen_modaliases.insert(modalias.to_string()) {
-            return;
+            return Vec::new();
         }
         self.ensure_aliases_loaded();
 
@@ -254,19 +570,36 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             .and_then(|(prefix, _)| self.aliases_by_prefix.get(prefix));
 
         let mut matched: Vec<String> = Vec::new();
-        for (pat_range, mod_range) in prefix_bucket
-            .into_iter()
-            .flatten()
-            .chain(self.wildcard_aliases.iter())
-        {
-            let pattern = &self.alias_source[pat_range.clone()];
-            if glob_match(pattern, modalias) {
-                let mod_name = normalize_mod_name(&self.alias_source[mod_range.clone()]);
-                if !matched.contains(&mod_name) {
-                    matched.push(mod_name);
+        let check_slice = |entries: &[(Range<usize>, usize, Range<usize>)],
+                           alias_source: &str,
+                           matched: &mut Vec<String>| {
+            for (pat_range, lit_len, mod_range) in entries {
+                let pattern = &alias_source[pat_range.clone()];
+                if modalias.starts_with(&pattern[..*lit_len]) && glob_match(pattern, modalias) {
+                    let mod_name = normalize_mod_name(&alias_source[mod_range.clone()]);
+                    if !matched.contains(&mod_name) {
+                        matched.push(mod_name);
+                    }
                 }
             }
+        };
+
+        if let Some(bucket) = prefix_bucket {
+            if bucket.sub_len > 0
+                && let Some(sub_key) = modalias.get(..bucket.sub_len)
+                && let Some(sub_entries) = bucket.by_sub.get(sub_key)
+            {
+                check_slice(sub_entries, &self.alias_source, &mut matched);
+            }
+            check_slice(&bucket.rest, &self.alias_source, &mut matched);
         }
+        check_slice(&self.wildcard_aliases, &self.alias_source, &mut matched);
+        matched
+    }
+
+    #[cfg(any(test, feature = "luks2", feature = "verity"))]
+    pub fn load_by_modalias(&mut self, modalias: &str, logger: Option<&Logger>) {
+        let matched = self.match_modalias_names(modalias);
         for mod_name in matched {
             if let Err(e) = self.load_module(&mod_name, logger)
                 && let Some(l) = logger
@@ -274,6 +607,114 @@ impl<B: ModuleBackend> ModuleLoader<B> {
                 l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
             }
         }
+    }
+}
+
+impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
+    fn ensure_worker_pool(&mut self) -> &mpsc::Sender<(String, String, bool)> {
+        if let Some(ref tx) = self.worker_tx {
+            return tx;
+        }
+        self.ensure_builtins_loaded();
+        self.ensure_deps_loaded();
+        let snap = Arc::new(DepsSnapshot {
+            modules_dir: self.modules_dir.clone(),
+            deps: Arc::clone(&self.deps),
+            softdeps: Arc::clone(&self.softdeps),
+            builtins: self.builtins.clone(),
+            blacklist: self.blacklist.clone(),
+            module_params: self.module_params.clone(),
+        });
+        let (tx, rx) = mpsc::channel::<(String, String, bool)>();
+        let rx = Arc::new(Mutex::new(rx));
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 8);
+        for _ in 0..workers {
+            let rx_w = Arc::clone(&rx);
+            let snap_w = Arc::clone(&snap);
+            let coord_w = Arc::clone(&self.coord);
+            let backend_w = self.backend.clone();
+            thread::spawn(move || {
+                let mut debug_logger: Option<Logger> = None;
+                let mut visiting = HashSet::new();
+                loop {
+                    let msg = {
+                        let guard = rx_w.lock().unwrap();
+                        guard.recv()
+                    };
+                    let Ok((mod_name, modalias, debug)) = msg else {
+                        break;
+                    };
+                    if debug && debug_logger.is_none() {
+                        debug_logger = Some(Logger::new(true));
+                    }
+                    let log_ref = if debug { debug_logger.as_ref() } else { None };
+                    visiting.clear();
+                    if let Err(e) = load_module_coordinated(
+                        &mod_name,
+                        &snap_w.modules_dir,
+                        &snap_w.deps,
+                        &snap_w.softdeps,
+                        &snap_w.builtins,
+                        &snap_w.blacklist,
+                        &snap_w.module_params,
+                        &coord_w,
+                        &backend_w,
+                        &mut visiting,
+                        log_ref,
+                    ) && let Some(l) = log_ref
+                    {
+                        l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
+                    }
+                    coord_w.end_task();
+                }
+            });
+        }
+        self.worker_tx.insert(tx)
+    }
+
+    pub fn load_by_modalias_async(&mut self, modalias: &str, logger: Option<&Logger>) {
+        let matched = self.match_modalias_names(modalias);
+        if matched.is_empty() {
+            return;
+        }
+        self.ensure_builtins_loaded();
+        let debug = logger.is_some_and(Logger::is_debug);
+
+        let mut pending = Vec::new();
+        {
+            let guard = self.coord.status.lock().unwrap();
+            for mod_name in matched {
+                let norm = normalize_mod_name(&mod_name);
+                if norm.is_empty()
+                    || self.builtins.contains(&norm)
+                    || self.blacklist.contains(&norm)
+                    || matches!(guard.get(&norm), Some(LoadStatus::Loaded))
+                {
+                    continue;
+                }
+                pending.push(norm);
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+
+        let tx = self.ensure_worker_pool().clone();
+        let modalias_owned = modalias.to_string();
+        for mod_name in pending {
+            self.coord.begin_task();
+            if tx.send((mod_name, modalias_owned.clone(), debug)).is_err() {
+                self.coord.end_task();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn wait_idle(&self) {
+        self.coord.wait_idle();
     }
 }
 
@@ -422,6 +863,115 @@ alias crypto-aes* crypto_drv
             loaded_paths,
             vec!["pci_drv.ko", "wild_drv.ko", "crypto_drv.ko"]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_modules_builtin_file_lazily_and_matches_pci_usb_subbuckets() {
+        let dir = setup_temp_moddir("builtins_subbucket");
+        fs::write(
+            dir.join("modules.dep"),
+            "kernel/virtio_blk.ko:\nkernel/usb_storage.ko:\nkernel/builtin_xfs.ko:\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("modules.alias"),
+            "alias pci:v00001AF4d00001001* virtio_blk\nalias usb:v1D6Bp0002* usb_storage\n",
+        )
+        .unwrap();
+        fs::write(dir.join("modules.builtin"), "builtin-xfs\n").unwrap();
+
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            Vec::<String>::new(),
+            HashSet::new(),
+            HashMap::new(),
+            MockBackend::new(),
+        );
+        loader.load_module("builtin_xfs", None).unwrap();
+        assert!(!loader.deps_loaded);
+
+        loader.load_by_modalias("pci:v00001AF4d00001001sv00000000", None);
+        loader.load_by_modalias("usb:v1D6Bp0002d0600", None);
+
+        let calls = loader.backend.calls.borrow();
+        let loaded_paths: Vec<String> = calls
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(loaded_paths, vec!["virtio_blk.ko", "usb_storage.ko"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone)]
+    struct ConcurrentMockBackend {
+        barrier: Arc<std::sync::Barrier>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ModuleBackend for ConcurrentMockBackend {
+        fn load_file(&self, path: &Path, _params: &str) -> io::Result<()> {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "mod_a.ko" || name == "mod_b.ko" {
+                // Both independent modules must reach load_file concurrently before either returns.
+                self.barrier.wait();
+            }
+            self.calls.lock().unwrap().push(name);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn loads_independent_modaliases_concurrently_while_respecting_shared_deps() {
+        let dir = setup_temp_moddir("parallel_modalias");
+        fs::write(
+            dir.join("modules.dep"),
+            "\
+kernel/shared_dep.ko:
+kernel/mod_a.ko: kernel/shared_dep.ko
+kernel/mod_b.ko: kernel/shared_dep.ko
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("modules.alias"),
+            "\
+alias pci:v00001111* mod_a
+alias pci:v00002222* mod_b
+",
+        )
+        .unwrap();
+
+        let backend = ConcurrentMockBackend {
+            barrier: Arc::new(std::sync::Barrier::new(2)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            Vec::<String>::new(),
+            HashSet::new(),
+            HashMap::new(),
+            backend.clone(),
+        );
+
+        loader.load_by_modalias_async("pci:v00001111d00000001", None);
+        loader.load_by_modalias_async("pci:v00002222d00000002", None);
+        loader.wait_idle();
+
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|n| n.as_str() == "shared_dep.ko")
+                .count(),
+            1
+        );
+        let shared_idx = calls.iter().position(|n| n == "shared_dep.ko").unwrap();
+        let a_idx = calls.iter().position(|n| n == "mod_a.ko").unwrap();
+        let b_idx = calls.iter().position(|n| n == "mod_b.ko").unwrap();
+        assert!(shared_idx < a_idx && shared_idx < b_idx);
 
         let _ = fs::remove_dir_all(&dir);
     }

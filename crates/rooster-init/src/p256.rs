@@ -233,20 +233,30 @@ impl Fe {
         self.mul(self)
     }
 
-    /// Multiplicative inverse in F_p via Fermat's Little Theorem: `a^(p - 2) mod p`.
-    fn invert(&self) -> Self {
-        let (p_minus_2, _) = sub_limbs(&P, &[2, 0, 0, 0]);
-        let mut res = Self::ONE;
-        let mut base = *self;
-        for limb in p_minus_2 {
-            for bit in 0..64 {
-                if (limb >> bit) & 1 == 1 {
-                    res = res.mul(&base);
-                }
-                base = base.square();
-            }
+    fn square_n(&self, n: usize) -> Self {
+        let mut r = *self;
+        for _ in 0..n {
+            r = r.square();
         }
-        res
+        r
+    }
+
+    /// Multiplicative inverse in F_p via addition chain for
+    /// `p - 2 = 0xffffffff_00000001_00000000_00000000_00000000_ffffffff_ffffffff_fffffffd`.
+    fn invert(&self) -> Self {
+        let f2 = self.square().mul(self);
+        let f3 = f2.square().mul(self);
+        let f6 = f3.square_n(3).mul(&f3);
+        let f12 = f6.square_n(6).mul(&f6);
+        let f15 = f12.square_n(3).mul(&f3);
+        let f30 = f15.square_n(15).mul(&f15);
+        let f32 = f30.square_n(2).mul(&f2);
+
+        let r = f32.square_n(32).mul(self);
+        let r = r.square_n(128).mul(&f32);
+        let r = r.square_n(32).mul(&f32);
+        let r = r.square_n(30).mul(&f30);
+        r.square_n(2).mul(self)
     }
 }
 
@@ -368,13 +378,82 @@ impl JacobianPoint {
         }
     }
 
+    /// Mixed Jacobian-affine addition (`madd-2007-bl`).
+    fn add_affine(&self, x2: &Fe, y2: &Fe) -> Self {
+        if self.is_infinity() {
+            return Self {
+                x: *x2,
+                y: *y2,
+                z: Fe::ONE,
+            };
+        }
+
+        let z1z1 = self.z.square();
+        let u2 = x2.mul(&z1z1);
+        let s2 = y2.mul(&self.z).mul(&z1z1);
+        let h = u2.sub(&self.x);
+        let hh = h.square();
+        let i = hh.double().double();
+        let j = h.mul(&i);
+        let r = s2.sub(&self.y).double();
+
+        if h.is_zero() {
+            if r.is_zero() {
+                return self.double();
+            }
+            return Self::INFINITY;
+        }
+
+        let v = self.x.mul(&i);
+        let x3 = r.square().sub(&j).sub(&v.double());
+        let y3 = r.mul(&v.sub(&x3)).sub(&self.y.mul(&j).double());
+        let z3 = self.z.add(&h).square().sub(&z1z1).sub(&hh);
+
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
     fn scalar_mul(&self, scalar_limbs: &[u64; 4]) -> Self {
+        if self.is_infinity() || scalar_limbs.iter().all(|&l| l == 0) {
+            return Self::INFINITY;
+        }
+
+        let mut table = [Self::INFINITY; 15];
+        table[0] = *self;
+        table[1] = self.double();
+        for i in 2..15 {
+            table[i] = table[i - 1].add(self);
+        }
+
+        // Normalize 1P..15P to affine coordinates using Montgomery's batch inversion.
+        let mut prod = [Fe::ONE; 15];
+        prod[0] = table[0].z;
+        for i in 1..15 {
+            prod[i] = prod[i - 1].mul(&table[i].z);
+        }
+        let mut inv = prod[14].invert();
+        let mut affine = [(Fe::ZERO, Fe::ZERO); 15];
+        for i in (0..15).rev() {
+            let zi_inv = if i == 0 { inv } else { inv.mul(&prod[i - 1]) };
+            inv = inv.mul(&table[i].z);
+            let z2 = zi_inv.square();
+            let z3 = z2.mul(&zi_inv);
+            affine[i] = (table[i].x.mul(&z2), table[i].y.mul(&z3));
+        }
+
         let mut acc = Self::INFINITY;
         for limb in scalar_limbs.iter().rev() {
-            for bit in (0..64).rev() {
-                acc = acc.double();
-                if (limb >> bit) & 1 == 1 {
-                    acc = acc.add(self);
+            for shift in (0..64).step_by(4).rev() {
+                if !acc.is_infinity() {
+                    acc = acc.double().double().double().double();
+                }
+                let win = ((limb >> shift) & 0xf) as usize;
+                if win != 0 {
+                    let (ax, ay) = &affine[win - 1];
+                    acc = acc.add_affine(ax, ay);
                 }
             }
         }
@@ -793,5 +872,41 @@ mod tests {
 
         let expected = d_e.ecdh(&sx, &sy).unwrap();
         assert_eq!(zx, *expected);
+    }
+
+    #[test]
+    fn field_invert_and_windowed_scalar_mul_are_consistent() {
+        for sample in [
+            Fe::ONE,
+            Fe::from_bytes(&GX_BYTES).unwrap(),
+            Fe::from_bytes(&GY_BYTES).unwrap(),
+            Fe([
+                0xdead_beef_cafe_babe,
+                0x0123_4567_89ab_cdef,
+                0xfedc_ba98_7654_3210,
+                0x1122_3344_5566_7788,
+            ]),
+        ] {
+            let inv = sample.invert();
+            assert!(sample.mul(&inv) == Fe::ONE);
+        }
+
+        let k1 = [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321, 0x1111, 0x2222];
+        let k2 = [0x0102_0304_0506_0708, 0x1020_3040_5060_7080, 0x3333, 0x4444];
+        let mut sum = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let s = u128::from(k1[i]) + u128::from(k2[i]) + carry;
+            sum[i] = s as u64;
+            carry = s >> 64;
+        }
+        let g = JacobianPoint::from_affine_bytes(&GX_BYTES, &GY_BYTES).unwrap();
+        let p_sum = g.scalar_mul(&sum).to_affine_bytes().unwrap();
+        let p_add = g
+            .scalar_mul(&k1)
+            .add(&g.scalar_mul(&k2))
+            .to_affine_bytes()
+            .unwrap();
+        assert_eq!(p_sum, p_add);
     }
 }

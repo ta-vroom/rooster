@@ -43,12 +43,15 @@ mod zfs;
 
 #[cfg(any(feature = "verity", feature = "zfs"))]
 use crate::blkid::probe_block_device;
-use crate::blkid::{DeviceProbe, ProbeOpts, matches_root_spec, probe_block_device_for_spec};
+use crate::blkid::{
+    DeviceProbe, PartitionCache, ProbeOpts, UeventHint, matches_root_spec,
+    probe_block_device_for_spec,
+};
 use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 #[cfg(feature = "ssh")]
 use crate::ssh::{HostKey, SshUnlockServer, parse_authorized_keys, parse_openssh_private_key};
-use crate::uevent::UeventListener;
+use crate::uevent::{Uevent, UeventListener};
 #[cfg(feature = "verity")]
 use rooster_common::cmdline::parse_root_spec;
 use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline};
@@ -160,6 +163,27 @@ fn scan_existing_block_devices(
     probe_opts: ProbeOpts,
     logger: &Logger,
 ) -> Option<DeviceProbe> {
+    if let RootSpec::Path(p) = spec {
+        let candidate = stdfs::canonicalize(p)
+            .ok()
+            .and_then(|c| {
+                c.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+            })
+            .or_else(|| {
+                p.strip_prefix("/dev/")
+                    .filter(|s| !s.contains('/'))
+                    .map(ToString::to_string)
+            });
+        if let Some(name) = candidate
+            && let Some(probe) = probe_block_device_for_spec(&name, spec, probe_opts, None, None)
+            && matches_root_spec(&probe, spec)
+        {
+            return Some(probe);
+        }
+    }
+
     let entries = stdfs::read_dir("/sys/class/block").ok()?;
     let block_dir = Path::new("/sys/class/block");
     let mut parts = Vec::new();
@@ -173,8 +197,11 @@ fn scan_existing_block_devices(
         }
     }
 
+    let mut part_cache = PartitionCache::default();
     for name in parts.into_iter().chain(disks) {
-        if let Some(probe) = probe_block_device_for_spec(&name, spec, probe_opts) {
+        if let Some(probe) =
+            probe_block_device_for_spec(&name, spec, probe_opts, None, Some(&mut part_cache))
+        {
             logger.debug(&format!(
                 "probed {}: fs={:?} partuuid={:?}",
                 probe.dev_path.display(),
@@ -189,29 +216,85 @@ fn scan_existing_block_devices(
     None
 }
 
+#[derive(Default)]
+struct StorageScanCache {
+    #[cfg(feature = "mdraid")]
+    non_md: std::collections::HashSet<String>,
+    #[cfg(feature = "lvm")]
+    non_lvm: std::collections::HashSet<String>,
+}
+
+impl StorageScanCache {
+    fn invalidate(&mut self, dev: &str) {
+        #[cfg(feature = "mdraid")]
+        self.non_md.remove(dev);
+        #[cfg(feature = "lvm")]
+        self.non_lvm.remove(dev);
+        #[cfg(not(any(feature = "mdraid", feature = "lvm")))]
+        let _ = dev;
+    }
+}
+
 fn assemble_storage(
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
+    cache: &mut StorageScanCache,
     logger: &Logger,
 ) -> bool {
     #[cfg(not(any(feature = "mdraid", feature = "lvm")))]
     {
-        let _ = (params, loader, logger);
+        let _ = (params, loader, cache, logger);
         false
     }
     #[cfg(any(feature = "mdraid", feature = "lvm"))]
     {
         let mut changed = false;
         #[cfg(feature = "mdraid")]
-        if params.md_enabled && mdraid::assemble_mdraid(params, loader, logger) > 0 {
+        if params.md_enabled
+            && mdraid::assemble_mdraid(params, loader, &mut cache.non_md, logger) > 0
+        {
             changed = true;
         }
         #[cfg(feature = "lvm")]
-        if params.lvm_enabled && lvm::assemble_lvm(params, loader, logger) > 0 {
+        if params.lvm_enabled && lvm::assemble_lvm(params, loader, &mut cache.non_lvm, logger) > 0 {
             changed = true;
         }
         changed
     }
+}
+
+fn handle_uevent_for_spec(
+    ev: &Uevent,
+    spec: &RootSpec,
+    probe_opts: ProbeOpts,
+    loader: &mut ModuleLoader<KernelBackend>,
+    storage_cache: &mut StorageScanCache,
+    logger: &Logger,
+) -> (Option<DeviceProbe>, bool) {
+    if let Some(ref modalias) = ev.modalias {
+        loader.load_by_modalias_async(modalias, Some(logger));
+    }
+    if ev.subsystem == "block"
+        && (ev.action == "add" || ev.action == "change")
+        && let Some(ref devname) = ev.devname
+    {
+        let short = devname.rsplit('/').next().unwrap_or(devname);
+        if ev.action == "change" {
+            storage_cache.invalidate(short);
+        }
+        let hint = UeventHint {
+            major_minor: ev.major.zip(ev.minor),
+            partn: ev.partn,
+            part_label: ev.partname.as_deref(),
+        };
+        if let Some(probe) = probe_block_device_for_spec(short, spec, probe_opts, Some(&hint), None)
+            && matches_root_spec(&probe, spec)
+        {
+            return (Some(probe), true);
+        }
+        return (None, true);
+    }
+    (None, false)
 }
 
 fn discover_block_device(
@@ -226,7 +309,10 @@ fn discover_block_device(
     if let Some(found) = scan_existing_block_devices(spec, probe_opts, logger) {
         return Some(found);
     }
-    if assemble_storage(params, loader, logger)
+    let mut storage_cache = StorageScanCache::default();
+    // Start netlink + background coldplug before storage assembly so uevents queue up immediately.
+    let _ = listener.ensure_started();
+    if assemble_storage(params, loader, &mut storage_cache, logger)
         && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
     {
         return Some(found);
@@ -241,29 +327,41 @@ fn discover_block_device(
         let poll_ms = remaining.as_millis().min(200) as i32;
         match listener.poll_event(poll_ms) {
             Ok(Some(ev)) => {
-                if let Some(ref modalias) = ev.modalias {
-                    loader.load_by_modalias(modalias, Some(logger));
+                let (found, mut saw_block) = handle_uevent_for_spec(
+                    &ev,
+                    spec,
+                    probe_opts,
+                    loader,
+                    &mut storage_cache,
+                    logger,
+                );
+                if let Some(probe) = found {
+                    return Some(probe);
                 }
-                if ev.subsystem == "block"
-                    && (ev.action == "add" || ev.action == "change")
-                    && let Some(ref devname) = ev.devname
-                {
-                    let short = devname.rsplit('/').next().unwrap_or(devname);
-                    if let Some(probe) = probe_block_device_for_spec(short, spec, probe_opts)
-                        && matches_root_spec(&probe, spec)
-                    {
+                while let Ok(Some(queued)) = listener.poll_event(0) {
+                    let (q_found, q_block) = handle_uevent_for_spec(
+                        &queued,
+                        spec,
+                        probe_opts,
+                        loader,
+                        &mut storage_cache,
+                        logger,
+                    );
+                    if let Some(probe) = q_found {
                         return Some(probe);
                     }
-                    if assemble_storage(params, loader, logger)
-                        && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
-                    {
-                        return Some(found);
-                    }
+                    saw_block |= q_block;
+                }
+                if saw_block
+                    && assemble_storage(params, loader, &mut storage_cache, logger)
+                    && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
+                {
+                    return Some(found);
                 }
             }
             Ok(None) => {
                 // Periodic fallback scan in case a device node appeared slightly after uevent.
-                let _ = assemble_storage(params, loader, logger);
+                let _ = assemble_storage(params, loader, &mut storage_cache, logger);
                 if let Some(found) = scan_existing_block_devices(spec, probe_opts, logger) {
                     return Some(found);
                 }
@@ -275,7 +373,7 @@ fn discover_block_device(
         }
     }
 
-    let _ = assemble_storage(params, loader, logger);
+    let _ = assemble_storage(params, loader, &mut storage_cache, logger);
     scan_existing_block_devices(spec, probe_opts, logger)
 }
 
@@ -309,6 +407,7 @@ fn wait_for_zfs_members(
     if any_zfs_member_present() {
         return;
     }
+    let mut storage_cache = StorageScanCache::default();
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -316,17 +415,23 @@ fn wait_for_zfs_members(
         match listener.poll_event(poll_ms) {
             Ok(Some(ev)) => {
                 if let Some(ref modalias) = ev.modalias {
-                    loader.load_by_modalias(modalias, Some(logger));
+                    loader.load_by_modalias_async(modalias, Some(logger));
                 }
                 if ev.subsystem == "block" {
-                    let _ = assemble_storage(params, loader, logger);
+                    if ev.action == "change"
+                        && let Some(ref devname) = ev.devname
+                    {
+                        let short = devname.rsplit('/').next().unwrap_or(devname);
+                        storage_cache.invalidate(short);
+                    }
+                    let _ = assemble_storage(params, loader, &mut storage_cache, logger);
                     if any_zfs_member_present() {
                         return;
                     }
                 }
             }
             Ok(None) => {
-                let _ = assemble_storage(params, loader, logger);
+                let _ = assemble_storage(params, loader, &mut storage_cache, logger);
                 if any_zfs_member_present() {
                     return;
                 }
@@ -439,23 +544,26 @@ fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>,
         loader.load_by_modalias(&format!("crypto-{tok}"), Some(logger));
     }
 
-    for alias in ["crypto-skcipher", "crypto-cryptd", "crypto-gf128mul"] {
-        loader.load_by_modalias(alias, Some(logger));
+    loader.load_by_modalias("crypto-skcipher", Some(logger));
+    loader.load_by_modalias("crypto-cryptd", Some(logger));
+    if cipher.contains("xts") {
+        loader.load_by_modalias("crypto-gf128mul", Some(logger));
     }
 
-    for mod_name in [
-        "xts",
-        "aes_generic",
-        "aesni_intel",
-        "cbc",
-        "essiv",
-        "sha1_generic",
-        "sha256_generic",
-        "sha512_generic",
-        "cryptd",
-        "crypto_simd",
+    for (needle, candidates) in [
+        ("xts", ["xts", "cryptd", "crypto_simd"].as_slice()),
+        ("cbc", ["cbc"].as_slice()),
+        ("essiv", ["essiv"].as_slice()),
+        ("aes", ["aes_generic", "aesni_intel"].as_slice()),
+        ("sha1", ["sha1_generic"].as_slice()),
+        ("sha256", ["sha256_generic"].as_slice()),
+        ("sha512", ["sha512_generic"].as_slice()),
     ] {
-        let _ = loader.load_module(mod_name, Some(logger));
+        if cipher.contains(needle) {
+            for mod_name in candidates {
+                let _ = loader.load_module(mod_name, Some(logger));
+            }
+        }
     }
 }
 
@@ -463,14 +571,18 @@ fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>,
 fn wait_for_dm_control() -> io::Result<()> {
     let ctrl_path = Path::new("/dev/mapper/control");
     let ctrl_deadline = Instant::now() + Duration::from_secs(2);
+    let mut backoff_ms = 2u64;
     while !ctrl_path.exists() {
-        if Instant::now() >= ctrl_deadline {
+        let now = Instant::now();
+        if now >= ctrl_deadline {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "/dev/mapper/control not found (is dm-mod loaded or built in?)",
             ));
         }
-        thread::sleep(Duration::from_millis(25));
+        let sleep_dur = Duration::from_millis(backoff_ms).min(ctrl_deadline - now);
+        thread::sleep(sleep_dur);
+        backoff_ms = (backoff_ms * 2).min(50);
     }
     Ok(())
 }
@@ -1623,7 +1735,8 @@ fn run() -> io::Result<()> {
     unlock_res?;
 
     if has_luks_mappings {
-        assemble_storage(&params, &mut loader, &logger);
+        let mut storage_cache = StorageScanCache::default();
+        assemble_storage(&params, &mut loader, &mut storage_cache, &logger);
     }
 
     maybe_resume_from_hibernation(
