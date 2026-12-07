@@ -123,7 +123,8 @@ jobs:
             openssh-client \
             lvm2 \
             mdadm \
-            xz-utils
+            xz-utils \
+            busybox-static
           if ! ls /boot/vmlinuz-* >/dev/null 2>&1; then
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends linux-image-virtual
           fi
@@ -174,3 +175,6 @@ jobs:
 
       - name: Run QEMU ZFS boot tests
         run: ./tests/qemu-zfs.sh
+
+      - name: Run QEMU emergency shell boot tests
+        run: ./tests/qemu-emergency-shell.sh

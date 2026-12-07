@@ -107,6 +107,12 @@ enum Commands {
         /// Enable Clevis (Tang/NBDE) automatic LUKS unlock (enables early network)
         #[arg(long)]
         enable_clevis: bool,
+        /// Bundle busybox and drop into an emergency recovery shell on boot failure
+        #[arg(long)]
+        enable_emergency_shell: bool,
+        /// Path to busybox binary for the emergency shell (implies --enable-emergency-shell)
+        #[arg(long)]
+        busybox: Option<PathBuf>,
     },
     /// Inspect an existing initramfs image
     Inspect {
@@ -241,6 +247,8 @@ fn main() {
             enable_zfs,
             zfs_cachefile,
             enable_clevis,
+            enable_emergency_shell,
+            busybox,
         } => {
             let mut gen_cfg = if let Some(cfg_path) = config {
                 let raw = match fs::read_to_string(&cfg_path) {
@@ -313,6 +321,13 @@ fn main() {
             if enable_clevis {
                 gen_cfg.clevis.enable = true;
                 gen_cfg.network.enable = true;
+            }
+            if enable_emergency_shell {
+                gen_cfg.emergency_shell.enable = true;
+            }
+            if let Some(bb_path) = busybox {
+                gen_cfg.emergency_shell.enable = true;
+                gen_cfg.emergency_shell.busybox = Some(bb_path.to_string_lossy().into_owned());
             }
             gen_cfg.modules.extend(add_modules);
             gen_cfg.modules_force_load.extend(force_load);
@@ -427,6 +442,12 @@ fn main() {
                     }
                     if cfg.clevis.enable {
                         println!("clevis: enable=true");
+                    }
+                    if cfg.emergency_shell.enable {
+                        println!(
+                            "emergency shell: enable=true, busybox={:?}",
+                            cfg.emergency_shell.busybox
+                        );
                     }
                 }
                 if list {
