@@ -311,4 +311,19 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**Coordinated prompts, smoother FIDO2 boot, GPT autodiscovery & hibernation resume**~~ *(implemented)*: Silent CTAP2 FIDO2 credential pre-checking before PIN/touch prompts, concurrent cancellable unlock prompts across TPM2/FIDO2/console/SSH (including `CTAPHID_CANCEL`), Discoverable Partitions Spec GPT root autodiscovery (`root=gpt-auto`), and hibernation resume (`resume=`, `resume_offset=`, `noresume`).
 - ~~**LUKS1, keyfiles, detached headers & Clevis bindings**~~ *(implemented)*: Legacy LUKS1 volume unlocking (`PBKDF2-HMAC-{SHA1,SHA256,SHA512}`, `AES-XTS`, `AES-CBC` plain/plain64/ESSIV), keyfile-based unlocking (`rd.luks.key=`, `cryptkey=`, `keyfile-offset=`, `keyfile-size=`), detached LUKS1/LUKS2 headers (`header=`, `rd.luks.header=`, `cryptheader=`), and pure-Rust Clevis Tang (NBDE) automatic unlock bindings (`ECDH-ES` + `ECMR` + `A128GCM`/`A256GCM`) across LUKS2 tokens and LUKS1 LUKSMeta.
 - ~~**Remote SSH unlock for native encrypted ZFS roots**~~ *(implemented)*: Wire the initramfs SSH-2.0 unlock server into `zfs load-key` so encrypted ZFS root datasets can be unlocked remotely over SSH in addition to local passphrases and bundled keyfiles.
-- **Image file reading & unpacking commands**: Extend the `rooster` CLI beyond `inspect` / `--list` with built-in subcommands to read (`cat`) individual files from and unpack/extract initramfs images.
+- ~~**Image file reading & unpacking commands**~~ *(implemented)*: Extend the `rooster` CLI beyond `inspect` / `--list` with built-in subcommands to read (`cat`) individual files from and unpack/extract (`extract`) initramfs images.
+- **`/etc/crypttab` support**: Parse `/etc/crypttab` mappings and automatically bundle FIDO2 support when `fido2-device=` is configured.
+- **Direct `root=` references to LUKS containers**: Auto-unlock when `root=<spec>` points directly to a LUKS volume without requiring `rd.luks.*` or `cryptdevice=` (in addition to GPT-autodiscovered LUKS partitions).
+- **Shared passphrase caching**: Cache successfully entered passphrases across multiple related encrypted volumes during boot.
+- **Additional Clevis policies**: Support `tpm2`, `sss` (Shamir's Secret Sharing), and other non-Tang Clevis pins (currently only `tang` is supported; TPM2 is handled via `systemd-tpm2` tokens).
+- **Multi-device Btrfs scanning**: Register Btrfs member block devices via `/dev/btrfs-control` (`BTRFS_IOC_SCAN_DEV`) before mounting multi-device Btrfs roots.
+- **`HWPATH=` and `WWID=` device specifiers**: Support hardware-path and WWID device matching alongside path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, `ZFS=`, and `gpt-auto`.
+- **Emergency shell**: Option to bundle `busybox` and drop into a recovery shell on boot failure instead of sleeping indefinitely.
+- **Configurable log destinations & network log retrieval**: Support `console` log sinks (e.g., `rooster.log=debug,console`) and network log retrieval for unbootable machines (currently `rooster.debug` / `rd.debug` logs to `/dev/kmsg` with `stderr` fallback).
+- **Concurrent non-interactive token racing & FIDO2 hotplug waiting**: Race non-interactive tokens (TPM2, Clevis) concurrently in the background with delayed missing-token hints and hotplug waiting if a FIDO2 key is inserted after the initial scan.
+
+### Differences from Booster
+
+- **FIDO2 configuration**: Instead of a generator-side `enable_fido2` config option (or `crypttab` `fido2-device=` auto-bundling), FIDO2 support is compiled into `rooster-init` by default via the `fido2` Cargo feature and toggled at boot with `rd.luks.fido2=0|1`.
+- **Image inspection CLI subcommands**: `rooster` uses `rooster inspect --list` (instead of `booster ls`), `rooster cat`, and `rooster extract` (instead of `booster unpack`).
+- **Token orchestration order**: Non-interactive unlock paths (keyfiles, non-PIN TPM2, Clevis Tang) and FIDO2 credential pre-checking run sequentially before concurrent Phase 3 prompts (SSH, touch-only FIDO2, and console/PIN prompts) rather than racing non-interactive tokens in the background.
