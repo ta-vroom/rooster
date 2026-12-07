@@ -1,5 +1,6 @@
 use rooster_common::cmdline::{BootParams, RootSpec, normalize_uuid};
 use rooster_common::config::InitConfig;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -512,9 +513,12 @@ pub fn probe_filesystem_with_opts<R: Read + Seek>(
         }
     }
 
-    // 3. Check Btrfs at 0x10000 (magic "_BHRfS_M" at 0x10040)
-    let mut btrfs_sb = [0u8; 0x13B];
-    if read_at(reader, 0x10000, &mut btrfs_sb)? && &btrfs_sb[0x40..0x48] == b"_BHRfS_M" {
+    // 3. Read 0xFFF6..0x1013B once to cover both 64 KiB swap/suspend tail magic (0xFFF6)
+    // and Btrfs superblock (0x10000).
+    let mut tail64k = [0u8; 10 + 0x13B];
+    let tail64k_len = read_at_up_to(reader, 0xFFF6, &mut tail64k)?;
+    if tail64k_len >= 10 + 0x13B && &tail64k[10 + 0x40..10 + 0x48] == b"_BHRfS_M" {
+        let btrfs_sb = &tail64k[10..];
         let uuid: [u8; 16] = btrfs_sb[0x20..0x30].try_into().unwrap();
         let label = parse_c_str(&btrfs_sb[0x12B..0x13B]);
         return Ok(Some(FsInfo {
@@ -585,6 +589,13 @@ pub fn probe_filesystem_with_opts<R: Read + Seek>(
         let mut magic = [0u8; 10];
         let magic_ok = if page_size == 4096 {
             if let Some(slice) = head.get(4086..4096) {
+                magic.copy_from_slice(slice);
+                true
+            } else {
+                false
+            }
+        } else if page_size == 65536 {
+            if let Some(slice) = tail64k[..tail64k_len].get(..10) {
                 magic.copy_from_slice(slice);
                 true
             } else {
@@ -683,7 +694,6 @@ fn find_gpt_header<R: Read + Seek>(reader: &mut R) -> io::Result<Option<(u64, u6
     Ok(None)
 }
 
-#[cfg(test)]
 pub fn probe_gpt_partitions<R: Read + Seek>(reader: &mut R) -> io::Result<Vec<PartInfo>> {
     let Some((sector_size, part_lba, num_entries, entry_size)) = find_gpt_header(reader)? else {
         return Ok(Vec::new());
@@ -861,10 +871,73 @@ pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
     })
 }
 
+#[derive(Default)]
+pub struct PartitionCache {
+    disks: HashMap<String, Vec<PartInfo>>,
+}
+
+impl PartitionCache {
+    fn lookup(&mut self, dev_name: &str, pnum: u32) -> Option<PartInfo> {
+        let parent_disk = find_parent_disk_name(dev_name)?;
+        if !self.disks.contains_key(&parent_disk) {
+            let parent_dev = PathBuf::from("/dev").join(&parent_disk);
+            let parts = File::open(parent_dev)
+                .ok()
+                .and_then(|mut f| {
+                    probe_gpt_partitions(&mut f)
+                        .ok()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| probe_mbr_partitions(&mut f).ok())
+                })
+                .unwrap_or_default();
+            self.disks.insert(parent_disk.clone(), parts);
+        }
+        self.disks
+            .get(&parent_disk)?
+            .iter()
+            .find(|p| p.part_num == pnum)
+            .cloned()
+    }
+}
+
+pub struct UeventHint<'a> {
+    pub major_minor: Option<(u32, u32)>,
+    pub partn: Option<u32>,
+    pub part_label: Option<&'a str>,
+}
+
+fn lookup_parent_partition(
+    dev_name: &str,
+    pnum: u32,
+    part_cache: Option<&mut PartitionCache>,
+) -> Option<PartInfo> {
+    if let Some(cache) = part_cache {
+        cache.lookup(dev_name, pnum)
+    } else {
+        probe_parent_partition(dev_name, pnum)
+    }
+}
+
+fn resolve_uevent_info(
+    dev_name: &str,
+    hint: Option<&UeventHint<'_>>,
+) -> (Option<(u32, u32)>, Option<u32>, Option<String>) {
+    if let Some(h) = hint {
+        return (
+            h.major_minor,
+            h.partn,
+            h.part_label.map(ToString::to_string),
+        );
+    }
+    read_uevent_info(dev_name)
+}
+
 pub fn probe_block_device_for_spec(
     dev_name: &str,
     spec: &RootSpec,
     opts: ProbeOpts,
+    hint: Option<&UeventHint<'_>>,
+    part_cache: Option<&mut PartitionCache>,
 ) -> Option<DeviceProbe> {
     if is_zero_size_block_dev(dev_name) {
         return None;
@@ -877,7 +950,7 @@ pub fn probe_block_device_for_spec(
             if !matched {
                 return None;
             }
-            let (major_minor, _, _) = read_uevent_info(dev_name);
+            let (major_minor, _, _) = resolve_uevent_info(dev_name, hint);
             let fs = probe_dev_fs(&dev_path, opts);
             Some(DeviceProbe {
                 dev_path,
@@ -890,7 +963,7 @@ pub fn probe_block_device_for_spec(
             })
         }
         RootSpec::MajorMinor(maj, min) => {
-            let (major_minor, _, _) = read_uevent_info(dev_name);
+            let (major_minor, _, _) = resolve_uevent_info(dev_name, hint);
             if major_minor != Some((*maj, *min)) {
                 return None;
             }
@@ -906,7 +979,7 @@ pub fn probe_block_device_for_spec(
             })
         }
         RootSpec::PartLabel(lbl) => {
-            let (major_minor, partn, mut part_label) = read_uevent_info(dev_name);
+            let (major_minor, partn, mut part_label) = resolve_uevent_info(dev_name, hint);
             let pnum = partn?;
             if part_label.as_deref() == Some(lbl.as_str()) {
                 let fs = probe_dev_fs(&dev_path, opts);
@@ -923,7 +996,7 @@ pub fn probe_block_device_for_spec(
             if part_label.is_some() {
                 return None;
             }
-            let info = probe_parent_partition(dev_name, pnum)?;
+            let info = lookup_parent_partition(dev_name, pnum, part_cache)?;
             if info.part_label.as_deref() != Some(lbl.as_str()) {
                 return None;
             }
@@ -940,9 +1013,9 @@ pub fn probe_block_device_for_spec(
             })
         }
         RootSpec::PartUuid(u) => {
-            let (major_minor, partn, part_label) = read_uevent_info(dev_name);
+            let (major_minor, partn, part_label) = resolve_uevent_info(dev_name, hint);
             let pnum = partn?;
-            let info = probe_parent_partition(dev_name, pnum)?;
+            let info = lookup_parent_partition(dev_name, pnum, part_cache)?;
             if !info.part_uuid.eq_ignore_ascii_case(u) {
                 return None;
             }
@@ -966,7 +1039,7 @@ pub fn probe_block_device_for_spec(
             {
                 return None;
             }
-            let (major_minor, _, _) = read_uevent_info(dev_name);
+            let (major_minor, _, _) = resolve_uevent_info(dev_name, hint);
             Some(DeviceProbe {
                 dev_path,
                 fs: Some(fs),
@@ -982,7 +1055,7 @@ pub fn probe_block_device_for_spec(
             if fs.label.as_deref() != Some(l.as_str()) {
                 return None;
             }
-            let (major_minor, _, _) = read_uevent_info(dev_name);
+            let (major_minor, _, _) = resolve_uevent_info(dev_name, hint);
             Some(DeviceProbe {
                 dev_path,
                 fs: Some(fs),
@@ -995,9 +1068,9 @@ pub fn probe_block_device_for_spec(
         }
         RootSpec::GptAuto => {
             let target_guid = native_gpt_root_type_guid()?;
-            let (major_minor, partn, part_label) = read_uevent_info(dev_name);
+            let (major_minor, partn, part_label) = resolve_uevent_info(dev_name, hint);
             let pnum = partn?;
-            let info = probe_parent_partition(dev_name, pnum)?;
+            let info = lookup_parent_partition(dev_name, pnum, part_cache)?;
             let type_guid = info.part_type_guid.as_deref()?;
             if !type_guid.eq_ignore_ascii_case(target_guid)
                 || (info.gpt_flags & GPT_FLAG_NO_AUTO) != 0

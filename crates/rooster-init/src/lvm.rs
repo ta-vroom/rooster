@@ -4,7 +4,7 @@ use crate::log::Logger;
 use crate::modules::{KernelBackend, ModuleLoader};
 use crate::wait_for_dm_control;
 use rooster_common::cmdline::BootParams;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::symlink;
@@ -644,6 +644,7 @@ fn find_lvm_binary() -> Option<&'static Path> {
 pub fn assemble_lvm(
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
+    non_lvm_cache: &mut HashSet<String>,
     logger: &Logger,
 ) -> usize {
     if !params.lvm_enabled {
@@ -659,7 +660,7 @@ pub fn assemble_lvm(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if is_zero_size_block_dev(&name) {
+        if non_lvm_cache.contains(&name) || is_zero_size_block_dev(&name) {
             continue;
         }
         let (Some(maj_min), _, _) = read_uevent_info(&name) else {
@@ -669,7 +670,11 @@ pub fn assemble_lvm(
         let Ok(mut file) = File::open(&dev_path) else {
             continue;
         };
-        let Ok(Some(pv_label)) = parse_pv_label(&mut file) else {
+        let Ok(pv_opt) = parse_pv_label(&mut file) else {
+            continue;
+        };
+        let Some(pv_label) = pv_opt else {
+            non_lvm_cache.insert(name);
             continue;
         };
         pv_maj_min.insert(pv_label.pv_uuid.clone(), maj_min);

@@ -142,14 +142,17 @@ fn find_zfs_tool(name: &str) -> Option<PathBuf> {
 fn wait_for_dev_zfs(timeout: Duration) -> io::Result<()> {
     let dev_zfs = Path::new("/dev/zfs");
     let deadline = Instant::now() + timeout;
+    let mut backoff_ms = 2u64;
     while !dev_zfs.exists() {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "/dev/zfs not found (is the zfs kernel module loaded or built in?)",
             ));
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
     Ok(())
 }

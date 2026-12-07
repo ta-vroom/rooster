@@ -242,14 +242,17 @@ fn allocate_md_sysfs_array() -> io::Result<(String, PathBuf, PathBuf)> {
 
         let array_state_path = sys_md_dir.join("array_state");
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut backoff_ms = 2u64;
         while !array_state_path.exists() {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("timed out waiting for {}", array_state_path.display()),
                 ));
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+            backoff_ms = (backoff_ms * 2).min(50);
         }
 
         let dev_path = PathBuf::from(format!("/dev/{md_name}"));
@@ -360,6 +363,7 @@ fn find_mdadm_binary() -> Option<&'static Path> {
 pub fn assemble_mdraid(
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
+    non_md_cache: &mut HashSet<String>,
     logger: &Logger,
 ) -> usize {
     if !params.md_enabled {
@@ -382,7 +386,10 @@ pub fn assemble_mdraid(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("md") || active_slaves.contains(&name) || is_zero_size_block_dev(&name)
+        if name.starts_with("md")
+            || active_slaves.contains(&name)
+            || non_md_cache.contains(&name)
+            || is_zero_size_block_dev(&name)
         {
             continue;
         }
@@ -396,7 +403,11 @@ pub fn assemble_mdraid(
         let Ok(dev_size) = file.seek(SeekFrom::End(0)) else {
             continue;
         };
-        let Ok(Some(sb)) = parse_md_superblock_1(&mut file, dev_size) else {
+        let Ok(sb_opt) = parse_md_superblock_1(&mut file, dev_size) else {
+            continue;
+        };
+        let Some(sb) = sb_opt else {
+            non_md_cache.insert(name);
             continue;
         };
 

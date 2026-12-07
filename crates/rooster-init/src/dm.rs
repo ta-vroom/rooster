@@ -324,14 +324,17 @@ pub fn activate_crypt_device(
 
     let dm_node = PathBuf::from(format!("/dev/dm-{minor}"));
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut backoff_ms = 2u64;
     while !dm_node.exists() {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("timed out waiting for {}", dm_node.display()),
             ));
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 
     fs::create_dir_all("/dev/mapper")?;

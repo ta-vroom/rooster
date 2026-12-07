@@ -54,8 +54,15 @@ struct DhcpOfferOrAck {
 }
 
 pub fn load_network_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
+    if let Err(e) = loader.load_module("af_packet", Some(logger)) {
+        logger.debug(&format!(
+            "network module 'af_packet' not loaded (may be built-in or absent): {e}"
+        ));
+    }
+    if !list_ethernet_interfaces().is_empty() {
+        return;
+    }
     for mod_name in [
-        "af_packet",
         "virtio_net",
         "e1000",
         "e1000e",
@@ -304,7 +311,8 @@ fn find_network_interface(
 fn wait_for_carrier(sock: &OwnedFd, iface: &str, timeout: Duration, logger: &Logger) {
     let carrier_path = Path::new("/sys/class/net").join(iface).join("carrier");
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    let mut backoff_ms = 2u64;
+    loop {
         if let Ok(val) = fs::read_to_string(&carrier_path)
             && val.trim() == "1"
         {
@@ -317,7 +325,12 @@ fn wait_for_carrier(sock: &OwnedFd, iface: &str, timeout: Duration, logger: &Log
             logger.debug(&format!("interface {iface} IFF_RUNNING is set"));
             return;
         }
-        thread::sleep(Duration::from_millis(50));
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
     logger.warn(&format!(
         "interface {iface} did not report carrier within {}s; continuing anyway",

@@ -518,12 +518,15 @@ fn scan_fido2_hidraw_devices() -> Vec<PathBuf> {
 
 pub fn find_fido2_devices(timeout: Duration) -> Vec<PathBuf> {
     let deadline = Instant::now() + timeout;
+    let mut backoff_ms = 2u64;
     loop {
         let devs = scan_fido2_hidraw_devices();
-        if !devs.is_empty() || Instant::now() >= deadline {
+        let now = Instant::now();
+        if !devs.is_empty() || now >= deadline {
             return devs;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 }
 

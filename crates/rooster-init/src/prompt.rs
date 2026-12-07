@@ -250,6 +250,13 @@ pub fn write_console_message(msg: &str) {
     let _ = stdout.flush();
 }
 
+#[cfg(any(feature = "tpm2", feature = "fido2"))]
+fn sysfs_dir_has_entries(path: &Path) -> bool {
+    stdfs::read_dir(path)
+        .ok()
+        .is_some_and(|mut it| it.next().is_some())
+}
+
 #[cfg(feature = "tpm2")]
 fn load_tpm2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
     for mod_name in ["tpm", "tpm_tis_core", "tpm_tis", "tpm_crb"] {
@@ -263,22 +270,22 @@ fn load_tpm2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) 
 
 #[cfg(feature = "fido2")]
 fn load_fido2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
-    for mod_name in [
-        "hid",
-        "usbhid",
-        "hid_generic",
-        "uhid",
-        "xhci_pci",
-        "xhci_hcd",
-        "ehci_pci",
-        "ehci_hcd",
-        "ohci_pci",
-        "uhci_hcd",
-    ] {
+    for mod_name in ["hid", "usbhid", "hid_generic", "uhid"] {
         if let Err(e) = loader.load_module(mod_name, Some(logger)) {
             logger.debug(&format!(
                 "module '{mod_name}' not loaded (may be built-in or absent): {e}"
             ));
+        }
+    }
+    if !sysfs_dir_has_entries(Path::new("/sys/bus/usb/devices")) {
+        for mod_name in [
+            "xhci_pci", "xhci_hcd", "ehci_pci", "ehci_hcd", "ohci_pci", "uhci_hcd",
+        ] {
+            if let Err(e) = loader.load_module(mod_name, Some(logger)) {
+                logger.debug(&format!(
+                    "module '{mod_name}' not loaded (may be built-in or absent): {e}"
+                ));
+            }
         }
     }
 }
@@ -286,6 +293,7 @@ fn load_fido2_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &Logger)
 #[cfg(feature = "tpm2")]
 fn find_tpm2_device(timeout: Duration) -> Option<PathBuf> {
     let deadline = Instant::now() + timeout;
+    let mut backoff_ms = 2u64;
     loop {
         for dev in ["/dev/tpmrm0", "/dev/tpm0"] {
             let p = Path::new(dev);
@@ -293,10 +301,12 @@ fn find_tpm2_device(timeout: Duration) -> Option<PathBuf> {
                 return Some(p.to_path_buf());
             }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return None;
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 }
 
@@ -422,7 +432,12 @@ pub fn coordinate_luks_unlock(
             (None, Vec::new())
         } else {
             load_tpm2_modules(loader, logger);
-            let dev = find_tpm2_device(Duration::from_secs(2));
+            let tpm_wait = if sysfs_dir_has_entries(Path::new("/sys/class/tpm")) {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(300)
+            };
+            let dev = find_tpm2_device(tpm_wait);
             if let Some(ref tpm_path) = dev {
                 let mut hdr_file = stdfs::File::open(header_path)?;
                 let mut pin_tokens = Vec::new();
@@ -540,7 +555,12 @@ pub fn coordinate_luks_unlock(
             (Vec::new(), Vec::new())
         } else {
             load_fido2_modules(loader, logger);
-            let devices = fido2::find_fido2_devices(Duration::from_secs(2));
+            let fido_wait = if sysfs_dir_has_entries(Path::new("/sys/class/hidraw")) {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(400)
+            };
+            let devices = fido2::find_fido2_devices(fido_wait);
             if devices.is_empty() {
                 logger.warn(&format!(
                     "FIDO2 token present for {} but no FIDO2 hidraw device found",
