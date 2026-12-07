@@ -7,9 +7,11 @@ use rooster_common::config::{Compression, GeneratorConfig, InitConfig};
 use rooster_common::cpio::{CpioEntry, CpioWriter, read_cpio_entries};
 use rooster_common::features::parse_init_features_from_binary;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -43,6 +45,30 @@ pub struct InspectReport {
     pub entries: Vec<CpioEntry>,
     pub init_config: Option<InitConfig>,
     pub init_features: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractOptions {
+    pub dest: PathBuf,
+    pub paths: Vec<String>,
+    pub force: bool,
+    pub verbose: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtractStats {
+    pub entries: usize,
+    pub files: usize,
+    pub dirs: usize,
+    pub symlinks: usize,
+    pub skipped: usize,
+}
+
+struct DecodedImage {
+    compression: Compression,
+    file_bytes: u64,
+    cpio_bytes: usize,
+    entries: Vec<CpioEntry>,
 }
 
 fn validate_init_features(
@@ -730,7 +756,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     })
 }
 
-pub fn inspect_image(path: &Path) -> io::Result<InspectReport> {
+fn decode_image(path: &Path) -> io::Result<DecodedImage> {
     let raw = fs::read(path)?;
     let file_bytes = raw.len() as u64;
 
@@ -753,23 +779,353 @@ pub fn inspect_image(path: &Path) -> io::Result<InspectReport> {
 
     let cpio_bytes = cpio_data.len();
     let entries = read_cpio_entries(cpio_data.as_slice())?;
-    let init_config = entries
+
+    Ok(DecodedImage {
+        compression,
+        file_bytes,
+        cpio_bytes,
+        entries,
+    })
+}
+
+pub fn inspect_image(path: &Path) -> io::Result<InspectReport> {
+    let decoded = decode_image(path)?;
+    let init_config = decoded
+        .entries
         .iter()
         .find(|e| e.name == "etc/rooster.init.json")
         .and_then(|e| serde_json::from_slice::<InitConfig>(&e.data).ok());
-    let init_features = entries
+    let init_features = decoded
+        .entries
         .iter()
         .find(|e| e.name == "init")
         .and_then(|e| parse_init_features_from_binary(&e.data));
 
     Ok(InspectReport {
-        compression,
-        file_bytes,
-        cpio_bytes,
-        entries,
+        compression: decoded.compression,
+        file_bytes: decoded.file_bytes,
+        cpio_bytes: decoded.cpio_bytes,
+        entries: decoded.entries,
         init_config,
         init_features,
     })
+}
+
+fn normalize_archive_path(path: &str) -> io::Result<String> {
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid archive path '{path}': '..' is not allowed"),
+                ));
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive path cannot be empty or root '/'",
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+fn sanitize_archive_entry_path(path: &str) -> io::Result<Option<String>> {
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing to extract unsafe archive path '{path}'"),
+                ));
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("/")))
+    }
+}
+
+fn resolve_symlink_target(link_path: &str, target: &str) -> io::Result<String> {
+    let mut parts: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        match link_path.rsplit_once('/') {
+            Some((parent, _)) => parent.split('/').filter(|s| !s.is_empty()).collect(),
+            None => Vec::new(),
+        }
+    };
+
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+
+    if parts.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("symlink '{link_path}' resolves to archive root"),
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+pub fn read_image_file(image: &Path, archive_path: &str) -> io::Result<Vec<u8>> {
+    const MAX_SYMLINK_HOPS: usize = 16;
+
+    let decoded = decode_image(image)?;
+    let mut current = normalize_archive_path(archive_path)?;
+
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let entry = decoded
+            .entries
+            .iter()
+            .rev()
+            .find(|e| {
+                sanitize_archive_entry_path(&e.name)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(current.as_str())
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("entry '{current}' not found in {}", image.display()),
+                )
+            })?;
+
+        if entry.is_symlink() {
+            let target = std::str::from_utf8(&entry.data).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("symlink '{current}' has non-UTF-8 target"),
+                )
+            })?;
+            current = resolve_symlink_target(&current, target)?;
+            continue;
+        }
+        if entry.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("entry '{current}' is a directory"),
+            ));
+        }
+        if entry.is_file() {
+            return Ok(entry.data.clone());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("entry '{current}' is not a regular file"),
+        ));
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("too many levels of symbolic links resolving '{archive_path}'"),
+    ))
+}
+
+fn ensure_safe_parent(canon_dest: &Path, rel_path: &str) -> io::Result<()> {
+    let Some(parent_rel) = Path::new(rel_path).parent() else {
+        return Ok(());
+    };
+    let mut curr = canon_dest.to_path_buf();
+    for comp in parent_rel.components() {
+        curr.push(comp);
+        match fs::symlink_metadata(&curr) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canon = fs::canonicalize(&curr)?;
+                    if !canon.starts_with(canon_dest) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "refusing to extract through symlink escaping destination directory: {rel_path}"
+                            ),
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "parent path '{}' exists and is not a directory",
+                            curr.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&curr)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let canon_parent = fs::canonicalize(&curr)?;
+    if !canon_parent.starts_with(canon_dest) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing to extract through symlink escaping destination directory: {rel_path}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn remove_existing_for_overwrite(path: &Path, force: bool) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !force {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "destination path already exists (use --force to overwrite): {}",
+                        path.display()
+                    ),
+                ));
+            }
+            if meta.is_dir() {
+                fs::remove_dir_all(path)?;
+            } else {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractStats> {
+    let decoded = decode_image(image)?;
+    let filters: Vec<String> = opts
+        .paths
+        .iter()
+        .map(|p| normalize_archive_path(p))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut matched_filters = vec![false; filters.len()];
+
+    fs::create_dir_all(&opts.dest)?;
+    let canon_dest = fs::canonicalize(&opts.dest)?;
+
+    let mut stats = ExtractStats::default();
+    let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+
+    for entry in &decoded.entries {
+        let Some(rel_path) = sanitize_archive_entry_path(&entry.name)? else {
+            continue;
+        };
+
+        if !filters.is_empty() {
+            let mut any_match = false;
+            for (idx, filter) in filters.iter().enumerate() {
+                if rel_path == *filter
+                    || (rel_path.len() > filter.len()
+                        && rel_path.starts_with(filter.as_str())
+                        && rel_path.as_bytes()[filter.len()] == b'/')
+                {
+                    matched_filters[idx] = true;
+                    any_match = true;
+                }
+            }
+            if !any_match {
+                continue;
+            }
+        }
+
+        let target_path = canon_dest.join(&rel_path);
+
+        if entry.is_dir() {
+            ensure_safe_parent(&canon_dest, &rel_path)?;
+            match fs::symlink_metadata(&target_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        if !opts.force {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "destination path already exists and is not a directory (use --force to overwrite): {}",
+                                    target_path.display()
+                                ),
+                            ));
+                        }
+                        fs::remove_file(&target_path)?;
+                        fs::create_dir_all(&target_path)?;
+                    } else if opts.force && (meta.permissions().mode() & 0o700) != 0o700 {
+                        fs::set_permissions(&target_path, fs::Permissions::from_mode(0o755))?;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&target_path)?;
+                }
+                Err(e) => return Err(e),
+            }
+            deferred_dir_modes.push((target_path, entry.mode & 0o777));
+            stats.dirs += 1;
+            stats.entries += 1;
+        } else if entry.is_file() {
+            ensure_safe_parent(&canon_dest, &rel_path)?;
+            remove_existing_for_overwrite(&target_path, opts.force)?;
+            fs::write(&target_path, &entry.data)?;
+            fs::set_permissions(&target_path, fs::Permissions::from_mode(entry.mode & 0o777))?;
+            stats.files += 1;
+            stats.entries += 1;
+        } else if entry.is_symlink() {
+            ensure_safe_parent(&canon_dest, &rel_path)?;
+            remove_existing_for_overwrite(&target_path, opts.force)?;
+            symlink(OsStr::from_bytes(&entry.data), &target_path)?;
+            stats.symlinks += 1;
+            stats.entries += 1;
+        } else {
+            stats.skipped += 1;
+            continue;
+        }
+
+        if opts.verbose {
+            println!("{rel_path}");
+        }
+    }
+
+    if !filters.is_empty() {
+        let missing: Vec<&str> = filters
+            .iter()
+            .zip(matched_filters.iter())
+            .filter(|(_, matched)| !**matched)
+            .map(|(f, _)| f.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "path(s) not found in {}: {}",
+                    image.display(),
+                    missing.join(", ")
+                ),
+            ));
+        }
+    }
+
+    deferred_dir_modes.sort_by_key(|(a, _)| std::cmp::Reverse(a.components().count()));
+    for (dir, mode) in deferred_dir_modes {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
+    }
+
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -1589,6 +1945,300 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
         assert_eq!(cfg.zfs.cachefile.as_deref(), Some("/etc/zfs/zpool.cache"));
         assert_eq!(cfg.zfs.hostid.as_deref(), Some("/etc/hostid"));
         assert!(cfg.zfs.force_import);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_image(path: &Path, raw_cpio: &[u8], comp: Compression) {
+        match comp {
+            Compression::None => fs::write(path, raw_cpio).unwrap(),
+            Compression::Gzip => {
+                let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                enc.write_all(raw_cpio).unwrap();
+                fs::write(path, enc.finish().unwrap()).unwrap();
+            }
+            Compression::Zstd => {
+                let encoded = zstd::stream::encode_all(raw_cpio, 1).unwrap();
+                fs::write(path, encoded).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cat_reads_files_and_follows_symlinks_across_compressions() {
+        let dir = make_temp_dir("cat_test");
+        let mut raw_cpio = Vec::new();
+        {
+            let mut w = CpioWriter::new(&mut raw_cpio);
+            w.add_dir("etc", 0o755).unwrap();
+            w.add_dir("bin", 0o755).unwrap();
+            w.add_dir("sub", 0o755).unwrap();
+            w.add_file("etc/conf", 0o644, b"first").unwrap();
+            w.add_file("etc/conf", 0o644, b"second\x00\xff").unwrap();
+            w.add_symlink("bin/abs_link", "/etc/conf").unwrap();
+            w.add_symlink("sub/rel_link", "../etc/conf").unwrap();
+            w.add_symlink("sub/broken", "../etc/missing").unwrap();
+            w.add_symlink("sub/loop_a", "loop_b").unwrap();
+            w.add_symlink("sub/loop_b", "loop_a").unwrap();
+            w.finish().unwrap();
+        }
+
+        for comp in [Compression::None, Compression::Gzip, Compression::Zstd] {
+            let img = dir.join(format!("initrd.{comp}.img"));
+            write_test_image(&img, &raw_cpio, comp);
+
+            assert_eq!(
+                read_image_file(&img, "etc/conf").unwrap(),
+                b"second\x00\xff"
+            );
+            assert_eq!(
+                read_image_file(&img, "/etc/conf").unwrap(),
+                b"second\x00\xff"
+            );
+            assert_eq!(
+                read_image_file(&img, "./etc/conf").unwrap(),
+                b"second\x00\xff"
+            );
+            assert_eq!(
+                read_image_file(&img, "bin/abs_link").unwrap(),
+                b"second\x00\xff"
+            );
+            assert_eq!(
+                read_image_file(&img, "sub/rel_link").unwrap(),
+                b"second\x00\xff"
+            );
+
+            assert_eq!(
+                read_image_file(&img, "etc").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                read_image_file(&img, "nope").unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                read_image_file(&img, "sub/broken").unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                read_image_file(&img, "sub/loop_a").unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                read_image_file(&img, "../etc/conf").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_unpacks_full_image_and_preserves_modes_and_symlinks() {
+        let dir = make_temp_dir("extract_full");
+        let mut raw_cpio = Vec::new();
+        {
+            let mut w = CpioWriter::new(&mut raw_cpio);
+            w.add_dir("ro_dir", 0o555).unwrap();
+            w.add_file("ro_dir/inner.txt", 0o644, b"inside ro").unwrap();
+            w.add_file("init", 0o755, b"INIT_BIN").unwrap();
+            w.add_file("etc/secret", 0o600, b"topsecret").unwrap();
+            w.add_symlink("bin/sh", "/init").unwrap();
+            w.finish().unwrap();
+        }
+
+        let img = dir.join("initrd.zst");
+        write_test_image(&img, &raw_cpio, Compression::Zstd);
+
+        let dest = dir.join("unpacked");
+        let stats = extract_image(
+            &img,
+            &ExtractOptions {
+                dest: dest.clone(),
+                paths: Vec::new(),
+                force: false,
+                verbose: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            stats,
+            ExtractStats {
+                entries: 5,
+                files: 3,
+                dirs: 1,
+                symlinks: 1,
+                skipped: 0,
+            }
+        );
+
+        assert_eq!(
+            fs::read(dest.join("ro_dir/inner.txt")).unwrap(),
+            b"inside ro"
+        );
+        assert_eq!(fs::read(dest.join("init")).unwrap(), b"INIT_BIN");
+        assert_eq!(fs::read(dest.join("etc/secret")).unwrap(), b"topsecret");
+        assert_eq!(
+            fs::read_link(dest.join("bin/sh")).unwrap(),
+            Path::new("/init")
+        );
+
+        assert_eq!(
+            fs::metadata(dest.join("ro_dir"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::metadata(dest.join("init"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(dest.join("etc/secret"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let err = extract_image(
+            &img,
+            &ExtractOptions {
+                dest: dest.clone(),
+                paths: Vec::new(),
+                force: false,
+                verbose: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        let stats_force = extract_image(
+            &img,
+            &ExtractOptions {
+                dest: dest.clone(),
+                paths: Vec::new(),
+                force: true,
+                verbose: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(stats_force, stats);
+
+        let _ = fs::set_permissions(dest.join("ro_dir"), fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_filters_specific_files_and_directories() {
+        let dir = make_temp_dir("extract_filter");
+        let mut raw_cpio = Vec::new();
+        {
+            let mut w = CpioWriter::new(&mut raw_cpio);
+            w.add_file("etc/a.conf", 0o644, b"aaa").unwrap();
+            w.add_file("etc/b.conf", 0o644, b"bbb").unwrap();
+            w.add_file("usr/lib/foo.ko", 0o644, b"ELF_FOO").unwrap();
+            w.add_file("var/log/x.log", 0o644, b"log").unwrap();
+            w.finish().unwrap();
+        }
+
+        let img = dir.join("initrd.gz");
+        write_test_image(&img, &raw_cpio, Compression::Gzip);
+
+        let dest = dir.join("filtered");
+        let stats = extract_image(
+            &img,
+            &ExtractOptions {
+                dest: dest.clone(),
+                paths: vec!["/etc/a.conf".into(), "usr".into()],
+                force: false,
+                verbose: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(stats.files, 2);
+        assert_eq!(fs::read(dest.join("etc/a.conf")).unwrap(), b"aaa");
+        assert_eq!(fs::read(dest.join("usr/lib/foo.ko")).unwrap(), b"ELF_FOO");
+        assert!(!dest.join("etc/b.conf").exists());
+        assert!(!dest.join("var/log/x.log").exists());
+
+        let err = extract_image(
+            &img,
+            &ExtractOptions {
+                dest: dir.join("missing_filter"),
+                paths: vec!["does/not/exist".into()],
+                force: false,
+                verbose: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_rejects_path_traversal_and_symlink_escape() {
+        let dir = make_temp_dir("extract_escape");
+
+        let mut traversal_cpio = Vec::new();
+        {
+            let mut w = CpioWriter::new(&mut traversal_cpio);
+            w.add_file("../escape.txt", 0o644, b"bad").unwrap();
+            w.finish().unwrap();
+        }
+        let img1 = dir.join("traversal.img");
+        write_test_image(&img1, &traversal_cpio, Compression::None);
+
+        let dest1 = dir.join("dest1");
+        let err1 = extract_image(
+            &img1,
+            &ExtractOptions {
+                dest: dest1,
+                paths: Vec::new(),
+                force: false,
+                verbose: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err1.kind(), io::ErrorKind::InvalidData);
+        assert!(!dir.join("escape.txt").exists());
+
+        let outside_dir = dir.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let mut symlink_escape_cpio = Vec::new();
+        {
+            let mut w = CpioWriter::new(&mut symlink_escape_cpio);
+            w.add_symlink("escape", outside_dir.to_str().unwrap())
+                .unwrap();
+            w.add_file("escape/pwned.txt", 0o644, b"bad").unwrap();
+            w.finish().unwrap();
+        }
+        let img2 = dir.join("symlink_escape.img");
+        write_test_image(&img2, &symlink_escape_cpio, Compression::None);
+
+        let dest2 = dir.join("dest2");
+        let err2 = extract_image(
+            &img2,
+            &ExtractOptions {
+                dest: dest2,
+                paths: Vec::new(),
+                force: false,
+                verbose: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+        assert!(!outside_dir.join("pwned.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
