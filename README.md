@@ -196,7 +196,7 @@ rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/roost
 | Parameter | Description |
 | --- | --- |
 | `root=<spec>` | Device path (`/dev/nvme0n1p2`), `UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, `maj:min`, 4-hex `MMmm`, `gpt-auto` (or omitted when GPT autodiscovery is enabled), or `ZFS=<pool>/<dataset>` (`zfs:AUTO`) |
-| `rd.gpt.auto=0\|1` / `systemd.gpt_auto=0\|1` / `rooster.gpt_auto=0\|1` | Enable (default `1`) or disable (`0`) Discoverable Partitions Spec GPT root autodiscovery when `root=` is omitted |
+| `rd.gpt.auto=0\|1` / `systemd.gpt_auto=0\|1` / `rooster.gpt_auto=0\|1` | Enable (default `1`) or disable (`0`) Discoverable Partitions Spec GPT autodiscovery (`root`, `root-verity`, and `root-verity-sig` partitions) when `root=` is omitted or `root=gpt-auto` |
 | `resume=<spec>` | Hibernation resume swap/suspend device (`UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, path, or `maj:min`) |
 | `resume_offset=<sectors>` | Physical swapfile offset in pages/sectors for `/sys/power/resume_offset` |
 | `noresume` | Disable hibernation resume even when `resume=` is set |
@@ -226,11 +226,11 @@ rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/roost
 | `rd.neednet=0\|1` | Force early network bring-up (defaults to `ip=dhcp` if `ip=` is unset) |
 | `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server for LUKS1/LUKS2 and encrypted ZFS roots (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384` KEX, `ecdsa-sha2-nistp384` keys; deprecated 256-bit `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdh-sha2-nistp256` emit warnings) |
 | `rd.ssh.port=<port>` / `rooster.ssh.port=<port>` | Override SSH unlock server TCP listening port (default `22`) |
-| `roothash=<hex>` | `dm-verity` root digest (forces read-only verified mount) |
-| `systemd.verity_root_hash_sig=<spec>` / `verity.roothashsig=<spec>` / `rooster.verity.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 root hash signature (`base64:<b64>`, `key:<desc>`, or path inside initramfs) |
-| `systemd.verity=0\|1` / `rd.verity=0\|1` / `rooster.verity=0\|1` | Enable or disable `dm-verity` verification |
-| `systemd.verity_root_data=<spec>` / `verity.datadev=<spec>` | `dm-verity` data device specification |
-| `systemd.verity_root_hash=<spec>` / `verity.hashdev=<spec>` | `dm-verity` hash tree device specification |
+| `roothash=<hex>` | `dm-verity` root digest (forces read-only verified mount; automatically pairs with GPT `root` / `root-verity` / `root-verity-sig` partitions when `gpt_auto` is enabled) |
+| `systemd.verity_root_hash_sig=<spec>` / `verity.roothashsig=<spec>` / `rooster.verity.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 root hash signature (`base64:<b64>`, `key:<desc>`, or path inside initramfs; optional when a GPT `root-verity-sig` JSON `{rootHash, signature}` partition is present) |
+| `systemd.verity=0\|1` / `rd.verity=0\|1` / `rooster.verity=0\|1` | Enable or disable `dm-verity` verification (including zero-cmdline GPT `root-verity` + `root-verity-sig` autodiscovery) |
+| `systemd.verity_root_data=<spec>` / `verity.datadev=<spec>` | `dm-verity` data device specification (defaults to GPT `root` partition when `gpt_auto` is enabled) |
+| `systemd.verity_root_hash=<spec>` / `verity.hashdev=<spec>` | `dm-verity` hash tree device specification (defaults to GPT `root-verity` sibling partition when `gpt_auto` is enabled) |
 | `systemd.verity_root_options=<opts>` / `verity.options=<opts>` | Comma-separated `dm-verity` options (`ignore-corruption`, `restart-on-corruption`, `panic-on-corruption`, `ignore-zero-blocks`, `check-at-most-once`, `hash-offset=<bytes>`, `root-hash-signature=<spec>`, `root-hash-sig-key-desc=<desc>`) |
 | `verity.name=<name>` / `rooster.verity.name=<name>` | Device-mapper target name for `dm-verity` (default `root`) |
 | `verity.hashoffset=<bytes>` | Byte offset of `dm-verity` superblock/hash tree on hash device |
