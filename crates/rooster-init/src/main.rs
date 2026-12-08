@@ -24,10 +24,8 @@ mod net;
 mod p256;
 #[cfg(feature = "ssh")]
 mod p384;
-#[cfg(any(feature = "luks2", all(feature = "zfs", feature = "ssh")))]
+#[cfg(feature = "luks2")]
 mod prompt;
-#[cfg(feature = "selinux")]
-mod selinux;
 mod shell;
 #[cfg(feature = "ssh")]
 mod ssh;
@@ -38,10 +36,8 @@ mod tpm2;
 mod uevent;
 #[cfg(feature = "verity")]
 mod verity;
-#[cfg(feature = "zfs")]
-mod zfs;
 
-#[cfg(any(feature = "verity", feature = "zfs"))]
+#[cfg(feature = "verity")]
 use crate::blkid::probe_block_device;
 use crate::blkid::{
     DeviceProbe, PartitionCache, ProbeOpts, UeventHint, matches_root_spec,
@@ -94,16 +90,12 @@ const ENABLED_FEATURES: &[&str] = &[
     "mdraid",
     #[cfg(feature = "net")]
     "net",
-    #[cfg(feature = "selinux")]
-    "selinux",
     #[cfg(feature = "ssh")]
     "ssh",
     #[cfg(feature = "tpm2")]
     "tpm2",
     #[cfg(feature = "verity")]
     "verity",
-    #[cfg(feature = "zfs")]
-    "zfs",
 ];
 
 const fn build_features_marker() -> [u8; 128] {
@@ -377,72 +369,6 @@ fn discover_block_device(
     scan_existing_block_devices(spec, probe_opts, logger)
 }
 
-#[cfg(feature = "zfs")]
-fn any_zfs_member_present() -> bool {
-    let Ok(entries) = stdfs::read_dir("/sys/class/block") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(probe) = probe_block_device(&name)
-            && probe
-                .fs
-                .as_ref()
-                .is_some_and(|fs| fs.fs_type == "zfs_member")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(feature = "zfs")]
-fn wait_for_zfs_members(
-    params: &BootParams,
-    loader: &mut ModuleLoader<KernelBackend>,
-    listener: &UeventListener,
-    timeout: Duration,
-    logger: &Logger,
-) {
-    if any_zfs_member_present() {
-        return;
-    }
-    let mut storage_cache = StorageScanCache::default();
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let poll_ms = remaining.as_millis().min(200) as i32;
-        match listener.poll_event(poll_ms) {
-            Ok(Some(ev)) => {
-                if let Some(ref modalias) = ev.modalias {
-                    loader.load_by_modalias_async(modalias, Some(logger));
-                }
-                if ev.subsystem == "block" {
-                    if ev.action == "change"
-                        && let Some(ref devname) = ev.devname
-                    {
-                        let short = devname.rsplit('/').next().unwrap_or(devname);
-                        storage_cache.invalidate(short);
-                    }
-                    let _ = assemble_storage(params, loader, &mut storage_cache, logger);
-                    if any_zfs_member_present() {
-                        return;
-                    }
-                }
-            }
-            Ok(None) => {
-                let _ = assemble_storage(params, loader, &mut storage_cache, logger);
-                if any_zfs_member_present() {
-                    return;
-                }
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-}
-
 fn mount_root(
     probe: &DeviceProbe,
     params: &BootParams,
@@ -517,6 +443,7 @@ fn mount_root(
         Ok(()) => {}
         Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
             let _ = loader.load_module(fstype, Some(logger));
+            loader.load_by_modalias(&format!("fs-{fstype}"), Some(logger));
             syscall::mount(
                 Some(&dev_str),
                 "/newroot",
@@ -548,22 +475,6 @@ fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>,
     loader.load_by_modalias("crypto-cryptd", Some(logger));
     if cipher.contains("xts") {
         loader.load_by_modalias("crypto-gf128mul", Some(logger));
-    }
-
-    for (needle, candidates) in [
-        ("xts", ["xts", "cryptd", "crypto_simd"].as_slice()),
-        ("cbc", ["cbc"].as_slice()),
-        ("essiv", ["essiv"].as_slice()),
-        ("aes", ["aes_generic", "aesni_intel"].as_slice()),
-        ("sha1", ["sha1_generic"].as_slice()),
-        ("sha256", ["sha256_generic"].as_slice()),
-        ("sha512", ["sha512_generic"].as_slice()),
-    ] {
-        if cipher.contains(needle) {
-            for mod_name in candidates {
-                let _ = loader.load_module(mod_name, Some(logger));
-            }
-        }
     }
 }
 
@@ -602,16 +513,6 @@ fn load_dm_verity_modules(
     }
 
     loader.load_by_modalias(&format!("crypto-{algorithm}"), Some(logger));
-
-    for mod_name in [
-        "sha256_generic",
-        "sha256_ssse3",
-        "sha512_generic",
-        "sha1_generic",
-        "crc32c_generic",
-    ] {
-        let _ = loader.load_module(mod_name, Some(logger));
-    }
 }
 
 #[cfg(feature = "luks2")]
@@ -1038,17 +939,17 @@ fn resolve_effective_ssh(
 fn resolve_effective_network(
     params: &BootParams,
     config: &InitConfig,
-    ssh_active: bool,
+    net_consumer_active: bool,
 ) -> Option<IpConfig> {
+    if !net_consumer_active {
+        return None;
+    }
+
     if let Some(ref ip) = params.ip {
         return match ip {
             IpConfig::Off => None,
             other => Some(other.clone()),
         };
-    }
-
-    if !(params.neednet || config.network.enable || ssh_active) {
-        return None;
     }
 
     if !config.network.dhcp
@@ -1843,13 +1744,7 @@ fn run() -> io::Result<()> {
         None
     };
 
-    let zfs_active = params.zfs_enabled
-        && (matches!(params.root, Some(RootSpec::Zfs(_)))
-            || params.rootfstype.as_deref() == Some("zfs")
-            || config.zfs.enable);
-
     let gpt_auto_needed = single_verity_hash.is_none()
-        && !zfs_active
         && (matches!(params.root, Some(RootSpec::GptAuto))
             || (params.root.is_none() && params.gpt_auto));
 
@@ -1930,22 +1825,8 @@ fn run() -> io::Result<()> {
     };
     let has_luks_mappings = !params.luks_mappings.is_empty() || gpt_auto_is_luks;
 
-    #[cfg(feature = "zfs")]
-    let zfs_root_target = if single_verity_hash.is_none() {
-        zfs::resolve_zfs_root_target(&params, &config)
-    } else {
-        None
-    };
-    #[cfg(feature = "zfs")]
-    #[cfg_attr(not(any(feature = "net", feature = "ssh")), allow(unused_variables))]
-    let has_zfs_unlock_target = zfs_root_target.is_some();
-    #[cfg(not(feature = "zfs"))]
-    #[cfg_attr(not(any(feature = "net", feature = "ssh")), allow(unused_variables))]
-    let has_zfs_unlock_target = false;
-
     #[cfg(feature = "ssh")]
-    let ssh_cfg =
-        resolve_effective_ssh(&params, &config, has_luks_mappings || has_zfs_unlock_target);
+    let ssh_cfg = resolve_effective_ssh(&params, &config, has_luks_mappings);
     #[cfg(not(feature = "ssh"))]
     if params.ssh_enabled.unwrap_or(config.ssh.enable) {
         logger.warn("SSH unlock requested, but rooster-init was built without the 'ssh' feature");
@@ -2038,15 +1919,13 @@ fn run() -> io::Result<()> {
         Ok(())
     };
 
-    if unlock_res.is_err() || !has_zfs_unlock_target {
-        #[cfg(feature = "ssh")]
-        if let Some(mut srv) = ssh_server.take() {
-            srv.finish_and_shutdown();
-        }
-        #[cfg(feature = "net")]
-        if let Some(net) = configured_net.take() {
-            net::teardown_network(&net, &logger);
-        }
+    #[cfg(feature = "ssh")]
+    if let Some(mut srv) = ssh_server.take() {
+        srv.finish_and_shutdown();
+    }
+    #[cfg(feature = "net")]
+    if let Some(net) = configured_net.take() {
+        net::teardown_network(&net, &logger);
     }
 
     unlock_res?;
@@ -2065,7 +1944,7 @@ fn run() -> io::Result<()> {
         &logger,
     );
 
-    let root_mount_flags = if let Some(ref root_hash) = single_verity_hash {
+    let _root_mount_flags = if let Some(ref root_hash) = single_verity_hash {
         #[cfg(feature = "verity")]
         {
             mount_single_verity_root(
@@ -2088,14 +1967,6 @@ fn run() -> io::Result<()> {
             ));
         }
     } else {
-        #[cfg(not(feature = "zfs"))]
-        if zfs_active {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "ZFS root requested, but rooster-init was built without the 'zfs' feature",
-            ));
-        }
-
         #[cfg(feature = "verity")]
         let mounted_gpt_verity = if let Some(ref auto_verity) = gpt_auto_verity {
             Some(mount_gpt_auto_verity_root(
@@ -2114,44 +1985,7 @@ fn run() -> io::Result<()> {
         #[cfg(not(feature = "verity"))]
         let mounted_gpt_verity: Option<libc::c_ulong> = None;
 
-        #[cfg(feature = "zfs")]
-        let mounted_zfs = if mounted_gpt_verity.is_none()
-            && let Some(ref target) = zfs_root_target
-        {
-            wait_for_zfs_members(&params, &mut loader, &listener, timeout, &logger);
-            #[cfg(all(feature = "ssh", feature = "luks2"))]
-            let zfs_vol_idx = effective_luks_mappings.len();
-            #[cfg(all(feature = "ssh", not(feature = "luks2")))]
-            let zfs_vol_idx = 0usize;
-            let zfs_res = zfs::mount_zfs_root(
-                target,
-                &params,
-                &config,
-                #[cfg(feature = "ssh")]
-                ssh_server.as_ref(),
-                #[cfg(feature = "ssh")]
-                zfs_vol_idx,
-                &mut loader,
-                &logger,
-            );
-            #[cfg(feature = "ssh")]
-            if let Some(mut srv) = ssh_server.take() {
-                srv.finish_and_shutdown();
-            }
-            #[cfg(feature = "net")]
-            if let Some(net) = configured_net.take() {
-                net::teardown_network(&net, &logger);
-            }
-            Some(zfs_res?)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "zfs"))]
-        let mounted_zfs: Option<libc::c_ulong> = None;
-
         if let Some(flags) = mounted_gpt_verity {
-            flags
-        } else if let Some(flags) = mounted_zfs {
             flags
         } else if let Some(ref probe) = gpt_auto_probe {
             if gpt_auto_is_luks {
@@ -2208,18 +2042,6 @@ fn run() -> io::Result<()> {
             mount_root(&probe, &params, false, &mut loader, &logger)?
         }
     };
-
-    #[cfg(feature = "selinux")]
-    let _ = selinux::relabel_if_needed("/newroot", root_mount_flags, &params, debug, &logger);
-    #[cfg(not(feature = "selinux"))]
-    {
-        let _ = root_mount_flags;
-        if params.selinux_relabel == Some(true) {
-            logger.warn(
-                "SELinux relabeling requested, but rooster-init was built without the 'selinux' feature",
-            );
-        }
-    }
 
     let init_args = vec![params.init.clone()];
     logger.debug(&format!("switching root to {}", params.init));
@@ -2286,7 +2108,7 @@ mod tests {
 
     #[cfg(feature = "ssh")]
     #[test]
-    fn resolve_effective_ssh_supports_luks_and_zfs_targets() {
+    fn resolve_effective_ssh_supports_luks_targets() {
         let cfg = InitConfig::default();
         assert_eq!(resolve_effective_ssh(&parse_cmdline(""), &cfg, false), None);
         assert_eq!(
@@ -2294,7 +2116,11 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_effective_ssh(&parse_cmdline("rd.ssh=1 root=ZFS=rpool/ROOT"), &cfg, true),
+            resolve_effective_ssh(
+                &parse_cmdline("rd.ssh=1 rd.luks.name=aaaa-bbbb=cryptroot"),
+                &cfg,
+                true
+            ),
             Some((22, "/etc/rooster/authorized_keys".to_string(), None))
         );
 
@@ -2303,23 +2129,47 @@ mod tests {
         cfg_enabled.ssh.port = 2222;
         assert_eq!(
             resolve_effective_ssh(
-                &parse_cmdline("rd.ssh=0 root=ZFS=rpool/ROOT"),
+                &parse_cmdline("rd.ssh=0 rd.luks.name=aaaa-bbbb=cryptroot"),
                 &cfg_enabled,
                 true
             ),
             None
         );
         assert_eq!(
-            resolve_effective_ssh(&parse_cmdline("root=ZFS=rpool/ROOT"), &cfg_enabled, true),
+            resolve_effective_ssh(
+                &parse_cmdline("rd.luks.name=aaaa-bbbb=cryptroot"),
+                &cfg_enabled,
+                true
+            ),
             Some((2222, "/etc/rooster/authorized_keys".to_string(), None))
         );
         assert_eq!(
             resolve_effective_ssh(
-                &parse_cmdline("rd.ssh.port=2200 root=ZFS=rpool/ROOT"),
+                &parse_cmdline("rd.ssh.port=2200 rd.luks.name=aaaa-bbbb=cryptroot"),
                 &cfg_enabled,
                 true
             ),
             Some((2200, "/etc/rooster/authorized_keys".to_string(), None))
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn resolve_effective_network_requires_ssh_or_clevis_consumer() {
+        let mut cfg = InitConfig::default();
+        cfg.network.enable = true;
+
+        assert_eq!(
+            resolve_effective_network(&parse_cmdline("ip=dhcp rd.neednet=1"), &cfg, false),
+            None
+        );
+        assert_eq!(
+            resolve_effective_network(&parse_cmdline("ip=off"), &cfg, true),
+            None
+        );
+        assert_eq!(
+            resolve_effective_network(&parse_cmdline(""), &cfg, true),
+            Some(IpConfig::Dhcp { interface: None })
         );
     }
 }

@@ -48,12 +48,9 @@ jobs:
             ssh \
             luks2,ssh \
             verity \
-            selinux \
             lvm \
             mdraid \
-            zfs \
-            zfs,ssh \
-            lvm,mdraid,zfs
+            lvm,mdraid
           do
             cargo clippy -p rooster-init --all-targets --no-default-features --features "$features" -- -D warnings
           done
@@ -117,7 +114,6 @@ jobs:
             swtpm \
             swtpm-tools \
             tpm2-tools \
-            policycoreutils \
             openssh-client \
             lvm2 \
             mdadm \
@@ -126,9 +122,6 @@ jobs:
           if ! ls /boot/vmlinuz-* >/dev/null 2>&1; then
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends linux-image-virtual
           fi
-          kver="$(basename "$(ls -1t /boot/vmlinuz-* | head -n1)" | sed 's/^vmlinuz-//')"
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zfsutils-linux "linux-modules-extra-$kver" || true
-          sudo depmod -a "$kver" || true
           sudo chmod a+r /boot/vmlinuz-*
 
       - name: Install Rust toolchain with musl target
@@ -156,9 +149,6 @@ jobs:
       - name: Run QEMU TPM2 auto-unlock boot tests
         run: ./tests/qemu-tpm2.sh
 
-      - name: Run QEMU SELinux relabeling boot tests
-        run: ./tests/qemu-selinux.sh
-
       - name: Run QEMU network & SSH unlock boot tests
         run: ./tests/qemu-ssh.sh
 
@@ -170,9 +160,6 @@ jobs:
 
       - name: Run QEMU mdraid boot tests
         run: ./tests/qemu-mdraid.sh
-
-      - name: Run QEMU ZFS boot tests
-        run: ./tests/qemu-zfs.sh
 
       - name: Run QEMU emergency shell boot tests
         run: ./tests/qemu-emergency-shell.sh

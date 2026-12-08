@@ -41,13 +41,6 @@ pub fn mount_virtual_filesystems() -> io::Result<()> {
         Some("mode=0755"),
     )?;
     mount_tolerant(
-        Some("devpts"),
-        "/dev/pts",
-        Some("devpts"),
-        (libc::MS_NOSUID | libc::MS_NOEXEC) as libc::c_ulong,
-        Some("gid=5,mode=0620"),
-    )?;
-    mount_tolerant(
         Some("tmpfs"),
         "/run",
         Some("tmpfs"),

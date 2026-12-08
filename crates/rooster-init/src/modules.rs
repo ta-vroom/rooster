@@ -597,7 +597,6 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         matched
     }
 
-    #[cfg(any(test, feature = "luks2", feature = "verity"))]
     pub fn load_by_modalias(&mut self, modalias: &str, logger: Option<&Logger>) {
         let matched = self.match_modalias_names(modalias);
         for mod_name in matched {

@@ -176,15 +176,40 @@ fn discard_padding<R: Read>(r: &mut R, len: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads all entries from an SVR4 portable `newc` (`070701`) CPIO stream until `TRAILER!!!`.
-pub fn read_cpio_entries<R: Read>(mut reader: R) -> io::Result<Vec<CpioEntry>> {
-    let mut entries = Vec::new();
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: usize,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read += n;
+        Ok(n)
+    }
+}
+
+/// Streams an SVR4 portable `newc` (`070701`) CPIO stream until `TRAILER!!!` or early stop.
+///
+/// For each non-trailer entry, invokes `on_entry(name, mode, filesize, payload_reader)`.
+/// Unread payload bytes are drained automatically before advancing to the next entry.
+/// Returning `Ok(false)` stops iteration immediately. Returns the number of CPIO bytes consumed.
+pub fn visit_cpio_entries<R, F>(reader: R, mut on_entry: F) -> io::Result<usize>
+where
+    R: Read,
+    F: FnMut(&str, u32, usize, &mut dyn Read) -> io::Result<bool>,
+{
+    let mut reader = CountingReader {
+        inner: reader,
+        bytes_read: 0,
+    };
     let mut header = [0u8; HEADER_LEN];
+    let mut entry_seen = false;
 
     loop {
         match reader.read_exact(&mut header) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !entries.is_empty() => break,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && entry_seen => break,
             Err(e) => return Err(e),
         }
 
@@ -217,19 +242,53 @@ pub fn read_cpio_entries<R: Read>(mut reader: R) -> io::Result<Vec<CpioEntry>> {
         let name = String::from_utf8(name_buf)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 cpio entry name"))?;
 
-        let mut data = vec![0u8; filesize];
-        if filesize > 0 {
-            reader.read_exact(&mut data)?;
-            discard_padding(&mut reader, filesize)?;
-        }
-
         if name == TRAILER_NAME {
+            if filesize > 0 {
+                let mut limited = (&mut reader).take(filesize as u64);
+                io::copy(&mut limited, &mut io::sink())?;
+                if limited.limit() > 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                discard_padding(&mut reader, filesize)?;
+            }
             break;
         }
 
-        entries.push(CpioEntry { name, mode, data });
+        entry_seen = true;
+        let mut limited = (&mut reader).take(filesize as u64);
+        let keep_going = on_entry(&name, mode, filesize, &mut limited)?;
+        if !keep_going {
+            break;
+        }
+        if limited.limit() > 0 {
+            io::copy(&mut limited, &mut io::sink())?;
+            if limited.limit() > 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+        }
+        if filesize > 0 {
+            discard_padding(&mut reader, filesize)?;
+        }
     }
 
+    Ok(reader.bytes_read)
+}
+
+/// Reads all entries from an SVR4 portable `newc` (`070701`) CPIO stream until `TRAILER!!!`.
+pub fn read_cpio_entries<R: Read>(reader: R) -> io::Result<Vec<CpioEntry>> {
+    let mut entries = Vec::new();
+    visit_cpio_entries(reader, |name, mode, filesize, payload| {
+        let mut data = Vec::with_capacity(filesize);
+        if filesize > 0 {
+            payload.read_to_end(&mut data)?;
+        }
+        entries.push(CpioEntry {
+            name: name.to_string(),
+            mode,
+            data,
+        });
+        Ok(true)
+    })?;
     Ok(entries)
 }
 
@@ -278,5 +337,30 @@ mod tests {
         let mut writer = CpioWriter::new(&mut buf);
         assert!(writer.add_dir("/", 0o755).is_err());
         assert!(writer.add_file("", 0o644, b"").is_err());
+    }
+
+    #[test]
+    fn visit_cpio_entries_skips_unwanted_payloads_and_stops_early() {
+        let mut buf = Vec::new();
+        let mut writer = CpioWriter::new(&mut buf);
+        writer.add_file("first", 0o644, b"skip_me_12345").unwrap();
+        writer.add_file("second", 0o644, b"read_me!").unwrap();
+        writer.add_file("third", 0o644, b"never_visited").unwrap();
+        writer.finish().unwrap();
+
+        let mut visited = Vec::new();
+        let mut found = Vec::new();
+        visit_cpio_entries(buf.as_slice(), |name, _mode, _size, payload| {
+            visited.push(name.to_string());
+            if name == "second" {
+                payload.read_to_end(&mut found)?;
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .unwrap();
+
+        assert_eq!(visited, vec!["first", "second"]);
+        assert_eq!(found, b"read_me!");
     }
 }

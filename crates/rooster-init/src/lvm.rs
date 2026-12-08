@@ -8,8 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 const LVM_INITIAL_CRC: u32 = 0xf597_a6cf;
 const MDA_MAGIC: &[u8; 16] = b" LVM2 x[5A%r0N*>";
@@ -631,16 +630,6 @@ fn should_activate_lv(vg_name: &str, lv_name: &str, params: &BootParams) -> bool
         .any(|spec| spec == &slash || spec == &dm_name)
 }
 
-fn find_lvm_binary() -> Option<&'static Path> {
-    for p in ["/sbin/lvm", "/usr/sbin/lvm"] {
-        let path = Path::new(p);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
-}
-
 pub fn assemble_lvm(
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
@@ -708,7 +697,6 @@ pub fn assemble_lvm(
     }
 
     let mut activated = 0usize;
-    let mut need_lvm_fallback = false;
 
     for vg in vgs.values() {
         for lv in &vg.logical_volumes {
@@ -725,9 +713,8 @@ pub fn assemble_lvm(
                 Ok(t) => t,
                 Err(reason) => {
                     if reason.starts_with("unsupported_segment:") {
-                        need_lvm_fallback = true;
-                        logger.debug(&format!(
-                            "LVM LV {}/{} uses {reason}; deferring to lvm CLI if present",
+                        logger.warn(&format!(
+                            "skipping LVM LV {}/{}: {reason} (only linear and striped segments are supported)",
                             vg.name, lv.name
                         ));
                     } else {
@@ -767,24 +754,6 @@ pub fn assemble_lvm(
                         vg.name, lv.name
                     ));
                 }
-            }
-        }
-    }
-
-    if need_lvm_fallback && let Some(lvm_bin) = find_lvm_binary() {
-        logger.info("invoking lvm vgchange fallback for non-linear LV segments");
-        match Command::new(lvm_bin)
-            .args(["vgchange", "-ay", "--ignorelockingfailure"])
-            .status()
-        {
-            Ok(status) if status.success() => {
-                activated += 1;
-            }
-            Ok(status) => {
-                logger.warn(&format!("lvm vgchange exited with {status}"));
-            }
-            Err(e) => {
-                logger.warn(&format!("failed to invoke lvm vgchange: {e}"));
             }
         }
     }

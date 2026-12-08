@@ -9,7 +9,7 @@ name = "rooster-init"
 path = "src/main.rs"
 
 [features]
-default = ["luks2", "argon2-parallel", "tpm2", "fido2", "clevis", "net", "ssh", "verity", "selinux", "lvm", "mdraid", "zfs"]
+default = ["luks2", "argon2-parallel", "tpm2", "fido2", "clevis", "net", "ssh", "verity", "lvm", "mdraid"]
 luks2 = [
     "dep:serde",
     "dep:argon2",
@@ -23,15 +23,25 @@ luks2 = [
 ]
 argon2-parallel = ["luks2", "argon2/parallel"]
 tpm2 = ["luks2"]
-fido2 = ["luks2"]
-clevis = ["net", "luks2"]
+fido2 = ["luks2", "dep:p256"]
+clevis = ["net", "luks2", "dep:p256", "dep:aes-gcm"]
 net = []
-ssh = ["net", "dep:sha2", "dep:hmac", "dep:aes", "dep:base64", "dep:zeroize"]
+ssh = [
+    "net",
+    "dep:sha2",
+    "dep:hmac",
+    "dep:aes",
+    "dep:base64",
+    "dep:zeroize",
+    "dep:p256",
+    "dep:p384",
+    "dep:ed25519-dalek",
+    "dep:x25519-dalek",
+    "dep:ml-kem",
+]
 verity = ["dep:base64"]
-selinux = []
 lvm = []
 mdraid = []
-zfs = []
 
 [dependencies]
 rooster-common.workspace = true
@@ -43,6 +53,12 @@ pbkdf2 = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
+p256 = { workspace = true, optional = true }
+p384 = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+ml-kem = { workspace = true, optional = true }
 xts-mode = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }

@@ -5,8 +5,8 @@
 
 use crate::luks2::{ClevisToken, sha1_digest};
 use crate::p256::{self, SecretKey};
-use aes::cipher::{BlockCipherEncrypt, KeyInit};
-use aes::{Aes128, Aes256, Block};
+use aes_gcm::aead::{AeadInPlace, Nonce, Tag};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
@@ -18,99 +18,7 @@ use zeroize::Zeroizing;
 const TANG_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-enum AesGcmCipher {
-    K128(Aes128),
-    K256(Aes256),
-}
-
-impl AesGcmCipher {
-    fn new(key: &[u8]) -> io::Result<Self> {
-        match key.len() {
-            16 => Ok(Self::K128(Aes128::new_from_slice(key).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
-            })?)),
-            32 => Ok(Self::K256(Aes256::new_from_slice(key).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
-            })?)),
-            other => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("unsupported AES-GCM key length: {other} bytes"),
-            )),
-        }
-    }
-
-    fn encrypt_block(&self, data: [u8; 16]) -> [u8; 16] {
-        let mut blk = Block::from(data);
-        match self {
-            Self::K128(c) => c.encrypt_block(&mut blk),
-            Self::K256(c) => c.encrypt_block(&mut blk),
-        }
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&blk);
-        out
-    }
-}
-
-/// Multiplication in GF(2^128) using NIST SP 800-38D bit ordering.
-fn gf128_mul(x: u128, y: u128) -> u128 {
-    let mut z = 0u128;
-    let mut v = y;
-    for i in 0..128 {
-        if (x >> (127 - i)) & 1 != 0 {
-            z ^= v;
-        }
-        let lsb = v & 1;
-        v >>= 1;
-        if lsb != 0 {
-            v ^= 0xe100_0000_0000_0000_0000_0000_0000_0000u128;
-        }
-    }
-    z
-}
-
-fn ghash_update(h: u128, state: &mut u128, block: &[u8; 16]) {
-    let x = u128::from_be_bytes(*block);
-    *state = gf128_mul(*state ^ x, h);
-}
-
-fn ghash(h_bytes: [u8; 16], aad: &[u8], ct: &[u8]) -> [u8; 16] {
-    let h = u128::from_be_bytes(h_bytes);
-    let mut state = 0u128;
-
-    for chunk in aad.chunks(16) {
-        let mut block = [0u8; 16];
-        block[..chunk.len()].copy_from_slice(chunk);
-        ghash_update(h, &mut state, &block);
-    }
-
-    for chunk in ct.chunks(16) {
-        let mut block = [0u8; 16];
-        block[..chunk.len()].copy_from_slice(chunk);
-        ghash_update(h, &mut state, &block);
-    }
-
-    let mut len_block = [0u8; 16];
-    let aad_bits = (aad.len() as u64).saturating_mul(8);
-    let ct_bits = (ct.len() as u64).saturating_mul(8);
-    len_block[0..8].copy_from_slice(&aad_bits.to_be_bytes());
-    len_block[8..16].copy_from_slice(&ct_bits.to_be_bytes());
-    ghash_update(h, &mut state, &len_block);
-
-    state.to_be_bytes()
-}
-
-/// Pure-Rust AES-128-GCM / AES-256-GCM authenticated decryption (96-bit IV, 128-bit tag).
+/// AES-128-GCM / AES-256-GCM authenticated decryption (96-bit IV, 128-bit tag) backed by `aes-gcm`.
 pub fn aes_gcm_decrypt(
     key: &[u8],
     iv: &[u8],
@@ -137,78 +45,57 @@ pub fn aes_gcm_decrypt(
         ));
     }
 
-    let cipher = AesGcmCipher::new(key)?;
-    let h = cipher.encrypt_block([0u8; 16]);
+    let iv_arr: [u8; 12] = iv.try_into().unwrap();
+    let tag_arr: [u8; 16] = tag.try_into().unwrap();
+    let nonce: Nonce<Aes128Gcm> = iv_arr.into();
+    let tag: Tag<Aes128Gcm> = tag_arr.into();
+    let mut plaintext = Zeroizing::new(ciphertext.to_vec());
 
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(iv);
-    j0[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let res = match key.len() {
+        16 => {
+            let cipher = Aes128Gcm::new_from_slice(key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            cipher.decrypt_in_place_detached(&nonce, aad, &mut plaintext, &tag)
+        }
+        32 => {
+            let cipher = Aes256Gcm::new_from_slice(key)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            cipher.decrypt_in_place_detached(&nonce, aad, &mut plaintext, &tag)
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported AES-GCM key length: {other} bytes"),
+            ));
+        }
+    };
 
-    let s = ghash(h, aad, ciphertext);
-    let ej0 = cipher.encrypt_block(j0);
-    let mut computed_tag = [0u8; 16];
-    for i in 0..16 {
-        computed_tag[i] = s[i] ^ ej0[i];
-    }
-
-    if !ct_eq(&computed_tag, tag) {
-        return Err(io::Error::new(
+    res.map_err(|_| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             "AES-GCM authentication tag mismatch",
-        ));
-    }
-
-    let mut plaintext = Zeroizing::new(vec![0u8; ciphertext.len()]);
-    let mut counter = 2u32;
-    for (pt_chunk, ct_chunk) in plaintext.chunks_mut(16).zip(ciphertext.chunks(16)) {
-        let mut ctr_block = [0u8; 16];
-        ctr_block[..12].copy_from_slice(iv);
-        ctr_block[12..16].copy_from_slice(&counter.to_be_bytes());
-        let keystream = cipher.encrypt_block(ctr_block);
-        for (dst, (&c, &k)) in pt_chunk
-            .iter_mut()
-            .zip(ct_chunk.iter().zip(keystream.iter()))
-        {
-            *dst = c ^ k;
-        }
-        counter = counter.wrapping_add(1);
-    }
-
+        )
+    })?;
     Ok(plaintext)
 }
 
 #[cfg(test)]
 fn aes_gcm_encrypt(key: &[u8], iv: &[u8], aad: &[u8], plaintext: &[u8]) -> (Vec<u8>, [u8; 16]) {
-    let cipher = AesGcmCipher::new(key).unwrap();
-    let h = cipher.encrypt_block([0u8; 16]);
-
-    let mut j0 = [0u8; 16];
-    j0[..12].copy_from_slice(iv);
-    j0[12..16].copy_from_slice(&1u32.to_be_bytes());
-
-    let mut ct = vec![0u8; plaintext.len()];
-    let mut counter = 2u32;
-    for (ct_chunk, pt_chunk) in ct.chunks_mut(16).zip(plaintext.chunks(16)) {
-        let mut ctr_block = [0u8; 16];
-        ctr_block[..12].copy_from_slice(iv);
-        ctr_block[12..16].copy_from_slice(&counter.to_be_bytes());
-        let keystream = cipher.encrypt_block(ctr_block);
-        for (dst, (&p, &k)) in ct_chunk
-            .iter_mut()
-            .zip(pt_chunk.iter().zip(keystream.iter()))
-        {
-            *dst = p ^ k;
-        }
-        counter = counter.wrapping_add(1);
-    }
-
-    let s = ghash(h, aad, &ct);
-    let ej0 = cipher.encrypt_block(j0);
-    let mut tag = [0u8; 16];
-    for i in 0..16 {
-        tag[i] = s[i] ^ ej0[i];
-    }
-    (ct, tag)
+    let iv_arr: [u8; 12] = iv.try_into().unwrap();
+    let nonce: Nonce<Aes128Gcm> = iv_arr.into();
+    let mut ct = plaintext.to_vec();
+    let tag = match key.len() {
+        16 => Aes128Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt_in_place_detached(&nonce, aad, &mut ct)
+            .unwrap(),
+        32 => Aes256Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt_in_place_detached(&nonce, aad, &mut ct)
+            .unwrap(),
+        other => panic!("unsupported AES-GCM key length: {other}"),
+    };
+    (ct, tag.into())
 }
 
 fn decode_b64url_32(s: &str, label: &str) -> io::Result<[u8; 32]> {
