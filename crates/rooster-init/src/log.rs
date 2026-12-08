@@ -61,3 +61,14 @@ impl Logger {
         let _ = std::io::stderr().write_all(format!("rooster: {msg}\n").as_bytes());
     }
 }
+
+macro_rules! debug_log {
+    ($logger:expr, $($arg:tt)*) => {{
+        let logger: &$crate::log::Logger = $logger;
+        if logger.is_debug() {
+            logger.debug(&format!($($arg)*));
+        }
+    }};
+}
+
+pub(crate) use debug_log;

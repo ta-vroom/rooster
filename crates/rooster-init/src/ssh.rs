@@ -639,40 +639,70 @@ impl AesCtrState {
         }
     }
 
-    fn apply_keystream(&mut self, data: &mut [u8]) {
-        for byte in data.iter_mut() {
-            match self {
-                AesCtrState::Aes128 {
-                    cipher,
-                    counter,
-                    keystream,
-                    used,
-                } => {
-                    if *used >= 16 {
-                        *keystream = *counter;
-                        cipher.encrypt_block(keystream.into());
-                        Self::increment_counter(counter);
-                        *used = 0;
-                    }
-                    *byte ^= keystream[*used];
-                    *used += 1;
-                }
-                AesCtrState::Aes256 {
-                    cipher,
-                    counter,
-                    keystream,
-                    used,
-                } => {
-                    if *used >= 16 {
-                        *keystream = *counter;
-                        cipher.encrypt_block(keystream.into());
-                        Self::increment_counter(counter);
-                        *used = 0;
-                    }
-                    *byte ^= keystream[*used];
-                    *used += 1;
-                }
+    fn apply_ctr(
+        mut encrypt_block: impl FnMut(&mut [u8; 16]),
+        counter: &mut [u8; 16],
+        keystream: &mut [u8; 16],
+        used: &mut usize,
+        mut data: &mut [u8],
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        if *used < 16 {
+            let take = data.len().min(16 - *used);
+            for (b, &ks) in data[..take].iter_mut().zip(&keystream[*used..*used + take]) {
+                *b ^= ks;
             }
+            *used += take;
+            data = &mut data[take..];
+        }
+        let (chunks, rem) = data.as_chunks_mut::<16>();
+        for block in chunks {
+            *keystream = *counter;
+            encrypt_block(keystream);
+            Self::increment_counter(counter);
+            for (b, &ks) in block.iter_mut().zip(keystream.iter()) {
+                *b ^= ks;
+            }
+        }
+        if !rem.is_empty() {
+            *keystream = *counter;
+            encrypt_block(keystream);
+            Self::increment_counter(counter);
+            for (b, &ks) in rem.iter_mut().zip(keystream.iter()) {
+                *b ^= ks;
+            }
+            *used = rem.len();
+        }
+    }
+
+    fn apply_keystream(&mut self, data: &mut [u8]) {
+        match self {
+            AesCtrState::Aes128 {
+                cipher,
+                counter,
+                keystream,
+                used,
+            } => Self::apply_ctr(
+                |ks| cipher.encrypt_block(ks.into()),
+                counter,
+                keystream,
+                used,
+                data,
+            ),
+            AesCtrState::Aes256 {
+                cipher,
+                counter,
+                keystream,
+                used,
+            } => Self::apply_ctr(
+                |ks| cipher.encrypt_block(ks.into()),
+                counter,
+                keystream,
+                used,
+                data,
+            ),
         }
     }
 }
@@ -936,66 +966,66 @@ impl SshTransport {
 
         let pkt_len = (1 + payload.len() + pad_len) as u32;
         let len_bytes = pkt_len.to_be_bytes();
+        let mac_len = if self.send_crypto.is_some() { 32 } else { 0 };
 
-        let mut plain_body = Vec::with_capacity(pkt_len as usize);
-        plain_body.push(pad_len as u8);
-        plain_body.extend_from_slice(payload);
+        let mut wire = Vec::with_capacity(4 + pkt_len as usize + mac_len);
+        wire.extend_from_slice(&len_bytes);
+        wire.push(pad_len as u8);
+        wire.extend_from_slice(payload);
         // Zero padding is fine when encrypted; random/deterministic non-sensitive padding
-        plain_body.resize(pkt_len as usize, 0);
+        wire.resize(4 + pkt_len as usize, 0);
 
-        match &mut self.send_crypto {
-            None => {
-                self.stream.write_all(&len_bytes)?;
-                self.stream.write_all(&plain_body)?;
-                self.stream.flush()
-            }
-            Some(crypto) => {
-                if crypto.etm {
-                    crypto.cipher.apply_keystream(&mut plain_body);
-                    let mac_tag = crypto.compute_mac(seq, &[&len_bytes, &plain_body]);
-                    self.stream.write_all(&len_bytes)?;
-                    self.stream.write_all(&plain_body)?;
-                    self.stream.write_all(&mac_tag)?;
-                    self.stream.flush()
-                } else {
-                    let mac_tag = crypto.compute_mac(seq, &[&len_bytes, &plain_body]);
-                    let mut wire = Vec::with_capacity(4 + plain_body.len());
-                    wire.extend_from_slice(&len_bytes);
-                    wire.extend_from_slice(&plain_body);
-                    crypto.cipher.apply_keystream(&mut wire);
-                    self.stream.write_all(&wire)?;
-                    self.stream.write_all(&mac_tag)?;
-                    self.stream.flush()
-                }
-            }
+        if let Some(crypto) = &mut self.send_crypto {
+            let mac_tag = if crypto.etm {
+                crypto.cipher.apply_keystream(&mut wire[4..]);
+                crypto.compute_mac(seq, &[&wire[..4], &wire[4..]])
+            } else {
+                let tag = crypto.compute_mac(seq, &[&wire[..4], &wire[4..]]);
+                crypto.cipher.apply_keystream(&mut wire);
+                tag
+            };
+            wire.extend_from_slice(&mac_tag);
         }
+
+        self.stream.write_all(&wire)
     }
 }
 
 fn read_banner(stream: &mut TcpStream) -> io::Result<String> {
     let mut line = Vec::with_capacity(128);
-    let mut byte = [0u8; 1];
+    let mut peek_buf = [0u8; 256];
+    let mut consume_buf = [0u8; 256];
     loop {
         line.clear();
         loop {
-            match stream.read(&mut byte) {
+            match stream.peek(&mut peek_buf) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "EOF waiting for SSH client banner",
                     ));
                 }
-                Ok(_) => {
-                    if byte[0] == b'\n' {
+                Ok(n) => {
+                    let avail = &peek_buf[..n];
+                    if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+                        if line.len() + nl_pos > 255 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "SSH banner too long",
+                            ));
+                        }
+                        line.extend_from_slice(&avail[..nl_pos]);
+                        stream.read_exact(&mut consume_buf[..nl_pos + 1])?;
                         break;
                     }
-                    if line.len() > 255 {
+                    if line.len() + n > 255 {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "SSH banner too long",
                         ));
                     }
-                    line.push(byte[0]);
+                    line.extend_from_slice(avail);
+                    stream.read_exact(&mut consume_buf[..n])?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),

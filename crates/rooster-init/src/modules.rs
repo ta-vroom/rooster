@@ -1,6 +1,6 @@
-use crate::log::Logger;
+use crate::log::{Logger, debug_log};
 use crate::syscall;
-use rooster_common::kmod::{glob_match, normalize_mod_name};
+use rooster_common::kmod::{glob_match, normalize_mod_name, normalize_mod_name_cow};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
@@ -175,7 +175,7 @@ struct DepsSnapshot {
     modules_dir: PathBuf,
     deps: Arc<DepIndex>,
     softdeps: Arc<SoftDepIndex>,
-    builtins: HashSet<String>,
+    builtins: Arc<HashSet<String>>,
     blacklist: HashSet<String>,
     module_params: HashMap<String, Vec<String>>,
 }
@@ -194,22 +194,23 @@ fn load_module_coordinated<B: ModuleBackend>(
     visiting: &mut HashSet<String>,
     logger: Option<&Logger>,
 ) -> io::Result<()> {
-    let norm = normalize_mod_name(name);
-    if norm.is_empty() || builtins.contains(&norm) || blacklist.contains(&norm) {
+    let norm = normalize_mod_name_cow(name);
+    let norm_ref = norm.as_ref();
+    if norm_ref.is_empty() || builtins.contains(norm_ref) || blacklist.contains(norm_ref) {
         return Ok(());
     }
-    if visiting.contains(&norm) {
+    if visiting.contains(norm_ref) {
         return Ok(());
     }
 
     {
         let mut guard = coord.status.lock().unwrap();
         loop {
-            match guard.get(&norm).copied() {
+            match guard.get(norm_ref).copied() {
                 Some(LoadStatus::Loaded) => return Ok(()),
                 Some(LoadStatus::Failed) => {
                     return Err(io::Error::other(format!(
-                        "module '{norm}' previously failed"
+                        "module '{norm_ref}' previously failed"
                     )));
                 }
                 Some(LoadStatus::Loading) => {
@@ -220,16 +221,17 @@ fn load_module_coordinated<B: ModuleBackend>(
         }
     }
 
-    let Some((path_range, dep_ranges)) = deps.entries.get(&norm) else {
+    let Some((path_range, dep_ranges)) = deps.entries.get(norm_ref) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("module '{norm}' not found in modules.dep"),
+            format!("module '{norm_ref}' not found in modules.dep"),
         ));
     };
 
-    visiting.insert(norm.clone());
+    let norm_owned = norm.into_owned();
+    visiting.insert(norm_owned.clone());
 
-    if let Some((pre_ranges, _)) = softdeps.entries.get(&norm) {
+    if let Some((pre_ranges, _)) = softdeps.entries.get(&norm_owned) {
         for pre_range in pre_ranges {
             let pre = &softdeps.source[pre_range.clone()];
             if let Err(e) = load_module_coordinated(
@@ -246,7 +248,7 @@ fn load_module_coordinated<B: ModuleBackend>(
                 logger,
             ) && let Some(l) = logger
             {
-                l.debug(&format!("softdep pre '{pre}' for '{norm}' skipped: {e}"));
+                debug_log!(l, "softdep pre '{pre}' for '{norm_owned}' skipped: {e}");
             }
         }
     }
@@ -266,7 +268,7 @@ fn load_module_coordinated<B: ModuleBackend>(
             visiting,
             logger,
         ) {
-            visiting.remove(&norm);
+            visiting.remove(&norm_owned);
             return Err(e);
         }
     }
@@ -274,18 +276,18 @@ fn load_module_coordinated<B: ModuleBackend>(
     let should_load = {
         let mut guard = coord.status.lock().unwrap();
         loop {
-            match guard.get(&norm).copied() {
+            match guard.get(&norm_owned).copied() {
                 Some(LoadStatus::Loaded) => break Ok(false),
                 Some(LoadStatus::Failed) => {
                     break Err(io::Error::other(format!(
-                        "module '{norm}' previously failed"
+                        "module '{norm_owned}' previously failed"
                     )));
                 }
                 Some(LoadStatus::Loading) => {
                     guard = coord.cv.wait(guard).unwrap();
                 }
                 None => {
-                    guard.insert(norm.clone(), LoadStatus::Loading);
+                    guard.insert(norm_owned.clone(), LoadStatus::Loading);
                     break Ok(true);
                 }
             }
@@ -294,32 +296,32 @@ fn load_module_coordinated<B: ModuleBackend>(
 
     match should_load {
         Ok(false) => {
-            visiting.remove(&norm);
+            visiting.remove(&norm_owned);
             return Ok(());
         }
         Err(e) => {
-            visiting.remove(&norm);
+            visiting.remove(&norm_owned);
             return Err(e);
         }
         Ok(true) => {}
     }
 
     let params = module_params
-        .get(&norm)
+        .get(&norm_owned)
         .map(|v| v.join(" "))
         .unwrap_or_default();
     let ko_path = modules_dir.join(&deps.source[path_range.clone()]);
     let res = backend.load_file(&ko_path, &params);
-    visiting.remove(&norm);
+    visiting.remove(&norm_owned);
 
     {
         let mut guard = coord.status.lock().unwrap();
         match &res {
             Ok(()) => {
-                guard.insert(norm.clone(), LoadStatus::Loaded);
+                guard.insert(norm_owned.clone(), LoadStatus::Loaded);
             }
             Err(_) => {
-                guard.insert(norm.clone(), LoadStatus::Failed);
+                guard.insert(norm_owned.clone(), LoadStatus::Failed);
             }
         }
         coord.cv.notify_all();
@@ -328,7 +330,7 @@ fn load_module_coordinated<B: ModuleBackend>(
     match res {
         Ok(()) => {
             if let Some(l) = logger {
-                l.debug(&format!("loaded module {norm}"));
+                debug_log!(l, "loaded module {norm_owned}");
             }
         }
         Err(e) => {
@@ -339,7 +341,7 @@ fn load_module_coordinated<B: ModuleBackend>(
         }
     }
 
-    if let Some((_, post_ranges)) = softdeps.entries.get(&norm) {
+    if let Some((_, post_ranges)) = softdeps.entries.get(&norm_owned) {
         for post_range in post_ranges {
             let post = &softdeps.source[post_range.clone()];
             if let Err(e) = load_module_coordinated(
@@ -356,7 +358,7 @@ fn load_module_coordinated<B: ModuleBackend>(
                 logger,
             ) && let Some(l) = logger
             {
-                l.debug(&format!("softdep post '{post}' for '{norm}' skipped: {e}"));
+                debug_log!(l, "softdep post '{post}' for '{norm_owned}' skipped: {e}");
             }
         }
     }
@@ -376,7 +378,7 @@ pub struct ModuleLoader<B: ModuleBackend> {
     seen_modaliases: HashSet<String>,
     builtins_loaded: bool,
     raw_builtins: Vec<String>,
-    builtins: HashSet<String>,
+    builtins: Arc<HashSet<String>>,
     blacklist: HashSet<String>,
     module_params: HashMap<String, Vec<String>>,
     coord: Arc<LoadCoordinator>,
@@ -390,8 +392,9 @@ fn has_glob_meta(s: &str) -> bool {
 
 fn sub_prefix_len_for_bus(bus: &str) -> usize {
     match bus {
-        "pci" => 13, // "pci:v0000XXXX"
-        "usb" => 9,  // "usb:vXXXX"
+        "pci" => 22, // "pci:v0000XXXXd0000YYYY"
+        "usb" => 14, // "usb:vXXXXpYYYY"
+        "hid" => 9,  // "hid:bXXXX"
         _ => 0,
     }
 }
@@ -426,22 +429,30 @@ fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
         if let Some((prefix, _)) = pattern.split_once(':')
             && !has_glob_meta(prefix)
         {
-            let bucket = by_prefix
-                .entry(prefix.to_string())
-                .or_insert_with(|| PrefixBucket {
-                    sub_len: sub_prefix_len_for_bus(prefix),
-                    by_sub: HashMap::new(),
-                    rest: Vec::new(),
-                });
+            let bucket = if let Some(existing) = by_prefix.get_mut(prefix) {
+                existing
+            } else {
+                by_prefix.insert(
+                    prefix.to_string(),
+                    PrefixBucket {
+                        sub_len: sub_prefix_len_for_bus(prefix),
+                        by_sub: HashMap::new(),
+                        rest: Vec::new(),
+                    },
+                );
+                by_prefix.get_mut(prefix).unwrap()
+            };
             if bucket.sub_len > 0
                 && lit_len >= bucket.sub_len
                 && let Some(sub) = pattern.get(..bucket.sub_len)
             {
-                bucket
-                    .by_sub
-                    .entry(sub.to_string())
-                    .or_default()
-                    .push((pat_range, lit_len, mod_range));
+                if let Some(entries) = bucket.by_sub.get_mut(sub) {
+                    entries.push((pat_range, lit_len, mod_range));
+                } else {
+                    bucket
+                        .by_sub
+                        .insert(sub.to_string(), vec![(pat_range, lit_len, mod_range)]);
+                }
             } else {
                 bucket.rest.push((pat_range, lit_len, mod_range));
             }
@@ -473,7 +484,7 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             seen_modaliases: HashSet::new(),
             builtins_loaded: false,
             raw_builtins: builtins.into_iter().collect(),
-            builtins: HashSet::new(),
+            builtins: Arc::new(HashSet::new()),
             blacklist,
             module_params,
             coord: Arc::new(LoadCoordinator::new()),
@@ -487,7 +498,7 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             return;
         }
         self.builtins_loaded = true;
-        self.builtins = self
+        let mut builtins: HashSet<String> = self
             .raw_builtins
             .drain(..)
             .map(|s| normalize_mod_name(&s))
@@ -496,10 +507,11 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             for line in content.lines() {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    self.builtins.insert(normalize_mod_name(trimmed));
+                    builtins.insert(normalize_mod_name(trimmed));
                 }
             }
         }
+        self.builtins = Arc::new(builtins);
     }
 
     fn ensure_deps_loaded(&mut self) {
@@ -532,20 +544,28 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         }
     }
 
+    pub fn alias_bus_prefixes(&mut self) -> Option<HashSet<String>> {
+        self.ensure_aliases_loaded();
+        if !self.wildcard_aliases.is_empty() {
+            return None;
+        }
+        Some(self.aliases_by_prefix.keys().cloned().collect())
+    }
+
     pub fn load_module(&mut self, name: &str, logger: Option<&Logger>) -> io::Result<()> {
-        let norm = normalize_mod_name(name);
+        let norm = normalize_mod_name_cow(name);
         if norm.is_empty() {
             return Ok(());
         }
         self.ensure_builtins_loaded();
-        if self.builtins.contains(&norm) || self.blacklist.contains(&norm) {
+        if self.builtins.contains(norm.as_ref()) || self.blacklist.contains(norm.as_ref()) {
             return Ok(());
         }
 
         self.ensure_deps_loaded();
         let mut visiting = HashSet::new();
         load_module_coordinated(
-            &norm,
+            norm.as_ref(),
             &self.modules_dir,
             &self.deps,
             &self.softdeps,
@@ -603,7 +623,7 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             if let Err(e) = self.load_module(&mod_name, logger)
                 && let Some(l) = logger
             {
-                l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
+                debug_log!(l, "modalias '{modalias}' -> '{mod_name}': {e}");
             }
         }
     }
@@ -620,7 +640,7 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
             modules_dir: self.modules_dir.clone(),
             deps: Arc::clone(&self.deps),
             softdeps: Arc::clone(&self.softdeps),
-            builtins: self.builtins.clone(),
+            builtins: Arc::clone(&self.builtins),
             blacklist: self.blacklist.clone(),
             module_params: self.module_params.clone(),
         });
@@ -665,13 +685,42 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
                         log_ref,
                     ) && let Some(l) = log_ref
                     {
-                        l.debug(&format!("modalias '{modalias}' -> '{mod_name}': {e}"));
+                        debug_log!(l, "modalias '{modalias}' -> '{mod_name}': {e}");
                     }
                     coord_w.end_task();
                 }
             });
         }
         self.worker_tx.insert(tx)
+    }
+
+    pub fn preload_module_async(&mut self, name: &str, logger: Option<&Logger>) {
+        self.ensure_builtins_loaded();
+        let norm = normalize_mod_name_cow(name);
+        if norm.is_empty()
+            || self.builtins.contains(norm.as_ref())
+            || self.blacklist.contains(norm.as_ref())
+        {
+            return;
+        }
+        let already_handled = {
+            let guard = self.coord.status.lock().unwrap();
+            matches!(
+                guard.get(norm.as_ref()),
+                Some(LoadStatus::Loaded | LoadStatus::Loading | LoadStatus::Failed)
+            )
+        };
+        if already_handled {
+            return;
+        }
+        let norm_owned = norm.into_owned();
+        let debug = logger.is_some_and(Logger::is_debug);
+        let modalias_tag = format!("preload:{norm_owned}");
+        let tx = self.ensure_worker_pool().clone();
+        self.coord.begin_task();
+        if tx.send((norm_owned, modalias_tag, debug)).is_err() {
+            self.coord.end_task();
+        }
     }
 
     pub fn load_by_modalias_async(&mut self, modalias: &str, logger: Option<&Logger>) {
@@ -686,15 +735,19 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
         {
             let guard = self.coord.status.lock().unwrap();
             for mod_name in matched {
-                let norm = normalize_mod_name(&mod_name);
-                if norm.is_empty()
-                    || self.builtins.contains(&norm)
-                    || self.blacklist.contains(&norm)
-                    || matches!(guard.get(&norm), Some(LoadStatus::Loaded))
+                let norm = normalize_mod_name_cow(&mod_name);
+                let norm_ref = norm.as_ref();
+                if norm_ref.is_empty()
+                    || self.builtins.contains(norm_ref)
+                    || self.blacklist.contains(norm_ref)
+                    || matches!(
+                        guard.get(norm_ref),
+                        Some(LoadStatus::Loaded | LoadStatus::Loading | LoadStatus::Failed)
+                    )
                 {
                     continue;
                 }
-                pending.push(norm);
+                pending.push(norm.into_owned());
             }
         }
         if pending.is_empty() {

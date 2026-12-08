@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,9 +13,9 @@ pub struct SoftDep {
     pub post: Vec<String>,
 }
 
-/// Normalizes a kernel module name or filename:
+/// Normalizes a kernel module name or filename without allocating when already normalized:
 /// strips directory prefix, strips `.ko`/`.ko.zst`/`.ko.gz`/`.ko.xz`, replaces `-` with `_`.
-pub fn normalize_mod_name(name: &str) -> String {
+pub fn normalize_mod_name_cow(name: &str) -> Cow<'_, str> {
     let base = name.rsplit('/').next().unwrap_or(name);
     let stripped = base
         .strip_suffix(".ko.zst")
@@ -22,7 +23,17 @@ pub fn normalize_mod_name(name: &str) -> String {
         .or_else(|| base.strip_suffix(".ko.xz"))
         .or_else(|| base.strip_suffix(".ko"))
         .unwrap_or(base);
-    stripped.replace('-', "_")
+    if stripped.contains('-') {
+        Cow::Owned(stripped.replace('-', "_"))
+    } else {
+        Cow::Borrowed(stripped)
+    }
+}
+
+/// Normalizes a kernel module name or filename:
+/// strips directory prefix, strips `.ko`/`.ko.zst`/`.ko.gz`/`.ko.xz`, replaces `-` with `_`.
+pub fn normalize_mod_name(name: &str) -> String {
+    normalize_mod_name_cow(name).into_owned()
 }
 
 /// Normalizes a module path inside `modules.dep` to end with `.ko` (stripping `.gz`/`.zst`/`.xz`).
