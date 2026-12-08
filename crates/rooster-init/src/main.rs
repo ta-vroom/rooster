@@ -262,8 +262,10 @@ impl StorageScanCache {
                 self.non_md.insert(dev.to_string());
             }
         }
+        #[cfg(not(feature = "mdraid"))]
+        let _ = probe_opts;
         #[cfg(not(any(feature = "mdraid", feature = "lvm")))]
-        let _ = (dev, fs_type, probe_opts);
+        let _ = (dev, fs_type);
     }
 }
 

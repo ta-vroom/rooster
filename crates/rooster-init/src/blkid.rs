@@ -981,7 +981,7 @@ pub(crate) fn block_dev_size_bytes(dev_name: &str) -> Option<u64> {
     sectors.checked_mul(512)
 }
 
-#[cfg_attr(not(any(feature = "lvm", feature = "mdraid")), allow(dead_code))]
+#[cfg(feature = "lvm")]
 pub(crate) fn is_zero_size_block_dev(dev_name: &str) -> bool {
     block_dev_size_bytes(dev_name) == Some(0)
 }
