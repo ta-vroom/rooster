@@ -9,7 +9,6 @@ pub enum RootSpec {
     Label(String),
     PartLabel(String),
     MajorMinor(u32, u32),
-    Zfs(String),
     GptAuto,
 }
 
@@ -101,8 +100,6 @@ pub struct BootParams {
     pub luks_tpm2: bool,
     pub luks_fido2: bool,
     pub luks_clevis: bool,
-    pub selinux: bool,
-    pub selinux_relabel: Option<bool>,
     pub ip: Option<IpConfig>,
     pub neednet: bool,
     pub ssh_enabled: Option<bool>,
@@ -113,8 +110,6 @@ pub struct BootParams {
     pub lvm_lvs: Vec<String>,
     pub md_enabled: bool,
     pub md_uuids: Vec<String>,
-    pub zfs_enabled: bool,
-    pub zfs_force: bool,
     pub gpt_auto: bool,
     pub resume: Option<RootSpec>,
     pub resume_offset: Option<u64>,
@@ -138,8 +133,6 @@ impl Default for BootParams {
             luks_tpm2: true,
             luks_fido2: true,
             luks_clevis: true,
-            selinux: true,
-            selinux_relabel: None,
             ip: None,
             neednet: false,
             ssh_enabled: None,
@@ -150,8 +143,6 @@ impl Default for BootParams {
             lvm_lvs: Vec::new(),
             md_enabled: true,
             md_uuids: Vec::new(),
-            zfs_enabled: true,
-            zfs_force: false,
             gpt_auto: true,
             resume: None,
             resume_offset: None,
@@ -212,15 +203,6 @@ pub fn parse_root_spec(val: &str) -> Option<RootSpec> {
     }
     if let Some(l) = val.strip_prefix("PARTLABEL=") {
         return Some(RootSpec::PartLabel(l.to_string()));
-    }
-    if let Some(ds) = val
-        .strip_prefix("ZFS=")
-        .or_else(|| val.strip_prefix("zfs:"))
-    {
-        if ds.is_empty() {
-            return None;
-        }
-        return Some(RootSpec::Zfs(ds.to_string()));
     }
     if val.eq_ignore_ascii_case("gpt-auto") {
         return Some(RootSpec::GptAuto);
@@ -728,23 +710,12 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             params.debug = true;
             continue;
         }
-        if matches!(
-            token.as_str(),
-            "autorelabel" | "rd.selinux.relabel" | "rooster.selinux.relabel"
-        ) {
-            params.selinux_relabel = Some(true);
-            continue;
-        }
         if token == "rd.neednet" {
             params.neednet = true;
             continue;
         }
         if token == "rd.ssh" || token == "rooster.ssh" {
             params.ssh_enabled = Some(true);
-            continue;
-        }
-        if token == "zfs_force" || token == "rd.zfs.force" {
-            params.zfs_force = true;
             continue;
         }
         if token == "noresume" {
@@ -883,16 +854,6 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                     params.luks_clevis = enabled;
                 }
             }
-            "selinux" => {
-                if let Some(enabled) = parse_bool_flag(val) {
-                    params.selinux = enabled;
-                }
-            }
-            "autorelabel" | "rd.selinux.relabel" | "rooster.selinux.relabel" => {
-                if let Some(enabled) = parse_bool_flag(val) {
-                    params.selinux_relabel = Some(enabled);
-                }
-            }
             "ip" => {
                 if let Some(ip_cfg) = parse_ip_config(val) {
                     params.ip = Some(ip_cfg);
@@ -975,16 +936,6 @@ pub fn parse_cmdline(input: &str) -> BootParams {
             "rd.md.uuid" => {
                 if !val.is_empty() {
                     params.md_uuids.push(val.to_string());
-                }
-            }
-            "rd.zfs" => {
-                if let Some(enabled) = parse_bool_flag(val) {
-                    params.zfs_enabled = enabled;
-                }
-            }
-            "zfs_force" | "rd.zfs.force" => {
-                if let Some(enabled) = parse_bool_flag(val) {
-                    params.zfs_force = enabled;
                 }
             }
             "resume" => {
@@ -1359,63 +1310,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_selinux_flags() {
-        let def = parse_cmdline("root=/dev/vda1");
-        assert!(def.selinux);
-        assert_eq!(def.selinux_relabel, None);
-        assert!(def.module_params.is_empty());
-
-        assert!(!parse_cmdline("selinux=0").selinux);
-        assert!(!parse_cmdline("selinux=false").selinux);
-        assert!(parse_cmdline("selinux=0 selinux=1").selinux);
-        assert!(parse_cmdline("selinux=0 selinux=true").selinux);
-
-        assert_eq!(parse_cmdline("autorelabel").selinux_relabel, Some(true));
-        assert_eq!(parse_cmdline("autorelabel=0").selinux_relabel, Some(false));
-        assert_eq!(parse_cmdline("autorelabel=1").selinux_relabel, Some(true));
-        assert_eq!(
-            parse_cmdline("autorelabel=0 autorelabel=1").selinux_relabel,
-            Some(true)
-        );
-        assert_eq!(
-            parse_cmdline("autorelabel autorelabel=0").selinux_relabel,
-            Some(false)
-        );
-
-        assert_eq!(
-            parse_cmdline("rd.selinux.relabel").selinux_relabel,
-            Some(true)
-        );
-        assert_eq!(
-            parse_cmdline("rd.selinux.relabel=0").selinux_relabel,
-            Some(false)
-        );
-        assert_eq!(
-            parse_cmdline("rd.selinux.relabel=1").selinux_relabel,
-            Some(true)
-        );
-
-        assert_eq!(
-            parse_cmdline("rooster.selinux.relabel").selinux_relabel,
-            Some(true)
-        );
-        assert_eq!(
-            parse_cmdline("rooster.selinux.relabel=0").selinux_relabel,
-            Some(false)
-        );
-        assert_eq!(
-            parse_cmdline("rooster.selinux.relabel=1").selinux_relabel,
-            Some(true)
-        );
-
-        let mixed =
-            parse_cmdline("selinux=0 autorelabel=1 rd.selinux.relabel=0 rooster.selinux.relabel=1");
-        assert!(!mixed.selinux);
-        assert_eq!(mixed.selinux_relabel, Some(true));
-        assert!(mixed.module_params.is_empty());
-    }
-
-    #[test]
     fn parse_ip_and_ssh_params() {
         assert_eq!(parse_cmdline("ip=off").ip, Some(IpConfig::Off));
         assert_eq!(parse_cmdline("ip=none").ip, Some(IpConfig::Off));
@@ -1534,33 +1428,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_lvm_md_zfs_params() {
+    fn parse_lvm_md_params() {
         let def = parse_cmdline("root=/dev/vda1");
         assert!(def.lvm_enabled);
         assert!(def.md_enabled);
-        assert!(def.zfs_enabled);
-        assert!(!def.zfs_force);
 
         let p = parse_cmdline(
-            "root=ZFS=rpool/ROOT/default rd.lvm=0 rd.lvm.vg=vg0 rd.lvm.lv=vg0/root rd.md=0 rd.md.conf=0 rd.md.uuid=11112222:33334444:55556666:77778888 rd.zfs=0 zfs_force=1",
-        );
-        assert_eq!(
-            p.root,
-            Some(RootSpec::Zfs("rpool/ROOT/default".to_string()))
+            "root=/dev/vda1 rd.lvm=0 rd.lvm.vg=vg0 rd.lvm.lv=vg0/root rd.md=0 rd.md.conf=0 rd.md.uuid=11112222:33334444:55556666:77778888",
         );
         assert!(!p.lvm_enabled);
         assert_eq!(p.lvm_vgs, vec!["vg0"]);
         assert_eq!(p.lvm_lvs, vec!["vg0/root"]);
         assert!(!p.md_enabled);
         assert_eq!(p.md_uuids, vec!["11112222:33334444:55556666:77778888"]);
-        assert!(!p.zfs_enabled);
-        assert!(p.zfs_force);
         assert!(p.module_params.is_empty());
-
-        let p2 = parse_cmdline("root=zfs:AUTO zfs_force rd.zfs.force=0 rd.zfs.force=1");
-        assert_eq!(p2.root, Some(RootSpec::Zfs("AUTO".to_string())));
-        assert!(p2.zfs_force);
-        assert!(p2.module_params.is_empty());
     }
 
     #[test]

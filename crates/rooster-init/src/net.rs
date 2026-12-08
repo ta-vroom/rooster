@@ -59,25 +59,7 @@ pub fn load_network_modules(loader: &mut ModuleLoader<KernelBackend>, logger: &L
             "network module 'af_packet' not loaded (may be built-in or absent): {e}"
         ));
     }
-    if !list_ethernet_interfaces().is_empty() {
-        return;
-    }
-    for mod_name in [
-        "virtio_net",
-        "e1000",
-        "e1000e",
-        "igb",
-        "r8169",
-        "tg3",
-        "ixgbe",
-        "vmxnet3",
-    ] {
-        if let Err(e) = loader.load_module(mod_name, Some(logger)) {
-            logger.debug(&format!(
-                "network module '{mod_name}' not loaded (may be built-in or absent): {e}"
-            ));
-        }
-    }
+    loader.load_by_modalias("net-pf-17", Some(logger));
 }
 
 pub fn format_ipv4(ip: [u8; 4]) -> String {

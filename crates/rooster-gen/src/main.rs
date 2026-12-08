@@ -85,6 +85,9 @@ enum Commands {
         /// Include extra firmware path or glob (prefix with '-' to exclude); repeatable
         #[arg(long = "add-firmware")]
         add_firmware: Vec<String>,
+        /// Automatically bundle firmware referenced in module .modinfo
+        #[arg(long)]
+        bundle_firmware: bool,
         /// Disable automatic firmware bundling from module .modinfo
         #[arg(long)]
         no_firmware: bool,
@@ -94,12 +97,6 @@ enum Commands {
         /// Include software RAID (md) modules and enable mdraid assembly
         #[arg(long)]
         enable_mdraid: bool,
-        /// Include ZFS modules, zpool binary, and enable ZFS root import/mount
-        #[arg(long)]
-        enable_zfs: bool,
-        /// Path to ZFS pool cachefile to bundle (defaults to /etc/zfs/zpool.cache if present)
-        #[arg(long)]
-        zfs_cachefile: Option<PathBuf>,
         /// Enable Clevis (Tang/NBDE) automatic LUKS unlock (enables early network)
         #[arg(long)]
         enable_clevis: bool,
@@ -188,11 +185,10 @@ fn main() {
             verity_root_hash_sig,
             firmware_dir,
             add_firmware,
+            bundle_firmware,
             no_firmware,
             enable_lvm,
             enable_mdraid,
-            enable_zfs,
-            zfs_cachefile,
             enable_clevis,
             enable_emergency_shell,
             busybox,
@@ -246,6 +242,9 @@ fn main() {
                 gen_cfg.verity.enable = true;
                 gen_cfg.verity.root_hash_sig = Some(sig_spec);
             }
+            if bundle_firmware {
+                gen_cfg.bundle_firmware = true;
+            }
             if no_firmware {
                 gen_cfg.bundle_firmware = false;
             }
@@ -254,13 +253,6 @@ fn main() {
             }
             if enable_mdraid {
                 gen_cfg.mdraid.enable = true;
-            }
-            if enable_zfs {
-                gen_cfg.zfs.enable = true;
-            }
-            if let Some(cachefile_path) = zfs_cachefile {
-                gen_cfg.zfs.enable = true;
-                gen_cfg.zfs.cachefile = Some(cachefile_path.to_string_lossy().into_owned());
             }
             if enable_clevis {
                 gen_cfg.clevis.enable = true;
@@ -285,7 +277,6 @@ fn main() {
                 kernel,
                 modules_dir,
                 firmware_dir,
-                zfs_tools_dir: None,
                 config: gen_cfg,
             };
 
@@ -376,10 +367,10 @@ fn main() {
                             );
                         }
                     }
-                    if cfg.lvm.enable || cfg.mdraid.enable || cfg.zfs.enable {
+                    if cfg.lvm.enable || cfg.mdraid.enable {
                         println!(
-                            "storage: lvm={}, mdraid={}, zfs={}, zfs_pool={:?}",
-                            cfg.lvm.enable, cfg.mdraid.enable, cfg.zfs.enable, cfg.zfs.pool
+                            "storage: lvm={}, mdraid={}",
+                            cfg.lvm.enable, cfg.mdraid.enable
                         );
                     }
                     if cfg.clevis.enable {

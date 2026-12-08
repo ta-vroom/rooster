@@ -27,7 +27,6 @@ pub struct BuildOptions {
     pub kernel: Option<String>,
     pub modules_dir: Option<PathBuf>,
     pub firmware_dir: Option<PathBuf>,
-    pub zfs_tools_dir: Option<PathBuf>,
     pub config: GeneratorConfig,
 }
 
@@ -104,9 +103,6 @@ fn validate_init_features(
     }
     if config.mdraid.enable {
         required.push("mdraid");
-    }
-    if config.zfs.enable {
-        required.push("zfs");
     }
     if config.clevis.enable {
         required.push("clevis");
@@ -264,22 +260,6 @@ fn parse_ldd_library_paths(ldd_stdout: &str) -> Vec<PathBuf> {
         }
     }
     libs
-}
-
-fn find_host_binary(name: &str, override_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = override_dir {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
-        let candidate = Path::new(dir).join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn bundle_host_binary_with_libs<W: Write>(
@@ -654,7 +634,6 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     let verity_enabled = opts.config.verity.enable || opts.config.verity.root_hash_sig.is_some();
     let lvm_enabled = opts.config.lvm.enable;
     let mdraid_enabled = opts.config.mdraid.enable;
-    let zfs_enabled = opts.config.zfs.enable;
 
     validate_init_features(&opts.init_bin, &init_data, &opts.config, network_enabled)?;
 
@@ -666,7 +645,6 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         verity_enabled,
         lvm_enabled,
         mdraid_enabled,
-        zfs_enabled,
         &opts.config.modules,
         &opts.config.modules_force_load,
         &host,
@@ -760,87 +738,6 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             init_ssh.host_key = Some(format!("/{archive_path}"));
         }
 
-        let mut init_zfs = opts.config.zfs.clone();
-        if zfs_enabled {
-            let Some(zpool_bin) = find_host_binary("zpool", opts.zfs_tools_dir.as_deref()) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "ZFS support enabled, but 'zpool' binary was not found on host",
-                ));
-            };
-            entry_count += bundle_host_binary_with_libs(
-                &mut writer,
-                &mut created_dirs,
-                &mut added_files,
-                &zpool_bin,
-                "usr/sbin/zpool",
-            )?;
-
-            if let Some(zfs_bin) = find_host_binary("zfs", opts.zfs_tools_dir.as_deref()) {
-                entry_count += bundle_host_binary_with_libs(
-                    &mut writer,
-                    &mut created_dirs,
-                    &mut added_files,
-                    &zfs_bin,
-                    "usr/sbin/zfs",
-                )?;
-            }
-
-            let hostid_src = opts
-                .config
-                .zfs
-                .hostid
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/etc/hostid"));
-            if hostid_src.is_file() {
-                let hostid_data = fs::read(&hostid_src)?;
-                if add_file_dedup(
-                    &mut writer,
-                    &mut created_dirs,
-                    &mut added_files,
-                    "etc/hostid",
-                    0o644,
-                    &hostid_data,
-                )? {
-                    entry_count += 1;
-                }
-                init_zfs.hostid = Some("/etc/hostid".to_string());
-            } else if opts.config.zfs.hostid.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("ZFS hostid file not found: {}", hostid_src.display()),
-                ));
-            }
-
-            let cachefile_src = opts
-                .config
-                .zfs
-                .cachefile
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/etc/zfs/zpool.cache"));
-            if cachefile_src.is_file() {
-                let cache_data = fs::read(&cachefile_src)?;
-                if add_file_dedup(
-                    &mut writer,
-                    &mut created_dirs,
-                    &mut added_files,
-                    "etc/zfs/zpool.cache",
-                    0o644,
-                    &cache_data,
-                )? {
-                    entry_count += 1;
-                }
-                init_zfs.cachefile = Some("/etc/zfs/zpool.cache".to_string());
-            } else if opts.config.zfs.cachefile.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("ZFS cachefile not found: {}", cachefile_src.display()),
-                ));
-            }
-        }
-
         let mut init_verity = opts.config.verity.clone();
         bundle_verity_sig(
             init_verity.root_hash_sig.as_mut(),
@@ -895,7 +792,6 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             verity: init_verity,
             lvm: opts.config.lvm.clone(),
             mdraid: opts.config.mdraid.clone(),
-            zfs: init_zfs,
             clevis: opts.config.clevis.clone(),
             emergency_shell: init_emergency_shell,
         };
@@ -1684,7 +1580,6 @@ kernel/drivers/nvme/host/nvme.ko.zst:
                 kernel: None,
                 modules_dir: Some(mod_dir.clone()),
                 firmware_dir: None,
-                zfs_tools_dir: None,
                 config: GeneratorConfig {
                     compression: comp,
                     universal: true,
@@ -1781,7 +1676,6 @@ kernel/drivers/nvme/host/nvme.ko:
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 universal: true,
@@ -1808,7 +1702,6 @@ kernel/drivers/nvme/host/nvme.ko:
             kernel: None,
             modules_dir: Some(mod_dir),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 universal: true,
@@ -1899,7 +1792,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 universal: false,
@@ -1952,7 +1844,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 universal: false,
@@ -1983,7 +1874,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 universal: false,
@@ -2032,7 +1922,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 ..GeneratorConfig::default()
@@ -2048,7 +1937,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 network: NetworkConfig {
@@ -2070,7 +1958,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 ssh: SshConfig {
@@ -2091,7 +1978,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 verity: VerityConfig {
@@ -2111,7 +1997,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 lvm: rooster_common::config::LvmConfig { enable: true },
@@ -2128,7 +2013,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 mdraid: rooster_common::config::MdraidConfig { enable: true },
@@ -2139,33 +2023,12 @@ kernel/crypto/sha256_generic.ko:
         assert_eq!(err_mdraid.kind(), io::ErrorKind::InvalidInput);
         assert!(err_mdraid.to_string().contains("mdraid"));
 
-        let err_zfs = build_image(&BuildOptions {
-            output: dir.join("fail_zfs.img"),
-            init_bin: minimal_init.clone(),
-            kernel: None,
-            modules_dir: Some(mod_dir.clone()),
-            firmware_dir: None,
-            zfs_tools_dir: None,
-            config: GeneratorConfig {
-                compression: Compression::None,
-                zfs: rooster_common::config::ZfsConfig {
-                    enable: true,
-                    ..Default::default()
-                },
-                ..GeneratorConfig::default()
-            },
-        })
-        .unwrap_err();
-        assert_eq!(err_zfs.kind(), io::ErrorKind::InvalidInput);
-        assert!(err_zfs.to_string().contains("zfs"));
-
         let clevis_err = build_image(&BuildOptions {
             output: dir.join("fail_clevis.img"),
             init_bin: minimal_init,
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 clevis: rooster_common::config::ClevisConfig { enable: true },
@@ -2180,7 +2043,7 @@ kernel/crypto/sha256_generic.ko:
         let full_init = dir.join("rooster-init-full");
         fs::write(
             &full_init,
-            b"ELF\0ROOSTER_INIT_FEATURES:clevis,luks2,lvm,mdraid,net,ssh,verity,zfs;\0",
+            b"ELF\0ROOSTER_INIT_FEATURES:clevis,luks2,lvm,mdraid,net,ssh,verity;\0",
         )
         .unwrap();
         let full_out = dir.join("full.img");
@@ -2190,7 +2053,6 @@ kernel/crypto/sha256_generic.ko:
             kernel: None,
             modules_dir: Some(mod_dir),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 ssh: SshConfig {
@@ -2218,7 +2080,6 @@ kernel/crypto/sha256_generic.ko:
                 "net".to_string(),
                 "ssh".to_string(),
                 "verity".to_string(),
-                "zfs".to_string(),
             ])
         );
 
@@ -2227,16 +2088,13 @@ kernel/crypto/sha256_generic.ko:
 
     #[test]
     fn build_decompresses_xz_bundles_firmware_and_storage_modules() {
-        use rooster_common::config::{LvmConfig, MdraidConfig, ZfsConfig};
+        use rooster_common::config::{LvmConfig, MdraidConfig};
 
         let dir = make_temp_dir("xz_fw_storage");
         let mod_dir = dir.join("mods");
         let fw_dir = dir.join("fw");
-        let zfs_tools = dir.join("zfs_tools");
         fs::create_dir_all(mod_dir.join("kernel/drivers/md")).unwrap();
-        fs::create_dir_all(mod_dir.join("extra/zfs")).unwrap();
         fs::create_dir_all(fw_dir.join("test")).unwrap();
-        fs::create_dir_all(&zfs_tools).unwrap();
 
         // Build a synthetic ELF64 .ko with .modinfo firmware=test/fw.bin
         let mut shstrtab = vec![0u8];
@@ -2287,8 +2145,6 @@ kernel/crypto/sha256_generic.ko:
 
         fs::write(mod_dir.join("kernel/drivers/md/md-mod.ko"), b"ELF_MD_MOD").unwrap();
         fs::write(mod_dir.join("kernel/drivers/md/raid1.ko"), b"ELF_RAID1").unwrap();
-        fs::write(mod_dir.join("extra/zfs/spl.ko"), b"ELF_SPL").unwrap();
-        fs::write(mod_dir.join("extra/zfs/zfs.ko"), b"ELF_ZFS").unwrap();
 
         fs::write(
             mod_dir.join("modules.dep"),
@@ -2296,8 +2152,6 @@ kernel/crypto/sha256_generic.ko:
 kernel/drivers/md/dm-mod.ko.xz:
 kernel/drivers/md/md-mod.ko:
 kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
-extra/zfs/spl.ko:
-extra/zfs/zfs.ko: extra/zfs/spl.ko
 ",
         )
         .unwrap();
@@ -2309,15 +2163,8 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
         let fw_zst = zstd::stream::encode_all(&b"FIRMWARE_BLOB"[..], 1).unwrap();
         fs::write(fw_dir.join("test/fw.bin.zst"), fw_zst).unwrap();
 
-        // Mock static zpool, hostid, and cachefile
-        fs::write(zfs_tools.join("zpool"), b"#!/bin/sh\nexit 0\n").unwrap();
-        let hostid_file = dir.join("hostid");
-        fs::write(&hostid_file, b"\x01\x02\x03\x04").unwrap();
-        let cache_file = dir.join("zpool.cache");
-        fs::write(&cache_file, b"ZPOOL_CACHE").unwrap();
-
         let init_bin = dir.join("rooster-init");
-        fs::write(&init_bin, b"ELF\0ROOSTER_INIT_FEATURES:lvm,mdraid,zfs;\0").unwrap();
+        fs::write(&init_bin, b"ELF\0ROOSTER_INIT_FEATURES:lvm,mdraid;\0").unwrap();
 
         let out = dir.join("storage.img");
         let stats = build_image(&BuildOptions {
@@ -2326,18 +2173,11 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
             kernel: None,
             modules_dir: Some(mod_dir),
             firmware_dir: Some(fw_dir),
-            zfs_tools_dir: Some(zfs_tools),
             config: GeneratorConfig {
                 compression: Compression::None,
+                bundle_firmware: true,
                 lvm: LvmConfig { enable: true },
                 mdraid: MdraidConfig { enable: true },
-                zfs: ZfsConfig {
-                    enable: true,
-                    pool: Some("rpool".to_string()),
-                    cachefile: Some(cache_file.to_string_lossy().into_owned()),
-                    hostid: Some(hostid_file.to_string_lossy().into_owned()),
-                    force_import: true,
-                },
                 ..GeneratorConfig::default()
             },
         })
@@ -2359,30 +2199,14 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
         );
         assert!(entry_map.contains_key("usr/lib/modules/kernel/drivers/md/md-mod.ko"));
         assert!(entry_map.contains_key("usr/lib/modules/kernel/drivers/md/raid1.ko"));
-        assert!(entry_map.contains_key("usr/lib/modules/extra/zfs/spl.ko"));
-        assert!(entry_map.contains_key("usr/lib/modules/extra/zfs/zfs.ko"));
         assert_eq!(
             entry_map.get("lib/firmware/test/fw.bin").copied(),
             Some(&b"FIRMWARE_BLOB"[..])
-        );
-        assert!(entry_map.contains_key("usr/sbin/zpool"));
-        assert_eq!(
-            entry_map.get("etc/hostid").copied(),
-            Some(&b"\x01\x02\x03\x04"[..])
-        );
-        assert_eq!(
-            entry_map.get("etc/zfs/zpool.cache").copied(),
-            Some(&b"ZPOOL_CACHE"[..])
         );
 
         let cfg = report.init_config.unwrap();
         assert!(cfg.lvm.enable);
         assert!(cfg.mdraid.enable);
-        assert!(cfg.zfs.enable);
-        assert_eq!(cfg.zfs.pool.as_deref(), Some("rpool"));
-        assert_eq!(cfg.zfs.cachefile.as_deref(), Some("/etc/zfs/zpool.cache"));
-        assert_eq!(cfg.zfs.hostid.as_deref(), Some("/etc/hostid"));
-        assert!(cfg.zfs.force_import);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2780,7 +2604,6 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 emergency_shell: EmergencyShellConfig {
@@ -2825,7 +2648,6 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 emergency_shell: EmergencyShellConfig {
@@ -2857,7 +2679,6 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
             kernel: None,
             modules_dir: Some(mod_dir),
             firmware_dir: None,
-            zfs_tools_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
                 emergency_shell: EmergencyShellConfig {
@@ -2924,7 +2745,6 @@ extra/zfs/zfs.ko: extra/zfs/spl.ko
                 kernel: None,
                 modules_dir: Some(mod_dir.clone()),
                 firmware_dir: None,
-                zfs_tools_dir: None,
                 config: GeneratorConfig {
                     compression: comp,
                     universal: true,

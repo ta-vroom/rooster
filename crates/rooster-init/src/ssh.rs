@@ -1276,7 +1276,7 @@ fn mpint_to_fixed<const N: usize>(mp: &[u8]) -> Option<[u8; N]> {
     Some(out)
 }
 
-#[cfg_attr(not(any(feature = "luks2", feature = "zfs")), allow(dead_code))]
+#[cfg_attr(not(feature = "luks2"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnlockOutcome {
     Unlocked,
@@ -1284,7 +1284,7 @@ pub enum UnlockOutcome {
     Done,
 }
 
-#[cfg_attr(not(any(feature = "luks2", feature = "zfs")), allow(dead_code))]
+#[cfg_attr(not(feature = "luks2"), allow(dead_code))]
 pub struct PassphraseAttempt {
     pub volume_index: usize,
     pub passphrase: Zeroizing<String>,
@@ -1438,7 +1438,7 @@ impl SshUnlockServer {
         self.local_addr
     }
 
-    #[cfg_attr(not(any(feature = "luks2", feature = "zfs")), allow(dead_code))]
+    #[cfg_attr(not(feature = "luks2"), allow(dead_code))]
     pub fn set_active_volume(&self, volume_index: usize, prompt: String) {
         let (lock, cv) = &*self.state;
         let mut st = lock.lock().unwrap();
@@ -1446,7 +1446,7 @@ impl SshUnlockServer {
         cv.notify_all();
     }
 
-    #[cfg_attr(not(any(feature = "luks2", feature = "zfs")), allow(dead_code))]
+    #[cfg_attr(not(feature = "luks2"), allow(dead_code))]
     pub fn clear_active_volume(&self) {
         let (lock, cv) = &*self.state;
         let mut st = lock.lock().unwrap();
@@ -1454,7 +1454,7 @@ impl SshUnlockServer {
         cv.notify_all();
     }
 
-    #[cfg_attr(not(any(feature = "luks2", feature = "zfs")), allow(dead_code))]
+    #[cfg_attr(not(feature = "luks2"), allow(dead_code))]
     pub fn recv_attempt_timeout(&self, timeout: Duration) -> Option<PassphraseAttempt> {
         self.attempt_rx
             .lock()

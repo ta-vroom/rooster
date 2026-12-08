@@ -146,16 +146,6 @@ pub struct MdraidConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ZfsConfig {
-    pub enable: bool,
-    pub pool: Option<String>,
-    pub cachefile: Option<String>,
-    pub hostid: Option<String>,
-    pub force_import: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
 pub struct ClevisConfig {
     pub enable: bool,
 }
@@ -180,7 +170,6 @@ pub struct InitConfig {
     pub verity: VerityConfig,
     pub lvm: LvmConfig,
     pub mdraid: MdraidConfig,
-    pub zfs: ZfsConfig,
     pub clevis: ClevisConfig,
     pub emergency_shell: EmergencyShellConfig,
 }
@@ -197,7 +186,6 @@ impl Default for InitConfig {
             verity: VerityConfig::default(),
             lvm: LvmConfig::default(),
             mdraid: MdraidConfig::default(),
-            zfs: ZfsConfig::default(),
             clevis: ClevisConfig::default(),
             emergency_shell: EmergencyShellConfig::default(),
         }
@@ -215,7 +203,6 @@ pub struct GeneratorConfig {
     pub mount_timeout_secs: u64,
     pub extra_files: Vec<String>,
     pub debug: bool,
-    #[serde(default = "default_true")]
     pub bundle_firmware: bool,
     pub firmware: Vec<String>,
     pub network: NetworkConfig,
@@ -223,7 +210,6 @@ pub struct GeneratorConfig {
     pub verity: VerityConfig,
     pub lvm: LvmConfig,
     pub mdraid: MdraidConfig,
-    pub zfs: ZfsConfig,
     pub clevis: ClevisConfig,
     pub emergency_shell: EmergencyShellConfig,
 }
@@ -239,14 +225,13 @@ impl Default for GeneratorConfig {
             mount_timeout_secs: default_mount_timeout_secs(),
             extra_files: Vec::new(),
             debug: false,
-            bundle_firmware: default_true(),
+            bundle_firmware: false,
             firmware: Vec::new(),
             network: NetworkConfig::default(),
             ssh: SshConfig::default(),
             verity: VerityConfig::default(),
             lvm: LvmConfig::default(),
             mdraid: MdraidConfig::default(),
-            zfs: ZfsConfig::default(),
             clevis: ClevisConfig::default(),
             emergency_shell: EmergencyShellConfig::default(),
         }
@@ -285,11 +270,6 @@ mod tests {
         assert!(cfg.verity.options.is_empty());
         assert!(!cfg.lvm.enable);
         assert!(!cfg.mdraid.enable);
-        assert!(!cfg.zfs.enable);
-        assert!(!cfg.zfs.force_import);
-        assert!(cfg.zfs.pool.is_none());
-        assert!(cfg.zfs.cachefile.is_none());
-        assert!(cfg.zfs.hostid.is_none());
         assert!(!cfg.clevis.enable);
         assert!(!cfg.emergency_shell.enable);
         assert!(cfg.emergency_shell.busybox.is_none());
@@ -340,24 +320,16 @@ mod tests {
     #[test]
     fn storage_and_firmware_config_roundtrip() {
         let defaults: GeneratorConfig = serde_json::from_str("{}").unwrap();
-        assert!(defaults.bundle_firmware);
+        assert!(!defaults.bundle_firmware);
         assert!(defaults.firmware.is_empty());
         assert!(!defaults.lvm.enable);
         assert!(!defaults.mdraid.enable);
-        assert!(!defaults.zfs.enable);
 
         let cfg = GeneratorConfig {
-            bundle_firmware: false,
+            bundle_firmware: true,
             firmware: vec!["rtl_nic/rtl8168h-2.fw".to_string(), "-amdgpu/*".to_string()],
             lvm: LvmConfig { enable: true },
             mdraid: MdraidConfig { enable: true },
-            zfs: ZfsConfig {
-                enable: true,
-                pool: Some("rpool".to_string()),
-                cachefile: Some("/etc/zfs/zpool.cache".to_string()),
-                hostid: Some("/etc/hostid".to_string()),
-                force_import: true,
-            },
             ..GeneratorConfig::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();

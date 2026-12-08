@@ -18,7 +18,10 @@ const BOOT_PREFIXES: &[&str] = &[
     "kernel/drivers/mmc/",
     "kernel/drivers/md/",
     "kernel/drivers/char/tpm/",
-    "kernel/drivers/hid/",
+    "kernel/drivers/hid/hid.ko",
+    "kernel/drivers/hid/hid-generic",
+    "kernel/drivers/hid/usbhid/",
+    "kernel/drivers/hid/i2c-hid/",
     "kernel/drivers/usb/host/",
     "kernel/drivers/usb/storage/",
     "kernel/fs/ext4/",
@@ -27,12 +30,8 @@ const BOOT_PREFIXES: &[&str] = &[
     "kernel/fs/btrfs/",
     "kernel/fs/xfs/",
     "kernel/fs/f2fs/",
-    "kernel/fs/fat/",
-    "kernel/fs/nls/",
     "kernel/fs/erofs/",
     "kernel/fs/squashfs/",
-    "kernel/fs/zfs/",
-    "extra/zfs/",
     "kernel/crypto/",
     "kernel/arch/x86/crypto/",
     "kernel/lib/crypto/",
@@ -167,7 +166,6 @@ pub fn select_modules(
     include_verity: bool,
     include_lvm: bool,
     include_mdraid: bool,
-    include_zfs: bool,
     configured_modules: &[String],
     force_load: &[String],
     host: &HostInfo,
@@ -286,17 +284,6 @@ pub fn select_modules(
 
     if include_mdraid {
         for mod_name in ["md_mod", "linear", "raid0", "raid1", "raid456", "raid10"] {
-            if deps_map.contains_key(mod_name) {
-                seeds.insert(mod_name.to_string());
-            }
-        }
-    }
-
-    if include_zfs
-        || host.loaded_modules.contains("zfs")
-        || host.root_fstype.as_deref() == Some("zfs")
-    {
-        for mod_name in ["zfs", "spl"] {
             if deps_map.contains_key(mod_name) {
                 seeds.insert(mod_name.to_string());
             }

@@ -249,21 +249,8 @@ impl UeventListener {
     }
 }
 
-const PRIORITY_COLDPLUG_BUSES: &[&str] = &[
-    "pci", "virtio", "nvme", "scsi", "usb", "hid", "acpi", "platform", "mmc",
-];
-
-const SKIP_COLDPLUG_BUSES: &[&str] = &[
-    "clockevents",
-    "clocksource",
-    "container",
-    "cpu",
-    "edac",
-    "event_source",
-    "machinecheck",
-    "memory",
-    "node",
-    "workqueue",
+const BOOT_COLDPLUG_BUSES: &[&str] = &[
+    "pci", "virtio", "nvme", "scsi", "usb", "hid", "acpi", "platform", "mmc", "i2c", "serio",
 ];
 
 fn trigger_bus_devices(
@@ -309,9 +296,9 @@ fn trigger_bus_devices(
     }
 }
 
-/// Triggers coldplug uevents for unbound devices under `/sys/bus/*/devices/*`
-/// (prioritizing storage/input buses), plus `/sys/class/block`, falling back to
-/// walking `/sys/devices` when `bus/` is absent. Exits early if `stop` is set.
+/// Triggers coldplug uevents for unbound boot-relevant bus devices
+/// (`BOOT_COLDPLUG_BUSES`) plus `/sys/class/block`, falling back to walking
+/// `/sys/devices` when `bus/` is absent. Exits early if `stop` is set.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn trigger_coldplug(sys_dir: &Path, stop: &AtomicBool) {
     trigger_coldplug_with_sender(sys_dir, stop, None);
@@ -324,29 +311,13 @@ fn trigger_coldplug_with_sender(
 ) {
     let bus_root = sys_dir.join("bus");
     if bus_root.is_dir() {
-        for &bname in PRIORITY_COLDPLUG_BUSES {
+        for &bname in BOOT_COLDPLUG_BUSES {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             let bdir = bus_root.join(bname);
             if bdir.is_dir() {
                 trigger_bus_devices(&bdir, bname, stop, synthetic);
-            }
-        }
-        if let Ok(buses) = fs::read_dir(&bus_root) {
-            for entry in buses.flatten() {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let fname = entry.file_name();
-                let Some(bname) = fname.to_str() else {
-                    continue;
-                };
-                if PRIORITY_COLDPLUG_BUSES.contains(&bname) || SKIP_COLDPLUG_BUSES.contains(&bname)
-                {
-                    continue;
-                }
-                trigger_bus_devices(&entry.path(), bname, stop, synthetic);
             }
         }
         if let Ok(blocks) = fs::read_dir(sys_dir.join("class/block")) {
@@ -449,13 +420,16 @@ mod tests {
         let unbound = dir.join("bus/pci/devices/0000:00:01.0");
         let bound = dir.join("bus/pci/devices/0000:00:02.0");
         let virt = dir.join("bus/cpu/devices/cpu0");
+        let non_boot = dir.join("bus/thunderbolt/devices/0-0");
         fs::create_dir_all(&unbound).unwrap();
         fs::create_dir_all(bound.join("driver")).unwrap();
         fs::create_dir_all(&virt).unwrap();
+        fs::create_dir_all(&non_boot).unwrap();
 
         fs::write(unbound.join("uevent"), "").unwrap();
         fs::write(bound.join("uevent"), "").unwrap();
         fs::write(virt.join("uevent"), "").unwrap();
+        fs::write(non_boot.join("uevent"), "").unwrap();
 
         let stop = AtomicBool::new(false);
         trigger_coldplug(&dir, &stop);
@@ -463,6 +437,7 @@ mod tests {
         assert_eq!(fs::read_to_string(unbound.join("uevent")).unwrap(), "add\n");
         assert_eq!(fs::read_to_string(bound.join("uevent")).unwrap(), "");
         assert_eq!(fs::read_to_string(virt.join("uevent")).unwrap(), "");
+        assert_eq!(fs::read_to_string(non_boot.join("uevent")).unwrap(), "");
 
         let _ = fs::remove_dir_all(&dir);
     }

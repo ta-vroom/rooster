@@ -19,14 +19,14 @@ The workspace consists of three crates:
   - Reads `/etc/rooster.init.json` and `/proc/cmdline`.
   - Force-loads configured modules, scans `/sys/devices/**/modalias`, opens a `NETLINK_KOBJECT_UEVENT` socket, and triggers kernel coldplug uevents.
   - Resolves `modules.dep` hard dependencies and `modules.softdep` pre/post dependencies, loading uncompressed `.ko` modules via `finit_module(2)`.
-  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `swap`/`swsuspend`, `crypto_LUKS` LUKS2, `LVM2_member`, `linux_raid_member`, `zfs_member`, plus GPT & MBR partition tables and Discoverable Partitions Spec GPT root autodiscovery) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, `gpt-auto`, or `ZFS=`, and triggers hibernation resume via `resume=` / `resume_offset=`.
-  - Assembles software RAID arrays (`md` v1.x via kernel `md` ioctls) and LVM2 volume groups/logical volumes (`linear` and `striped` targets via `/dev/mapper/control`), and imports/mounts ZFS pools and datasets (`zpool`/`zfs`).
-  - Unlocks LUKS1 and LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2-HMAC-{SHA1,SHA256,SHA512}`, `AES-XTS`, `AES-CBC` plain/plain64/ESSIV, LUKS1 AF-merge) with keyfiles (`rd.luks.key=`, `cryptkey=`), detached LUKS headers (`header=`, `rd.luks.header=`, `cryptheader=`), and coordinated, cancellable prompts across Clevis Tang (NBDE) bindings over HTTP/1.1 (`ECDH-ES` + `ECMR` + `A128GCM`/`A256GCM` via LUKS2 tokens or LUKS1 LUKSMeta), PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*` (with silent credential pre-checking before prompting for PIN/touch and `CTAPHID_CANCEL` support), local console passphrase, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4, activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
+  - Probes block devices in pure Rust (`ext2`/`ext3`/`ext4`, `btrfs`, `xfs`, `f2fs`, `vfat`, `erofs`, `squashfs`, `swap`/`swsuspend`, `crypto_LUKS` LUKS1/LUKS2, `LVM2_member`, `linux_raid_member`, plus GPT & MBR partition tables and Discoverable Partitions Spec GPT root autodiscovery) to match `root=` by path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, or `gpt-auto`, and triggers hibernation resume via `resume=` / `resume_offset=`.
+  - Assembles software RAID arrays (`md` v1.x via kernel `md` sysfs/ioctls once all expected array members are present) and LVM2 volume groups/logical volumes (`linear` and `striped` targets via `/dev/mapper/control`).
+  - Unlocks LUKS1 and LUKS2 encrypted volumes in pure Rust (`Argon2id`/`Argon2i`/`PBKDF2-HMAC-{SHA1,SHA256,SHA512}`, `AES-XTS`, `AES-CBC` plain/plain64/ESSIV, LUKS1 AF-merge) with keyfiles (`rd.luks.key=`, `cryptkey=`), detached LUKS headers (`header=`, `rd.luks.header=`, `cryptheader=`), and coordinated, cancellable prompts across Clevis Tang (NBDE) bindings over HTTP/1.1 (`ECDH-ES` + `ECMR` + `A128GCM`/`A256GCM` via LUKS2 tokens or LUKS1 LUKSMeta), PCR-bound `systemd-tpm2` TPM2.0 auto-unlock over `/dev/tpmrm0`, FIDO2 `systemd-fido2` (`hmac-secret`) CTAP2/CTAPHID unlock over `/dev/hidraw*` (with silent credential pre-checking before prompting for PIN/touch and `CTAPHID_CANCEL` support), local console passphrase, and remote SSH-2.0 unlocking over early NIC link-up + DHCPv4 / static IPv4 (using audited RustCrypto crates for ECC, Ed25519/X25519, ML-KEM-768, and AES-GCM), activating `dm-crypt` mappings directly via `/dev/mapper/control` `ioctl`s.
   - Verifies read-only rootfs images via `dm-verity` (`/dev/mapper/control` with `DM_READONLY_FLAG`), including signed root hashes (`dm-verity-sig` / `root_hash_sig_key_desc` loaded into the kernel keyring via `add_key`).
   - Mounts the root filesystem on `/newroot` and performs `switch_root` (moving virtual filesystems, cleaning old ramfs/tmpfs, `MS_MOVE` + `chroot`, and `execv` into real `init`).
 - **`rooster-gen`**: Host CLI (`rooster`) to build, inspect, read (`cat`), and unpack (`extract`) initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
-  - Decompresses `.ko.gz`, `.ko.zst`, and `.ko.xz` modules into uncompressed `.ko` inside the CPIO archive, bundles `.modinfo`-referenced and explicitly configured `/lib/firmware` blobs, and generates pruned `modules.dep`, `modules.alias`, and `modules.softdep`.
+  - Decompresses `.ko.gz`, `.ko.zst`, and `.ko.xz` modules into uncompressed `.ko` inside the CPIO archive, optionally bundles `.modinfo`-referenced (`--bundle-firmware`) and explicitly configured `/lib/firmware` blobs, and generates pruned `modules.dep`, `modules.alias`, and `modules.softdep`.
   - Compresses the CPIO archive with `zstd` (default), `gzip`, or `none`.
 
 ## Building
@@ -56,13 +56,11 @@ By default, `rooster-init` compiles with all optional subsystems enabled. You ca
 | `tpm2` | `luks2` | TPM2.0 (`systemd-tpm2`) auto-unlock over `/dev/tpmrm0` |
 | `fido2` | `luks2` | FIDO2 (`systemd-fido2`) CTAP2/CTAPHID unlock over `/dev/hidraw*` |
 | `clevis` | `net`, `luks2` | Clevis Tang (NBDE) auto-unlock for LUKS1 (LUKSMeta) and LUKS2 tokens |
-| `net` | — | Early IPv4 / DHCPv4 network bring-up (`ip=`, `rd.neednet=`) |
-| `ssh` | `net` | Initramfs SSH-2.0 server for remote LUKS2 and encrypted ZFS unlock |
+| `net` | — | Early IPv4 / DHCPv4 network bring-up (`ip=`, active when `ssh` or `clevis` is enabled) |
+| `ssh` | `net` | Initramfs SSH-2.0 server for remote LUKS1/LUKS2 unlock |
 | `verity` | — | `dm-verity` verified read-only rootfs mounting |
-| `selinux` | — | First-boot SELinux `setfiles` relabeling (`/.autorelabel`) |
 | `lvm` | — | Pure-Rust LVM2 volume group / logical volume assembly via `/dev/mapper/control` |
 | `mdraid` | — | Pure-Rust Linux software RAID (`md` v1.x) array assembly |
-| `zfs` | — | ZFS pool import and root dataset mounting (`root=ZFS=...`) |
 
 Example minimal build (plain block/filesystem root only) or tailored LUKS2 + TPM2 build:
 
@@ -106,9 +104,9 @@ rooster build \
   --verity-root-hash-sig /etc/rooster/root.p7s \
   --enable-lvm \
   --enable-mdraid \
-  --enable-zfs \
   --enable-clevis \
   --enable-emergency-shell \
+  --bundle-firmware \
   --add-firmware "rtl_nic/*" \
   --debug
 ```
@@ -123,7 +121,7 @@ modules = ["nvme", "ext4", "-nouveau"]
 modules_force_load = ["ahci"]
 mount_timeout_secs = 10
 extra_files = ["/etc/modprobe.d/custom.conf:etc/modprobe.d/custom.conf"]
-bundle_firmware = true
+bundle_firmware = false
 firmware = ["rtl_nic/rtl8168h-2.fw", "-amdgpu/*"]
 debug = false
 
@@ -132,13 +130,6 @@ enable = false
 
 [mdraid]
 enable = false
-
-[zfs]
-enable = false
-# pool = "rpool"
-# cachefile = "/etc/zfs/zpool.cache"
-# hostid = "/etc/hostid"
-force_import = false
 
 [clevis]
 enable = false
@@ -195,7 +186,7 @@ rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/roost
 
 | Parameter | Description |
 | --- | --- |
-| `root=<spec>` | Device path (`/dev/nvme0n1p2`), `UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, `maj:min`, 4-hex `MMmm`, `gpt-auto` (or omitted when GPT autodiscovery is enabled), or `ZFS=<pool>/<dataset>` (`zfs:AUTO`) |
+| `root=<spec>` | Device path (`/dev/nvme0n1p2`), `UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, `maj:min`, 4-hex `MMmm`, or `gpt-auto` (or omitted when GPT autodiscovery is enabled) |
 | `rd.gpt.auto=0\|1` / `systemd.gpt_auto=0\|1` / `rooster.gpt_auto=0\|1` | Enable (default `1`) or disable (`0`) Discoverable Partitions Spec GPT autodiscovery (`root`, `root-verity`, and `root-verity-sig` partitions) when `root=` is omitted or `root=gpt-auto` |
 | `resume=<spec>` | Hibernation resume swap/suspend device (`UUID=...`, `PARTUUID=...`, `LABEL=...`, `PARTLABEL=...`, path, or `maj:min`) |
 | `resume_offset=<sectors>` | Physical swapfile offset in pages/sectors for `/sys/power/resume_offset` |
@@ -219,12 +210,8 @@ rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/roost
 | `rd.luks.tpm2=0\|1` | Enable (default `1`) or disable (`0`) TPM2 auto-unlock for LUKS2 `systemd-tpm2` tokens |
 | `rd.luks.fido2=0\|1` | Enable (default `1`) or disable (`0`) FIDO2 unlock for LUKS2 `systemd-fido2` tokens |
 | `rd.luks.clevis=0\|1` | Enable (default `1`) or disable (`0`) Clevis Tang (NBDE) auto-unlock for LUKS1/LUKS2 bindings |
-| `selinux=0\|1` | Enable (default `1`) or disable (`0`) SELinux first-boot relabeling check |
-| `autorelabel` / `autorelabel=0\|1` | Force or suppress first-boot SELinux `setfiles` relabeling regardless of `/.autorelabel` |
-| `rd.selinux.relabel=0\|1` / `rooster.selinux.relabel=0\|1` | Alias for `autorelabel` to force or suppress first-boot SELinux relabeling |
-| `ip=<spec>` | Early IPv4 network configuration: `off`/`none`, `dhcp` (`[<iface>:]dhcp`), `<ip>/<prefix>`, or `<client>:<server>:<gw>:<mask>:<host>:<dev>:<autoconf>` |
-| `rd.neednet=0\|1` | Force early network bring-up (defaults to `ip=dhcp` if `ip=` is unset) |
-| `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server for LUKS1/LUKS2 and encrypted ZFS roots (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384` KEX, `ecdsa-sha2-nistp384` keys; deprecated 256-bit `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdh-sha2-nistp256` emit warnings) |
+| `ip=<spec>` | Early IPv4 network configuration (when SSH or Clevis is active): `off`/`none`, `dhcp` (`[<iface>:]dhcp`), `<ip>/<prefix>`, or `<client>:<server>:<gw>:<mask>:<host>:<dev>:<autoconf>` |
+| `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server for LUKS1/LUKS2 roots (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384` KEX, `ecdsa-sha2-nistp384` keys; deprecated 256-bit `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdh-sha2-nistp256` emit warnings) |
 | `rd.ssh.port=<port>` / `rooster.ssh.port=<port>` | Override SSH unlock server TCP listening port (default `22`) |
 | `roothash=<hex>` | `dm-verity` root digest (forces read-only verified mount; automatically pairs with GPT `root` / `root-verity` / `root-verity-sig` partitions when `gpt_auto` is enabled) |
 | `systemd.verity_root_hash_sig=<spec>` / `verity.roothashsig=<spec>` / `rooster.verity.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 root hash signature (`base64:<b64>`, `key:<desc>`, or path inside initramfs; optional when a GPT `root-verity-sig` JSON `{rootHash, signature}` partition is present) |
@@ -239,8 +226,6 @@ rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/roost
 | `rd.lvm.lv=<vg>/<lv>` | Restrict LVM2 assembly to the specified logical volume(s) |
 | `rd.md=0\|1` | Enable (default `1`) or disable (`0`) Linux software RAID (`md`) assembly |
 | `rd.md.uuid=<uuid>` | Restrict MD RAID assembly to the specified array UUID(s) |
-| `rd.zfs=0\|1` | Enable (default `1`) or disable (`0`) ZFS pool import/mount |
-| `zfs_force=0\|1` / `rd.zfs.force=0\|1` | Force ZFS pool import (`zpool import -f`) |
 | `rd.shell` / `rd.shell=0\|1` / `rooster.shell` / `rooster.shell=0\|1` | Enable or disable dropping into the bundled emergency recovery shell on boot failure |
 
 ## Testing & CI
@@ -253,7 +238,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `policycoreutils` (`setfiles`) for SELinux, `openssh-client` for SSH, `lvm2` for LVM2, `mdadm` for RAID, `zfsutils-linux` + `zfs.ko` for ZFS, `busybox-static` for emergency shell, and a readable kernel image in `/boot/vmlinuz-*`):
+Run the end-to-end QEMU boot tests (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup` for LUKS2, `swtpm`/`tpm2-tools` for TPM2, `openssh-client` for SSH, `lvm2` for LVM2, `mdadm` for RAID, `busybox-static` for emergency shell, and a readable kernel image in `/boot/vmlinuz-*`):
 
 ```sh
 cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
@@ -262,12 +247,10 @@ cargo build --release -p rooster-gen
 ./tests/qemu-luks2.sh
 ./tests/qemu-luks-ext.sh
 ./tests/qemu-tpm2.sh
-./tests/qemu-selinux.sh
 ./tests/qemu-ssh.sh
 ./tests/qemu-verity.sh
 ./tests/qemu-lvm.sh
 ./tests/qemu-mdraid.sh
-./tests/qemu-zfs.sh
 ./tests/qemu-emergency-shell.sh
 ```
 
@@ -278,20 +261,18 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - ~~**LUKS2 / `dm-crypt` unlocking**~~ *(implemented)*: Passphrase unlock (`Argon2id`/`Argon2i`/`PBKDF2`, `AES-XTS`, LUKS1 AF-merge) and device-mapper (`dm-crypt`) volume activation via `/dev/mapper/control`.
 - ~~**TPM2 auto-unlock**~~ *(implemented)*: PCR-bound / sealed LUKS2 `systemd-tpm2` token unlocking via `/dev/tpmrm0` with automatic passphrase fallback.
 - ~~**FIDO2 hardware key unlock**~~ *(implemented)*: Pure-Rust P-256 ECDH + CTAP2/CTAPHID `hmac-secret` unlocking for LUKS2 `systemd-fido2` tokens over `/dev/hidraw*` with PIN, touch prompt, and passphrase fallback.
-- ~~**Network bring-up & remote SSH unlock**~~ *(implemented)*: Early NIC link-up, pure-Rust DHCPv4 / static IPv4 (`ip=`, `rd.neednet=`), and pure-Rust SSH-2.0 remote unlocking (`mlkem768x25519-sha256`, `ecdh-sha2-nistp384`, `ecdsa-sha2-nistp384`, plus deprecated `ecdh-sha2-nistp256`/`ssh-ed25519`/`ecdsa-sha2-nistp256` with warnings, `aes*-ctr`, `hmac-sha2-256*`) of encrypted LUKS2 volumes (`ssh-var-luks`, etc.) with local console coexistence and interface teardown before `switch_root`.
+- ~~**Network bring-up & remote SSH unlock**~~ *(implemented)*: Early NIC link-up, pure-Rust DHCPv4 / static IPv4 (`ip=`), and pure-Rust SSH-2.0 remote unlocking (`mlkem768x25519-sha256`, `ecdh-sha2-nistp384`, `ecdsa-sha2-nistp384`, plus deprecated `ecdh-sha2-nistp256`/`ssh-ed25519`/`ecdsa-sha2-nistp256` with warnings, `aes*-ctr`, `hmac-sha2-256*`) of encrypted LUKS1/LUKS2 volumes (`ssh-var-luks`, etc.) with local console coexistence and interface teardown before `switch_root`.
 - ~~**`dm-verity` verified rootfs**~~ *(implemented)*: Verified read-only `dm-verity` rootfs mounting (superblock parsing, `DM_READONLY_FLAG`, `roothash=` / `systemd.verity*`, and PKCS#7 `dm-verity-sig` keyring verification).
-- ~~**First-boot SELinux relabeling**~~ *(implemented)*: Running `setfiles` on first boot when `/.autorelabel` or `autorelabel` is active, remounting `ro` rootfs temporarily `rw` and removing `/.autorelabel` on success.
-- ~~**Additional storage, firmware & module formats**~~ *(implemented)*: Firmware bundling (`/lib/firmware` from `.modinfo` and explicit/glob configs), `.ko.xz` module decompression, pure-Rust LVM2 & software RAID (`md`) assembly, and ZFS pool import/root mounting (`root=ZFS=...`).
+- ~~**Additional storage, firmware & module formats**~~ *(implemented)*: Opt-in firmware bundling (`/lib/firmware` from `.modinfo` via `--bundle-firmware` and explicit/glob configs), `.ko.xz` module decompression, and pure-Rust LVM2 & software RAID (`md`) assembly.
 - ~~**Coordinated prompts, smoother FIDO2 boot, GPT autodiscovery & hibernation resume**~~ *(implemented)*: Silent CTAP2 FIDO2 credential pre-checking before PIN/touch prompts, concurrent cancellable unlock prompts across TPM2/FIDO2/console/SSH (including `CTAPHID_CANCEL`), Discoverable Partitions Spec GPT root autodiscovery (`root=gpt-auto`), and hibernation resume (`resume=`, `resume_offset=`, `noresume`).
 - ~~**LUKS1, keyfiles, detached headers & Clevis bindings**~~ *(implemented)*: Legacy LUKS1 volume unlocking (`PBKDF2-HMAC-{SHA1,SHA256,SHA512}`, `AES-XTS`, `AES-CBC` plain/plain64/ESSIV), keyfile-based unlocking (`rd.luks.key=`, `cryptkey=`, `keyfile-offset=`, `keyfile-size=`), detached LUKS1/LUKS2 headers (`header=`, `rd.luks.header=`, `cryptheader=`), and pure-Rust Clevis Tang (NBDE) automatic unlock bindings (`ECDH-ES` + `ECMR` + `A128GCM`/`A256GCM`) across LUKS2 tokens and LUKS1 LUKSMeta.
-- ~~**Remote SSH unlock for native encrypted ZFS roots**~~ *(implemented)*: Wire the initramfs SSH-2.0 unlock server into `zfs load-key` so encrypted ZFS root datasets can be unlocked remotely over SSH in addition to local passphrases and bundled keyfiles.
 - ~~**Image file reading & unpacking commands**~~ *(implemented)*: Extend the `rooster` CLI beyond `inspect` / `--list` with built-in subcommands to read (`cat`) individual files from and unpack/extract (`extract`) initramfs images.
-- **`/etc/crypttab` support**: Parse `/etc/crypttab` mappings and automatically bundle FIDO2 support when `fido2-device=` is configured.
+- **`/etc/crypttab` support**: Parse `/etc/crypttab` mappings (respecting `x-initrd.attach` / root-only volumes) and automatically bundle FIDO2 support when `fido2-device=` is configured.
 - **Direct `root=` references to LUKS containers**: Auto-unlock when `root=<spec>` points directly to a LUKS volume without requiring `rd.luks.*` or `cryptdevice=` (in addition to GPT-autodiscovered LUKS partitions).
 - **Shared passphrase caching**: Cache successfully entered passphrases across multiple related encrypted volumes during boot.
 - **Additional Clevis policies**: Support `tpm2`, `sss` (Shamir's Secret Sharing), and other non-Tang Clevis pins (currently only `tang` is supported; TPM2 is handled via `systemd-tpm2` tokens).
 - **Multi-device Btrfs scanning**: Register Btrfs member block devices via `/dev/btrfs-control` (`BTRFS_IOC_SCAN_DEV`) before mounting multi-device Btrfs roots.
-- **`HWPATH=` and `WWID=` device specifiers**: Support hardware-path and WWID device matching alongside path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, `ZFS=`, and `gpt-auto`.
+- **`HWPATH=` and `WWID=` device specifiers**: Support hardware-path and WWID device matching alongside path, `UUID=`, `PARTUUID=`, `LABEL=`, `PARTLABEL=`, `major:minor`, and `gpt-auto`.
 - ~~**Emergency shell**~~ *(implemented)*: Option to bundle `busybox` and drop into a recovery shell on boot failure (`--enable-emergency-shell`, `--busybox`, `[emergency_shell]`, `rd.shell=0|1` / `rooster.shell=0|1`), supporting manual `/newroot` recovery and `switch_root` on clean exit.
 - **Configurable log destinations & network log retrieval**: Support `console` log sinks (e.g., `rooster.log=debug,console`) and network log retrieval for unbootable machines (currently `rooster.debug` / `rd.debug` logs to `/dev/kmsg` with `stderr` fallback).
 - **Concurrent non-interactive token racing & FIDO2 hotplug waiting**: Race non-interactive tokens (TPM2, Clevis) concurrently in the background with delayed missing-token hints and hotplug waiting if a FIDO2 key is inserted after the initial scan.

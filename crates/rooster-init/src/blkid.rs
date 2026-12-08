@@ -53,15 +53,13 @@ impl<T: AsRef<[u8]>> ReadAt for io::Cursor<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeOpts {
     pub check_md_tail: bool,
-    pub check_zfs: bool,
 }
 
 impl ProbeOpts {
-    #[cfg(any(test, feature = "verity", feature = "zfs"))]
+    #[cfg(any(test, feature = "verity"))]
     pub const fn all() -> Self {
         Self {
             check_md_tail: true,
-            check_zfs: true,
         }
     }
 
@@ -70,11 +68,6 @@ impl ProbeOpts {
             check_md_tail: cfg!(feature = "mdraid")
                 && params.md_enabled
                 && (config.mdraid.enable || !params.md_uuids.is_empty()),
-            check_zfs: cfg!(feature = "zfs")
-                && params.zfs_enabled
-                && (config.zfs.enable
-                    || matches!(params.root, Some(RootSpec::Zfs(_)))
-                    || params.rootfstype.as_deref() == Some("zfs")),
         }
     }
 }
@@ -461,40 +454,6 @@ fn probe_mdraid_tail<R: ReadAt>(
     Ok(None)
 }
 
-fn probe_zfs_member<R: ReadAt>(reader: &mut R) -> io::Result<Option<FsInfo>> {
-    const ZFS_UBERBLOCK_MAGIC: u64 = 0x00ba_b10c;
-    let mut nv_hdr = [0u8; 4];
-    if !read_at(reader, 0x4000, &mut nv_hdr)? {
-        return Ok(None);
-    }
-    let valid_nv_hdr = nv_hdr == [0x01, 0x00, 0x00, 0x00]
-        || nv_hdr == [0x01, 0x01, 0x00, 0x00]
-        || nv_hdr == [0x00, 0x00, 0x00, 0x01];
-    if !valid_nv_hdr {
-        return Ok(None);
-    }
-
-    let mut ub_area = vec![0u8; 128 * 1024];
-    let n = read_at_up_to(reader, 0x20000, &mut ub_area)?;
-    for slot in 0..128usize {
-        let off = slot * 1024;
-        if off + 8 > n {
-            break;
-        }
-        let ub_buf: [u8; 8] = ub_area[off..off + 8].try_into().unwrap();
-        let magic_le = u64::from_le_bytes(ub_buf);
-        let magic_be = u64::from_be_bytes(ub_buf);
-        if magic_le == ZFS_UBERBLOCK_MAGIC || magic_be == ZFS_UBERBLOCK_MAGIC {
-            return Ok(Some(FsInfo {
-                fs_type: "zfs_member",
-                uuid: None,
-                label: None,
-            }));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 pub fn probe_filesystem<R: ReadAt>(reader: &mut R) -> io::Result<Option<FsInfo>> {
     probe_filesystem_with_opts(reader, ProbeOpts::all())
@@ -508,13 +467,13 @@ pub fn probe_filesystem_with_opts<R: ReadAt>(
     let head_len = read_at_up_to(reader, 0, &mut head_buf)?;
     let head = &head_buf[..head_len];
 
-    // 0. Check container/volume signatures first (MD RAID, LVM2 PV, ZFS vdev) so
-    // raw RAID/PV/ZFS member partitions are not misidentified as inner filesystems.
+    // 0. Check container/volume signatures first (MD RAID, LVM2 PV) so
+    // raw RAID/PV member partitions are not misidentified as inner filesystems.
     if let Some(info) = probe_mdraid_head(head) {
         return Ok(Some(info));
     }
 
-    let dev_size = if opts.check_md_tail || opts.check_zfs {
+    let dev_size = if opts.check_md_tail {
         Some(reader.stream_len_bytes()?)
     } else {
         None
@@ -527,13 +486,6 @@ pub fn probe_filesystem_with_opts<R: ReadAt>(
         return Ok(Some(info));
     }
     if let Some(info) = probe_lvm2_pv_from_head(head) {
-        return Ok(Some(info));
-    }
-    if opts.check_zfs
-        && let Some(sz) = dev_size
-        && sz >= 0x20008
-        && let Some(info) = probe_zfs_member(reader)?
-    {
         return Ok(Some(info));
     }
 
@@ -1031,7 +983,7 @@ fn probe_dev_fs(dev_path: &Path, opts: ProbeOpts) -> Option<FsInfo> {
     probe_filesystem_with_opts(&mut file, opts).ok().flatten()
 }
 
-#[cfg(any(feature = "verity", feature = "zfs"))]
+#[cfg(feature = "verity")]
 pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
     if is_zero_size_block_dev(dev_name) {
         return None;
@@ -1282,7 +1234,6 @@ pub fn probe_block_device_for_spec(
                 major_minor,
             })
         }
-        RootSpec::Zfs(_) => None,
     }
 }
 
@@ -1323,7 +1274,6 @@ pub fn matches_root_spec(probe: &DeviceProbe, spec: &RootSpec) -> bool {
                 .is_some_and(|g| g.eq_ignore_ascii_case(target_guid))
                 && (probe.gpt_flags & GPT_FLAG_NO_AUTO) == 0
         }
-        RootSpec::Zfs(_) => false,
     }
 }
 
@@ -1575,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn probes_lvm2_mdraid_and_zfs_members() {
+    fn probes_lvm2_and_mdraid_members() {
         // LVM2 PV at sector 1 (offset 512)
         let mut lvm = vec![0u8; 4096];
         lvm[512..520].copy_from_slice(b"LABELONE");
@@ -1618,17 +1568,10 @@ mod tests {
         let md10_info = probe_filesystem(&mut Cursor::new(md10)).unwrap().unwrap();
         assert_eq!(md10_info.fs_type, "linux_raid_member");
         assert_eq!(md10_info.label.as_deref(), Some("md0"));
-
-        // ZFS vdev label 0
-        let mut zfs = vec![0u8; 0x40000];
-        zfs[0x4000..0x4004].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
-        zfs[0x20800..0x20808].copy_from_slice(&0x00ba_b10cu64.to_le_bytes());
-        let zfs_info = probe_filesystem(&mut Cursor::new(zfs)).unwrap().unwrap();
-        assert_eq!(zfs_info.fs_type, "zfs_member");
     }
 
     #[test]
-    fn probe_opts_skips_tail_and_zfs_seeks_when_disabled() {
+    fn probe_opts_skips_tail_seeks_when_disabled() {
         struct CountingSeekReader {
             inner: Cursor<Vec<u8>>,
             end_seeks: usize,
@@ -1647,7 +1590,6 @@ mod tests {
 
         let fast_opts = ProbeOpts {
             check_md_tail: false,
-            check_zfs: false,
         };
 
         // Ext4 superblock detected with zero SeekFrom::End calls.
@@ -1673,16 +1615,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(md_info.fs_type, "linux_raid_member");
-
-        // ZFS is skipped when check_zfs=false.
-        let mut zfs = vec![0u8; 0x40000];
-        zfs[0x4000..0x4004].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
-        zfs[0x20800..0x20808].copy_from_slice(&0x00ba_b10cu64.to_le_bytes());
-        assert!(
-            probe_filesystem_with_opts(&mut Cursor::new(zfs), fast_opts)
-                .unwrap()
-                .is_none()
-        );
     }
 
     fn encode_gpt_guid(guid: &str) -> [u8; 16] {

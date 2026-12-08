@@ -8,7 +8,6 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -350,14 +349,13 @@ fn assemble_single_array(members: &[MdMember], logger: &Logger) -> io::Result<()
     Ok(())
 }
 
-fn find_mdadm_binary() -> Option<&'static Path> {
-    for p in ["/sbin/mdadm", "/usr/sbin/mdadm"] {
-        let path = Path::new(p);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+pub fn has_all_array_members(members: &[MdMember]) -> bool {
+    let expected = members
+        .iter()
+        .map(|m| m.sb.raid_disks as usize)
+        .max()
+        .unwrap_or(0);
+    expected > 0 && members.len() >= expected
 }
 
 pub fn assemble_mdraid(
@@ -437,9 +435,21 @@ pub fn assemble_mdraid(
     }
 
     let mut assembled = 0usize;
-    let mut need_mdadm_fallback = false;
 
     for (uuid_hex, members) in arrays {
+        if !has_all_array_members(&members) {
+            let expected = members
+                .iter()
+                .map(|m| m.sb.raid_disks as usize)
+                .max()
+                .unwrap_or(0);
+            logger.debug(&format!(
+                "deferring MD RAID array {uuid_hex}: found {}/{expected} members",
+                members.len()
+            ));
+            continue;
+        }
+
         if let Some(first) = members.first()
             && let Some(pmod) = personality_module_for_level(first.sb.level)
             && let Err(e) = loader.load_module(pmod, Some(logger))
@@ -452,23 +462,8 @@ pub fn assemble_mdraid(
         match assemble_single_array(&members, logger) {
             Ok(()) => assembled += 1,
             Err(e) => {
-                logger.warn(&format!(
-                    "pure-Rust MD RAID assembly for {uuid_hex} failed: {e}"
-                ));
-                need_mdadm_fallback = true;
+                logger.warn(&format!("MD RAID assembly for {uuid_hex} failed: {e}"));
             }
-        }
-    }
-
-    if need_mdadm_fallback && let Some(mdadm_bin) = find_mdadm_binary() {
-        logger.info("invoking mdadm --assemble --scan --run fallback");
-        match Command::new(mdadm_bin)
-            .args(["--assemble", "--scan", "--run"])
-            .status()
-        {
-            Ok(status) if status.success() => assembled += 1,
-            Ok(status) => logger.warn(&format!("mdadm exited with {status}")),
-            Err(e) => logger.warn(&format!("failed to invoke mdadm: {e}")),
         }
     }
 
@@ -576,5 +571,37 @@ mod tests {
             normalize_md_uuid("11112222-3333-4444-5555-666677778888"),
             "11112222333344445555666677778888"
         );
+    }
+
+    #[test]
+    fn defers_partial_md_array_until_all_raid_disks_present() {
+        let dev_len = 64 * 1024;
+        let sb0 = parse_md_superblock_1(
+            &mut Cursor::new(build_synthetic_sb_1(2, dev_len, 0, 10, b"root")),
+            dev_len as u64,
+        )
+        .unwrap()
+        .unwrap();
+        let sb1 = parse_md_superblock_1(
+            &mut Cursor::new(build_synthetic_sb_1(2, dev_len, 1, 10, b"root")),
+            dev_len as u64,
+        )
+        .unwrap()
+        .unwrap();
+
+        let m0 = MdMember {
+            dev_path: PathBuf::from("/dev/vda"),
+            major_minor: (254, 0),
+            sb: sb0,
+        };
+        let m1 = MdMember {
+            dev_path: PathBuf::from("/dev/vdb"),
+            major_minor: (254, 16),
+            sb: sb1,
+        };
+
+        assert!(!has_all_array_members(&[]));
+        assert!(!has_all_array_members(std::slice::from_ref(&m0)));
+        assert!(has_all_array_members(&[m0, m1]));
     }
 }
