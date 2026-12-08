@@ -1,12 +1,12 @@
-use crate::blkid::{is_zero_size_block_dev, read_uevent_info};
+use crate::blkid::{ReadAt, is_zero_size_block_dev, read_at, read_at_up_to, read_uevent_info};
 use crate::dm::{self, DmTarget};
-use crate::log::Logger;
+use crate::log::{Logger, debug_log};
 use crate::modules::{KernelBackend, ModuleLoader};
 use crate::wait_for_dm_control;
 use rooster_common::cmdline::BootParams;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
@@ -85,31 +85,20 @@ pub struct VolumeGroup {
     pub logical_volumes: Vec<LogicalVolume>,
 }
 
-fn read_exact_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
-    r.seek(SeekFrom::Start(offset))?;
-    let mut done = 0;
-    while done < buf.len() {
-        match r.read(&mut buf[done..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => done += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
-}
-
-pub fn parse_pv_label<R: Read + Seek>(reader: &mut R) -> io::Result<Option<PvLabel>> {
-    let mut sector = [0u8; 512];
-    for s in 0..4u64 {
-        if !read_exact_at(reader, s * 512, &mut sector)? {
+pub fn parse_pv_label<R: ReadAt>(reader: &mut R) -> io::Result<Option<PvLabel>> {
+    let mut buf = [0u8; 2048];
+    let n = read_at_up_to(reader, 0, &mut buf)?;
+    for s in 0..4usize {
+        let start = s * 512;
+        if start + 512 > n {
             break;
         }
+        let sector = &buf[start..start + 512];
         if &sector[0..8] != b"LABELONE" || &sector[24..32] != b"LVM2 001" {
             continue;
         }
         let sector_xl = u64::from_le_bytes(sector[8..16].try_into().unwrap());
-        if sector_xl != s {
+        if sector_xl != s as u64 {
             continue;
         }
         let stored_crc = u32::from_le_bytes(sector[16..20].try_into().unwrap());
@@ -161,7 +150,7 @@ pub fn parse_pv_label<R: Read + Seek>(reader: &mut R) -> io::Result<Option<PvLab
     Ok(None)
 }
 
-pub fn read_mda_text<R: Read + Seek>(
+pub fn read_mda_text<R: ReadAt>(
     reader: &mut R,
     mda_offset: u64,
     mda_size: u64,
@@ -170,7 +159,7 @@ pub fn read_mda_text<R: Read + Seek>(
         return Ok(None);
     }
     let mut hdr = [0u8; 512];
-    if !read_exact_at(reader, mda_offset, &mut hdr)? {
+    if !read_at(reader, mda_offset, &mut hdr)? {
         return Ok(None);
     }
     let stored_crc = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
@@ -211,15 +200,15 @@ pub fn read_mda_text<R: Read + Seek>(
         let mut buf = vec![0u8; sz_usize];
         let first_avail = mda_size - raw_off;
         if raw_sz <= first_avail {
-            if !read_exact_at(reader, mda_offset + raw_off, &mut buf)? {
+            if !read_at(reader, mda_offset + raw_off, &mut buf)? {
                 continue;
             }
         } else {
             let first_len = first_avail as usize;
-            if !read_exact_at(reader, mda_offset + raw_off, &mut buf[..first_len])? {
+            if !read_at(reader, mda_offset + raw_off, &mut buf[..first_len])? {
                 continue;
             }
-            if !read_exact_at(reader, mda_offset + 512, &mut buf[first_len..])? {
+            if !read_at(reader, mda_offset + 512, &mut buf[first_len..])? {
                 continue;
             }
         }
@@ -687,9 +676,7 @@ pub fn assemble_lvm(
     }
 
     if let Err(e) = loader.load_module("dm_mod", Some(logger)) {
-        logger.debug(&format!(
-            "module 'dm_mod' not loaded (may be built-in): {e}"
-        ));
+        debug_log!(logger, "module 'dm_mod' not loaded (may be built-in): {e}");
     }
     if let Err(e) = wait_for_dm_control() {
         logger.warn(&format!("LVM assembly skipped: {e}"));
@@ -718,10 +705,7 @@ pub fn assemble_lvm(
                             vg.name, lv.name
                         ));
                     } else {
-                        logger.debug(&format!(
-                            "skipping LVM LV {}/{}: {reason}",
-                            vg.name, lv.name
-                        ));
+                        debug_log!(logger, "skipping LVM LV {}/{}: {reason}", vg.name, lv.name);
                     }
                     continue;
                 }

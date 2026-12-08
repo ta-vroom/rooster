@@ -43,7 +43,7 @@ use crate::blkid::{
     DeviceProbe, PartitionCache, ProbeOpts, UeventHint, matches_root_spec,
     probe_block_device_for_spec,
 };
-use crate::log::Logger;
+use crate::log::{Logger, debug_log};
 use crate::modules::{KernelBackend, ModuleLoader};
 #[cfg(feature = "ssh")]
 use crate::ssh::{HostKey, SshUnlockServer, parse_authorized_keys, parse_openssh_private_key};
@@ -153,6 +153,7 @@ pub(crate) fn read_init_config() -> InitConfig {
 fn scan_existing_block_devices(
     spec: &RootSpec,
     probe_opts: ProbeOpts,
+    mut storage_cache: Option<&mut StorageScanCache>,
     logger: &Logger,
 ) -> Option<DeviceProbe> {
     if let RootSpec::Path(p) = spec {
@@ -170,9 +171,13 @@ fn scan_existing_block_devices(
             });
         if let Some(name) = candidate
             && let Some(probe) = probe_block_device_for_spec(&name, spec, probe_opts, None, None)
-            && matches_root_spec(&probe, spec)
         {
-            return Some(probe);
+            if let Some(ref mut cache) = storage_cache {
+                cache.record_probe(&name, probe.fs.as_ref(), probe_opts);
+            }
+            if matches_root_spec(&probe, spec) {
+                return Some(probe);
+            }
         }
     }
 
@@ -194,12 +199,16 @@ fn scan_existing_block_devices(
         if let Some(probe) =
             probe_block_device_for_spec(&name, spec, probe_opts, None, Some(&mut part_cache))
         {
-            logger.debug(&format!(
+            debug_log!(
+                logger,
                 "probed {}: fs={:?} partuuid={:?}",
                 probe.dev_path.display(),
                 probe.fs.as_ref().map(|f| f.fs_type),
                 probe.part_uuid
-            ));
+            );
+            if let Some(ref mut cache) = storage_cache {
+                cache.record_probe(&name, probe.fs.as_ref(), probe_opts);
+            }
             if matches_root_spec(&probe, spec) {
                 return Some(probe);
             }
@@ -212,8 +221,12 @@ fn scan_existing_block_devices(
 struct StorageScanCache {
     #[cfg(feature = "mdraid")]
     non_md: std::collections::HashSet<String>,
+    #[cfg(feature = "mdraid")]
+    saw_md_member: bool,
     #[cfg(feature = "lvm")]
     non_lvm: std::collections::HashSet<String>,
+    #[cfg(feature = "lvm")]
+    saw_lvm_member: bool,
 }
 
 impl StorageScanCache {
@@ -225,42 +238,98 @@ impl StorageScanCache {
         #[cfg(not(any(feature = "mdraid", feature = "lvm")))]
         let _ = dev;
     }
+
+    fn record_probe(
+        &mut self,
+        dev: &str,
+        fs: Option<&crate::blkid::FsInfo>,
+        probe_opts: ProbeOpts,
+    ) {
+        let fs_type = fs.map(|f| f.fs_type);
+        #[cfg(feature = "lvm")]
+        {
+            if fs_type == Some("LVM2_member") {
+                self.saw_lvm_member = true;
+            } else {
+                self.non_lvm.insert(dev.to_string());
+            }
+        }
+        #[cfg(feature = "mdraid")]
+        {
+            if fs_type == Some("linux_raid_member") {
+                self.saw_md_member = true;
+            } else if fs_type.is_some() || probe_opts.check_md_tail {
+                self.non_md.insert(dev.to_string());
+            }
+        }
+        #[cfg(not(any(feature = "mdraid", feature = "lvm")))]
+        let _ = (dev, fs_type, probe_opts);
+    }
 }
 
 fn assemble_storage(
     params: &BootParams,
+    config: &InitConfig,
+    spec: Option<&RootSpec>,
+    force_scan: bool,
     loader: &mut ModuleLoader<KernelBackend>,
     cache: &mut StorageScanCache,
     logger: &Logger,
 ) -> bool {
     #[cfg(not(any(feature = "mdraid", feature = "lvm")))]
     {
-        let _ = (params, loader, cache, logger);
+        let _ = (params, config, spec, force_scan, loader, cache, logger);
         false
     }
     #[cfg(any(feature = "mdraid", feature = "lvm"))]
     {
+        let _ = (config, spec, force_scan);
         let mut changed = false;
         #[cfg(feature = "mdraid")]
-        if params.md_enabled
-            && mdraid::assemble_mdraid(params, loader, &mut cache.non_md, logger) > 0
         {
-            changed = true;
+            let should_md = force_scan
+                || config.mdraid.enable
+                || !params.md_uuids.is_empty()
+                || cache.saw_md_member
+                || matches!(spec, Some(RootSpec::Path(p)) if p.starts_with("/dev/md"));
+            if params.md_enabled
+                && should_md
+                && mdraid::assemble_mdraid(params, loader, &mut cache.non_md, logger) > 0
+            {
+                changed = true;
+            }
         }
         #[cfg(feature = "lvm")]
-        if params.lvm_enabled && lvm::assemble_lvm(params, loader, &mut cache.non_lvm, logger) > 0 {
-            changed = true;
+        {
+            let should_lvm = force_scan
+                || config.lvm.enable
+                || !params.lvm_vgs.is_empty()
+                || !params.lvm_lvs.is_empty()
+                || cache.saw_lvm_member
+                || matches!(
+                    spec,
+                    Some(RootSpec::Path(p))
+                        if p.starts_with("/dev/mapper/") || p.starts_with("/dev/dm-")
+                );
+            if params.lvm_enabled
+                && should_lvm
+                && lvm::assemble_lvm(params, loader, &mut cache.non_lvm, logger) > 0
+            {
+                changed = true;
+            }
         }
         changed
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_uevent_for_spec(
     ev: &Uevent,
     spec: &RootSpec,
     probe_opts: ProbeOpts,
     loader: &mut ModuleLoader<KernelBackend>,
     storage_cache: &mut StorageScanCache,
+    part_cache: &mut PartitionCache,
     logger: &Logger,
 ) -> (Option<DeviceProbe>, bool) {
     if let Some(ref modalias) = ev.modalias {
@@ -273,50 +342,68 @@ fn handle_uevent_for_spec(
         let short = devname.rsplit('/').next().unwrap_or(devname);
         if ev.action == "change" {
             storage_cache.invalidate(short);
+            part_cache.invalidate(short);
         }
         let hint = UeventHint {
             major_minor: ev.major.zip(ev.minor),
             partn: ev.partn,
             part_label: ev.partname.as_deref(),
         };
-        if let Some(probe) = probe_block_device_for_spec(short, spec, probe_opts, Some(&hint), None)
-            && matches_root_spec(&probe, spec)
+        if let Some(probe) =
+            probe_block_device_for_spec(short, spec, probe_opts, Some(&hint), Some(part_cache))
         {
-            return (Some(probe), true);
+            storage_cache.record_probe(short, probe.fs.as_ref(), probe_opts);
+            if matches_root_spec(&probe, spec) {
+                return (Some(probe), true);
+            }
         }
         return (None, true);
     }
     (None, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_block_device(
     spec: &RootSpec,
     probe_opts: ProbeOpts,
     params: &BootParams,
+    config: &InitConfig,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> Option<DeviceProbe> {
-    if let Some(found) = scan_existing_block_devices(spec, probe_opts, logger) {
+    let mut storage_cache = StorageScanCache::default();
+    if let Some(found) =
+        scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
+    {
         return Some(found);
     }
-    let mut storage_cache = StorageScanCache::default();
     // Start netlink + background coldplug before storage assembly so uevents queue up immediately.
-    let _ = listener.ensure_started();
-    if assemble_storage(params, loader, &mut storage_cache, logger)
-        && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
+    let _ = listener.ensure_started_with_buses(loader.alias_bus_prefixes());
+    if assemble_storage(
+        params,
+        config,
+        Some(spec),
+        false,
+        loader,
+        &mut storage_cache,
+        logger,
+    ) && let Some(found) =
+        scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
     {
         return Some(found);
     }
 
+    let mut part_cache = PartitionCache::default();
     let deadline = Instant::now() + timeout;
+    let mut fallback_ms = 10u64;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let poll_ms = remaining.as_millis().min(200) as i32;
+        let poll_ms = remaining.as_millis().min(fallback_ms as u128) as i32;
         match listener.poll_event(poll_ms) {
             Ok(Some(ev)) => {
                 let (found, mut saw_block) = handle_uevent_for_spec(
@@ -325,6 +412,7 @@ fn discover_block_device(
                     probe_opts,
                     loader,
                     &mut storage_cache,
+                    &mut part_cache,
                     logger,
                 );
                 if let Some(probe) = found {
@@ -337,6 +425,7 @@ fn discover_block_device(
                         probe_opts,
                         loader,
                         &mut storage_cache,
+                        &mut part_cache,
                         logger,
                     );
                     if let Some(probe) = q_found {
@@ -344,19 +433,44 @@ fn discover_block_device(
                     }
                     saw_block |= q_block;
                 }
-                if saw_block
-                    && assemble_storage(params, loader, &mut storage_cache, logger)
-                    && let Some(found) = scan_existing_block_devices(spec, probe_opts, logger)
-                {
-                    return Some(found);
+                if saw_block {
+                    fallback_ms = 10;
+                    if assemble_storage(
+                        params,
+                        config,
+                        Some(spec),
+                        false,
+                        loader,
+                        &mut storage_cache,
+                        logger,
+                    ) && let Some(found) = scan_existing_block_devices(
+                        spec,
+                        probe_opts,
+                        Some(&mut storage_cache),
+                        logger,
+                    ) {
+                        return Some(found);
+                    }
                 }
             }
             Ok(None) => {
-                // Periodic fallback scan in case a device node appeared slightly after uevent.
-                let _ = assemble_storage(params, loader, &mut storage_cache, logger);
-                if let Some(found) = scan_existing_block_devices(spec, probe_opts, logger) {
+                // Periodic fallback scan in case a device node appeared slightly after uevent,
+                // or storage is assembled over unconfigured LVM/MD devices in universal builds.
+                let _ = assemble_storage(
+                    params,
+                    config,
+                    Some(spec),
+                    true,
+                    loader,
+                    &mut storage_cache,
+                    logger,
+                );
+                if let Some(found) =
+                    scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
+                {
                     return Some(found);
                 }
+                fallback_ms = (fallback_ms * 2).min(200);
             }
             Err(e) => {
                 logger.warn(&format!("uevent poll error: {e}"));
@@ -365,8 +479,16 @@ fn discover_block_device(
         }
     }
 
-    let _ = assemble_storage(params, loader, &mut storage_cache, logger);
-    scan_existing_block_devices(spec, probe_opts, logger)
+    let _ = assemble_storage(
+        params,
+        config,
+        Some(spec),
+        true,
+        loader,
+        &mut storage_cache,
+        logger,
+    );
+    scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
 }
 
 fn mount_root(
@@ -422,7 +544,8 @@ fn mount_root(
     };
 
     let dev_str = probe.dev_path.to_string_lossy();
-    logger.debug(&format!(
+    debug_log!(
+        logger,
         "mounting {} as {} ({}) onto /newroot",
         dev_str,
         fstype,
@@ -431,7 +554,7 @@ fn mount_root(
         } else {
             "rw"
         }
-    ));
+    );
 
     match syscall::mount(
         Some(&dev_str),
@@ -461,9 +584,10 @@ fn mount_root(
 fn load_dm_crypt_modules(cipher: &str, loader: &mut ModuleLoader<KernelBackend>, logger: &Logger) {
     for mod_name in ["dm_mod", "dm_crypt"] {
         if let Err(e) = loader.load_module(mod_name, Some(logger)) {
-            logger.debug(&format!(
+            debug_log!(
+                logger,
                 "module '{mod_name}' not loaded (may be built-in): {e}"
-            ));
+            );
         }
     }
 
@@ -506,9 +630,10 @@ fn load_dm_verity_modules(
 ) {
     for mod_name in ["dm_mod", "dm_verity", "dm_bufio"] {
         if let Err(e) = loader.load_module(mod_name, Some(logger)) {
-            logger.debug(&format!(
+            debug_log!(
+                logger,
                 "module '{mod_name}' not loaded (may be built-in): {e}"
-            ));
+            );
         }
     }
 
@@ -567,13 +692,14 @@ fn read_from_device_file(
     mount_tag: &str,
     probe_opts: ProbeOpts,
     params: &BootParams,
+    config: &InitConfig,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> io::Result<Zeroizing<Vec<u8>>> {
     let probe = discover_block_device(
-        dev_spec, probe_opts, params, loader, listener, timeout, logger,
+        dev_spec, probe_opts, params, config, loader, listener, timeout, logger,
     )
     .ok_or_else(|| {
         io::Error::new(
@@ -648,6 +774,7 @@ fn resolve_luks_header_path(
     vol_idx: usize,
     probe_opts: ProbeOpts,
     params: &BootParams,
+    config: &InitConfig,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
@@ -672,14 +799,15 @@ fn resolve_luks_header_path(
             Ok((path, None))
         }
         LuksHeaderSource::PathOrDevice(spec) => {
-            let hdr_probe =
-                discover_block_device(spec, probe_opts, params, loader, listener, timeout, logger)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("timed out waiting for detached LUKS header device ({spec:?})"),
-                        )
-                    })?;
+            let hdr_probe = discover_block_device(
+                spec, probe_opts, params, config, loader, listener, timeout, logger,
+            )
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out waiting for detached LUKS header device ({spec:?})"),
+                )
+            })?;
             Ok((hdr_probe.dev_path, None))
         }
         LuksHeaderSource::DeviceFile {
@@ -696,6 +824,7 @@ fn resolve_luks_header_path(
                 &format!("hdr-{vol_idx}"),
                 probe_opts,
                 params,
+                config,
                 loader,
                 listener,
                 timeout,
@@ -723,6 +852,7 @@ fn preload_luks_keyfiles(
     vol_idx: usize,
     probe_opts: ProbeOpts,
     params: &BootParams,
+    config: &InitConfig,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
@@ -736,7 +866,7 @@ fn preload_luks_keyfiles(
             }
             KeyfileSource::RawDevice { device } => {
                 match discover_block_device(
-                    device, probe_opts, params, loader, listener, timeout, logger,
+                    device, probe_opts, params, config, loader, listener, timeout, logger,
                 ) {
                     Some(dev_probe) => read_file_slice(&dev_probe.dev_path, kf.offset, kf.size),
                     None => Err(io::Error::new(
@@ -758,6 +888,7 @@ fn preload_luks_keyfiles(
                 &format!("kf-{vol_idx}-{kf_idx}"),
                 probe_opts,
                 params,
+                config,
                 loader,
                 listener,
                 timeout,
@@ -766,12 +897,13 @@ fn preload_luks_keyfiles(
         };
         match res {
             Ok(bytes) => {
-                logger.debug(&format!(
+                debug_log!(
+                    logger,
                     "loaded keyfile #{} ({} bytes) for {}",
                     kf_idx + 1,
                     bytes.len(),
                     mapping.name
-                ));
+                );
                 loaded.push(bytes);
             }
             Err(e) => {
@@ -792,6 +924,7 @@ fn unlock_luks_mappings(
     mappings: &[LuksMapping],
     probe_opts: ProbeOpts,
     params: &BootParams,
+    config: &InitConfig,
     enable_tpm2: bool,
     enable_fido2: bool,
     enable_clevis: bool,
@@ -811,6 +944,7 @@ fn unlock_luks_mappings(
             &mapping.device,
             probe_opts,
             params,
+            config,
             loader,
             listener,
             timeout,
@@ -839,6 +973,7 @@ fn unlock_luks_mappings(
             vol_idx,
             probe_opts,
             params,
+            config,
             loader,
             listener,
             timeout,
@@ -858,16 +993,17 @@ fn unlock_luks_mappings(
                 return Err(e);
             }
         };
-        logger.debug(&format!(
+        debug_log!(
+            logger,
             "LUKS{} header on {}: uuid={} label={:?}",
             header.version(),
             header_path.display(),
             header.uuid(),
             header.label()
-        ));
+        );
 
         let preloaded_keyfiles = preload_luks_keyfiles(
-            mapping, vol_idx, probe_opts, params, loader, listener, timeout, logger,
+            mapping, vol_idx, probe_opts, params, config, loader, listener, timeout, logger,
         );
 
         let unlocked_res = prompt::coordinate_luks_unlock(
@@ -1084,6 +1220,7 @@ fn discover_gpt_verity_sig_for_hash(
     root_hash: &str,
     probe_opts: ProbeOpts,
     params: &BootParams,
+    config: &InitConfig,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
@@ -1113,9 +1250,9 @@ fn discover_gpt_verity_sig_for_hash(
     let sig_parts = verity::filter_auto_gpt_partitions(&parts, sig_guid);
     for sig_part in sig_parts {
         let spec = blkid::part_spec_for_sibling(&parent_disk, sig_part);
-        let Some(sig_probe) =
-            discover_block_device(&spec, probe_opts, params, loader, listener, timeout, logger)
-        else {
+        let Some(sig_probe) = discover_block_device(
+            &spec, probe_opts, params, config, loader, listener, timeout, logger,
+        ) else {
             continue;
         };
         match verity::read_verity_sig_partition(&sig_probe.dev_path) {
@@ -1150,13 +1287,14 @@ fn activate_verity_and_mount(
     verity_options: &[String],
     probe_opts: ProbeOpts,
     params: &BootParams,
+    config: &InitConfig,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
 ) -> io::Result<(PathBuf, libc::c_ulong)> {
     let data_probe = discover_block_device(
-        data_spec, probe_opts, params, loader, listener, timeout, logger,
+        data_spec, probe_opts, params, config, loader, listener, timeout, logger,
     )
     .ok_or_else(|| {
         io::Error::new(
@@ -1178,7 +1316,7 @@ fn activate_verity_and_mount(
         data_probe.clone()
     } else {
         discover_block_device(
-            hash_spec, probe_opts, params, loader, listener, timeout, logger,
+            hash_spec, probe_opts, params, config, loader, listener, timeout, logger,
         )
         .ok_or_else(|| {
             io::Error::new(
@@ -1202,7 +1340,8 @@ fn activate_verity_and_mount(
     let root_hash = verity::normalize_root_hash(root_hash_raw)?;
     let hash_start_block = verity::compute_hash_start_block(hash_offset, sb.hash_block_size)?;
 
-    logger.debug(&format!(
+    debug_log!(
+        logger,
         "dm-verity superblock on {}: alg={} data_bs={} hash_bs={} data_blocks={} hash_start={}",
         hash_probe.dev_path.display(),
         sb.algorithm,
@@ -1210,16 +1349,17 @@ fn activate_verity_and_mount(
         sb.hash_block_size,
         sb.data_blocks,
         hash_start_block
-    ));
+    );
 
     load_dm_verity_modules(&sb.algorithm, loader, logger);
     wait_for_dm_control()?;
 
     let (key_desc, added_key_id) = if let Some(sig) = root_hash_sig {
         let (desc, key_id) = verity::load_verity_sig_key(verity_name, sig)?;
-        logger.debug(&format!(
+        debug_log!(
+            logger,
             "prepared dm-verity root hash signature key '{desc}' (temporary_id={key_id:?})"
-        ));
+        );
         (Some(desc), key_id)
     } else if params.gpt_auto {
         if let Some(sig) = discover_gpt_verity_sig_for_hash(
@@ -1228,15 +1368,17 @@ fn activate_verity_and_mount(
             &root_hash,
             probe_opts,
             params,
+            config,
             loader,
             listener,
             timeout,
             logger,
         )? {
             let (desc, key_id) = verity::load_verity_sig_key(verity_name, &sig)?;
-            logger.debug(&format!(
+            debug_log!(
+                logger,
                 "prepared dm-verity root hash signature key '{desc}' from GPT verity-sig partition (temporary_id={key_id:?})"
-            ));
+            );
             (Some(desc), key_id)
         } else {
             (None, None)
@@ -1312,6 +1454,7 @@ fn discover_gpt_auto_verity(
     root_probe: &DeviceProbe,
     probe_opts: ProbeOpts,
     params: &BootParams,
+    config: &InitConfig,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
     timeout: Duration,
@@ -1345,9 +1488,9 @@ fn discover_gpt_auto_verity(
     let mut last_sig_err: Option<io::Error> = None;
     for sig_part in sig_parts {
         let spec = blkid::part_spec_for_sibling(&parent_disk, sig_part);
-        let Some(sig_probe) =
-            discover_block_device(&spec, probe_opts, params, loader, listener, timeout, logger)
-        else {
+        let Some(sig_probe) = discover_block_device(
+            &spec, probe_opts, params, config, loader, listener, timeout, logger,
+        ) else {
             last_sig_err = Some(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
@@ -1432,6 +1575,7 @@ fn mount_gpt_auto_verity_root(
         &verity_options,
         probe_opts,
         params,
+        config,
         loader,
         listener,
         timeout,
@@ -1498,6 +1642,7 @@ fn mount_single_verity_root(
             &RootSpec::GptAuto,
             probe_opts,
             params,
+            config,
             loader,
             listener,
             timeout,
@@ -1530,7 +1675,7 @@ fn mount_single_verity_root(
         && params.gpt_auto
         && let Some(verity_guid) = blkid::native_gpt_root_verity_type_guid()
         && let Some(d_probe) = discover_block_device(
-            d_spec, probe_opts, params, loader, listener, timeout, logger,
+            d_spec, probe_opts, params, config, loader, listener, timeout, logger,
         )
         && let Some(parent_disk) = d_probe
             .dev_path
@@ -1586,6 +1731,7 @@ fn mount_single_verity_root(
         &verity_options,
         probe_opts,
         params,
+        config,
         loader,
         listener,
         timeout,
@@ -1606,10 +1752,11 @@ fn trigger_hibernation_resume_to(
         let offset_path = sys_power_dir.join("resume_offset");
         if offset_path.exists() {
             stdfs::write(&offset_path, format!("{off}"))?;
-            logger.debug(&format!(
+            debug_log!(
+                logger,
                 "wrote hibernation resume_offset={off} to {}",
                 offset_path.display()
-            ));
+            );
         } else {
             logger.warn(&format!(
                 "resume_offset={off} specified but {} does not exist",
@@ -1630,6 +1777,7 @@ fn trigger_hibernation_resume_to(
 
 fn maybe_resume_from_hibernation(
     params: &BootParams,
+    config: &InitConfig,
     probe_opts: ProbeOpts,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
@@ -1647,10 +1795,15 @@ fn maybe_resume_from_hibernation(
     logger.info(&format!(
         "probing hibernation resume device ({resume_spec:?})"
     ));
+    let resume_probe_opts = ProbeOpts {
+        check_swap: true,
+        ..probe_opts
+    };
     let Some(probe) = discover_block_device(
         resume_spec,
-        probe_opts,
+        resume_probe_opts,
         params,
+        config,
         loader,
         listener,
         timeout,
@@ -1696,15 +1849,16 @@ fn run() -> io::Result<()> {
     let logger = Logger::new(debug);
     logger.debug("rooster-init starting");
     let features_str = compiled_features_str();
-    logger.debug(&format!(
+    debug_log!(
+        &logger,
         "features: {}",
         if features_str.is_empty() {
             "none"
         } else {
             features_str
         }
-    ));
-    logger.debug(&format!("cmdline: {}", cmdline_str.trim()));
+    );
+    debug_log!(&logger, "cmdline: {}", cmdline_str.trim());
 
     let probe_opts = ProbeOpts::for_boot(&params, &config);
 
@@ -1722,12 +1876,16 @@ fn run() -> io::Result<()> {
         }
     }
 
+    if let Some(ref fstype) = params.rootfstype {
+        loader.preload_module_async(fstype, Some(&logger));
+    }
+
     let listener = UeventListener::new_lazy();
 
     if let Some(delay) = params.rootdelay
         && delay > 0
     {
-        listener.ensure_started()?;
+        listener.ensure_started_with_buses(loader.alias_bus_prefixes())?;
         logger.info(&format!("sleeping rootdelay={delay}s"));
         thread::sleep(Duration::from_secs(delay));
     }
@@ -1754,6 +1912,7 @@ fn run() -> io::Result<()> {
             &RootSpec::GptAuto,
             probe_opts,
             &params,
+            &config,
             &mut loader,
             &listener,
             timeout,
@@ -1782,6 +1941,7 @@ fn run() -> io::Result<()> {
             root_probe,
             probe_opts,
             &params,
+            &config,
             &mut loader,
             &listener,
             timeout,
@@ -1859,6 +2019,7 @@ fn run() -> io::Result<()> {
 
     #[cfg(feature = "net")]
     let mut configured_net = if let Some(ref ip_cfg) = net_cfg {
+        let _ = listener.ensure_started_with_buses(loader.alias_bus_prefixes());
         let net_timeout = Duration::from_secs(config.network.timeout_secs.max(1));
         match net::bring_up_network(ip_cfg, &mut loader, &listener, net_timeout, &logger) {
             Ok(net) => Some(net),
@@ -1898,6 +2059,7 @@ fn run() -> io::Result<()> {
         &effective_luks_mappings,
         probe_opts,
         &params,
+        &config,
         params.luks_tpm2,
         params.luks_fido2,
         params.luks_clevis,
@@ -1932,11 +2094,20 @@ fn run() -> io::Result<()> {
 
     if has_luks_mappings {
         let mut storage_cache = StorageScanCache::default();
-        assemble_storage(&params, &mut loader, &mut storage_cache, &logger);
+        assemble_storage(
+            &params,
+            &config,
+            None,
+            true,
+            &mut loader,
+            &mut storage_cache,
+            &logger,
+        );
     }
 
     maybe_resume_from_hibernation(
         &params,
+        &config,
         probe_opts,
         &mut loader,
         &listener,
@@ -1994,6 +2165,7 @@ fn run() -> io::Result<()> {
                     &mapped_spec,
                     probe_opts,
                     &params,
+                    &config,
                     &mut loader,
                     &listener,
                     timeout,
@@ -2027,6 +2199,7 @@ fn run() -> io::Result<()> {
                 &root_spec,
                 probe_opts,
                 &params,
+                &config,
                 &mut loader,
                 &listener,
                 timeout,
@@ -2044,7 +2217,7 @@ fn run() -> io::Result<()> {
     };
 
     let init_args = vec![params.init.clone()];
-    logger.debug(&format!("switching root to {}", params.init));
+    debug_log!(&logger, "switching root to {}", params.init);
     listener.stop();
     switch_root::switch_root("/newroot", &params.init, &init_args)
 }

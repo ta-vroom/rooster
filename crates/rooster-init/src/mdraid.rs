@@ -1,10 +1,10 @@
-use crate::blkid::{is_zero_size_block_dev, read_uevent_info};
-use crate::log::Logger;
+use crate::blkid::{ReadAt, block_dev_size_bytes, read_at, read_at_up_to, read_uevent_info};
+use crate::log::{Logger, debug_log};
 use crate::modules::{KernelBackend, ModuleLoader};
 use rooster_common::cmdline::BootParams;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -88,36 +88,39 @@ pub fn calc_sb_1_csum(sb_bytes: &[u8]) -> u32 {
     ((folded & 0xffff_ffff) + (folded >> 32)) as u32
 }
 
-fn read_exact_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
-    r.seek(SeekFrom::Start(offset))?;
-    let mut done = 0;
-    while done < buf.len() {
-        match r.read(&mut buf[done..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => done += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
-}
-
-pub fn parse_md_superblock_1<R: Read + Seek>(
+pub fn parse_md_superblock_1<R: ReadAt>(
     reader: &mut R,
     dev_size_bytes: u64,
 ) -> io::Result<Option<MdSuperblock>> {
-    let mut candidates = vec![(4096u64, 2u32), (0u64, 1u32)];
-    if dev_size_bytes >= 16 * 512 {
+    // Read offset 0..4352 once to cover both MD v1.2 (4096) and v1.1 (0) headers.
+    let mut head_buf = [0u8; 4096 + 256];
+    let head_len = read_at_up_to(reader, 0, &mut head_buf)?;
+    let mut tail_hdr = [0u8; 256];
+
+    let mut candidates: [(u64, u32, bool); 3] = [(4096, 2, true), (0, 1, true), (0, 0, false)];
+    let candidate_count = if dev_size_bytes >= 16 * 512 {
         let sectors = dev_size_bytes / 512;
         let off_1_0 = ((sectors - 16) & !7) * 512;
-        candidates.push((off_1_0, 0u32));
-    }
+        candidates[2] = (off_1_0, 0, false);
+        3
+    } else {
+        2
+    };
 
-    let mut hdr = [0u8; 256];
-    for (offset, minor_version) in candidates {
-        if !read_exact_at(reader, offset, &mut hdr)? {
-            continue;
-        }
+    for &(offset, minor_version, in_head) in &candidates[..candidate_count] {
+        let hdr: &[u8] = if in_head {
+            let start = offset as usize;
+            let Some(slice) = head_buf[..head_len].get(start..start + 256) else {
+                continue;
+            };
+            slice
+        } else {
+            if !read_at(reader, offset, &mut tail_hdr)? {
+                continue;
+            }
+            &tail_hdr
+        };
+
         let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
         let major_version = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
         if magic != MD_SB_MAGIC || major_version != 1 {
@@ -129,7 +132,7 @@ pub fn parse_md_superblock_1<R: Read + Seek>(
         }
         let total_len = 256 + max_dev * 2;
         let mut full = vec![0u8; total_len];
-        if !read_exact_at(reader, offset, &mut full)? {
+        if !read_at(reader, offset, &mut full)? {
             continue;
         }
         let stored_csum = u32::from_le_bytes(full[0xd8..0xdc].try_into().unwrap());
@@ -320,11 +323,14 @@ fn assemble_single_array(members: &[MdMember], logger: &Logger) -> io::Result<()
     }
 
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut backoff_ms = 2u64;
     while !md_path.exists() {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             break;
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
     if let Ok(md_file) = OpenOptions::new().read(true).write(true).open(&md_path) {
         let _ = unsafe { libc::ioctl(md_file.as_raw_fd(), BLKRRPART as _) };
@@ -384,11 +390,11 @@ pub fn assemble_mdraid(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("md")
-            || active_slaves.contains(&name)
-            || non_md_cache.contains(&name)
-            || is_zero_size_block_dev(&name)
-        {
+        if name.starts_with("md") || active_slaves.contains(&name) || non_md_cache.contains(&name) {
+            continue;
+        }
+        let known_size = block_dev_size_bytes(&name);
+        if known_size == Some(0) {
             continue;
         }
         let (Some(maj_min), _, _) = read_uevent_info(&name) else {
@@ -398,8 +404,12 @@ pub fn assemble_mdraid(
         let Ok(mut file) = File::open(&dev_path) else {
             continue;
         };
-        let Ok(dev_size) = file.seek(SeekFrom::End(0)) else {
-            continue;
+        let dev_size = match known_size {
+            Some(sz) => sz,
+            None => match file.seek(SeekFrom::End(0)) {
+                Ok(sz) => sz,
+                Err(_) => continue,
+            },
         };
         let Ok(sb_opt) = parse_md_superblock_1(&mut file, dev_size) else {
             continue;
@@ -429,9 +439,7 @@ pub fn assemble_mdraid(
     }
 
     if let Err(e) = loader.load_module("md_mod", Some(logger)) {
-        logger.debug(&format!(
-            "module 'md_mod' not loaded (may be built-in): {e}"
-        ));
+        debug_log!(logger, "module 'md_mod' not loaded (may be built-in): {e}");
     }
 
     let mut assembled = 0usize;
@@ -443,10 +451,11 @@ pub fn assemble_mdraid(
                 .map(|m| m.sb.raid_disks as usize)
                 .max()
                 .unwrap_or(0);
-            logger.debug(&format!(
+            debug_log!(
+                logger,
                 "deferring MD RAID array {uuid_hex}: found {}/{expected} members",
                 members.len()
-            ));
+            );
             continue;
         }
 
@@ -454,9 +463,7 @@ pub fn assemble_mdraid(
             && let Some(pmod) = personality_module_for_level(first.sb.level)
             && let Err(e) = loader.load_module(pmod, Some(logger))
         {
-            logger.debug(&format!(
-                "module '{pmod}' not loaded (may be built-in): {e}"
-            ));
+            debug_log!(logger, "module '{pmod}' not loaded (may be built-in): {e}");
         }
 
         match assemble_single_array(&members, logger) {

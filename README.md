@@ -277,6 +277,16 @@ GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `
 - **Configurable log destinations & network log retrieval**: Support `console` log sinks (e.g., `rooster.log=debug,console`) and network log retrieval for unbootable machines (currently `rooster.debug` / `rd.debug` logs to `/dev/kmsg` with `stderr` fallback).
 - **Concurrent non-interactive token racing & FIDO2 hotplug waiting**: Race non-interactive tokens (TPM2, Clevis) concurrently in the background with delayed missing-token hints and hotplug waiting if a FIDO2 key is inserted after the initial scan.
 
+### Planned Performance Optimizations
+
+- **Host-only sysfs modalias scan (`rooster-gen`)**: Filter `/sys/bus` directories by prefixes present in `modules.alias` (keeping cross-bus `platform`/`i2c`/`spi`/`amba`), scan buses in parallel across threads, and read `modalias` files via `openat` + stack buffer instead of sequential `fs::read_to_string`.
+- **Faster compressed kernel module decoding (`rooster-gen`)**: Switch `.ko.zst` decoding to one-shot `ZSTD_decompressDCtx` (streaming fallback only for unknown size or multi-frame inputs) and reuse `flate2::Decompress` with trailing-ISIZE pre-allocation for `.ko.gz`.
+- **Firmware pipelining & compression tuning (`rooster-gen`)**: Stream firmware blobs through the build worker pool instead of buffering all firmware in RAM after module workers finish, cache firmware directory listings to eliminate repeated `stat()` calls, tune libzstd multithread `JobSize`, and add parallel chunked `gzip` compression.
+- **Module selection & CPIO writer overhead (`rooster-gen`, `rooster-common`)**: Use `HashSet`, host bus-prefix filtering, and `normalize_mod_name_cow` in `select_modules`, add an O(1) `rsplit_once('/')` fast path in `ensure_cpio_parent_dirs`, and coalesce/buffer `CpioWriter` headers to reduce compression FFI calls.
+- **Trim `--universal` image bloat (`rooster-gen`)**: Exclude large enterprise FC/SAN/RBD/target drivers (`lpfc`, `qla2xxx`, `bfa`, `cxgb4` + firmware, `rbd`/`libceph`, `target_core_mod`) from `BOOT_PREFIXES` by default while keeping them opt-in via `--add-module` / config.
+- **Metadata-only `inspect` & streaming `extract` (`rooster-gen`)**: Drain unneeded CPIO entry payloads directly to `io::sink()` in `inspect_image` instead of buffering them in memory, and stream files in `extract_image` with a reused buffer and `fchmod`.
+- **LUKS1 PBKDF2-HMAC-SHA1 optimization (`rooster-init`)**: Delegate inline SHA-1 in `luks2.rs` to RustCrypto's `sha1` crate compiled at `opt-level = 3`.
+
 ### Differences from Booster
 
 - **FIDO2 configuration**: Instead of a generator-side `enable_fido2` config option (or `crypttab` `fido2-device=` auto-bundling), FIDO2 support is compiled into `rooster-init` by default via the `fido2` Cargo feature and toggled at boot with `rd.luks.fido2=0|1`.

@@ -53,6 +53,7 @@ impl<T: AsRef<[u8]>> ReadAt for io::Cursor<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeOpts {
     pub check_md_tail: bool,
+    pub check_swap: bool,
 }
 
 impl ProbeOpts {
@@ -60,6 +61,7 @@ impl ProbeOpts {
     pub const fn all() -> Self {
         Self {
             check_md_tail: true,
+            check_swap: true,
         }
     }
 
@@ -68,6 +70,7 @@ impl ProbeOpts {
             check_md_tail: cfg!(feature = "mdraid")
                 && params.md_enabled
                 && (config.mdraid.enable || !params.md_uuids.is_empty()),
+            check_swap: false,
         }
     }
 }
@@ -266,11 +269,16 @@ pub struct DeviceProbe {
     pub major_minor: Option<(u32, u32)>,
 }
 
-fn read_at<R: ReadAt>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+#[cfg_attr(not(any(feature = "lvm", feature = "mdraid")), allow(dead_code))]
+pub(crate) fn read_at<R: ReadAt>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
     Ok(read_at_up_to(r, offset, buf)? == buf.len())
 }
 
-fn read_at_up_to<R: ReadAt>(r: &mut R, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_at_up_to<R: ReadAt>(
+    r: &mut R,
+    offset: u64,
+    buf: &mut [u8],
+) -> io::Result<usize> {
     r.read_at_pos(offset, buf)
 }
 
@@ -459,9 +467,18 @@ pub fn probe_filesystem<R: ReadAt>(reader: &mut R) -> io::Result<Option<FsInfo>>
     probe_filesystem_with_opts(reader, ProbeOpts::all())
 }
 
+#[cfg(test)]
 pub fn probe_filesystem_with_opts<R: ReadAt>(
     reader: &mut R,
     opts: ProbeOpts,
+) -> io::Result<Option<FsInfo>> {
+    probe_filesystem_with_opts_and_size(reader, opts, None)
+}
+
+fn probe_filesystem_with_opts_and_size<R: ReadAt>(
+    reader: &mut R,
+    opts: ProbeOpts,
+    known_size: Option<u64>,
 ) -> io::Result<Option<FsInfo>> {
     let mut head_buf = [0u8; 8192];
     let head_len = read_at_up_to(reader, 0, &mut head_buf)?;
@@ -474,7 +491,10 @@ pub fn probe_filesystem_with_opts<R: ReadAt>(
     }
 
     let dev_size = if opts.check_md_tail {
-        Some(reader.stream_len_bytes()?)
+        match known_size {
+            Some(sz) => Some(sz),
+            None => Some(reader.stream_len_bytes()?),
+        }
     } else {
         None
     };
@@ -682,70 +702,72 @@ pub fn probe_filesystem_with_opts<R: ReadAt>(
     }
 
     // 5. Check Linux swap / hibernation suspend headers across common page sizes.
-    for page_size in [4096u64, 16384u64, 65536u64] {
-        let mut magic = [0u8; 10];
-        let magic_ok = if page_size == 4096 {
-            if let Some(slice) = head.get(4086..4096) {
-                magic.copy_from_slice(slice);
-                true
-            } else {
-                false
-            }
-        } else if page_size == 65536 {
-            if let Some(slice) = tail64k[..tail64k_len].get(..10) {
-                magic.copy_from_slice(slice);
-                true
-            } else {
-                false
-            }
-        } else {
-            read_at(reader, page_size - 10, &mut magic)?
-        };
-        if !magic_ok {
-            continue;
-        }
-        let fs_type = if &magic == b"SWAPSPACE2" {
-            Some("swap")
-        } else if magic.starts_with(b"S1SUSPEND")
-            || magic.starts_with(b"S2SUSPEND")
-            || magic.starts_with(b"ULSUSPEND")
-        {
-            Some("swsuspend")
-        } else if &magic == b"SWAP-SPACE" {
-            return Ok(Some(FsInfo {
-                fs_type: "swap",
-                uuid: None,
-                label: None,
-            }));
-        } else {
-            None
-        };
-
-        if let Some(fs_type) = fs_type {
-            let mut info = [0u8; 44];
-            let has_info = if let Some(slice) = head.get(1024..1068) {
-                info.copy_from_slice(slice);
-                true
-            } else {
-                read_at(reader, 1024, &mut info)?
-            };
-            let (uuid, label) = if has_info {
-                let raw_uuid: [u8; 16] = info[12..28].try_into().unwrap();
-                let uuid = if is_all_zero(&raw_uuid) {
-                    None
+    if opts.check_swap {
+        for page_size in [4096u64, 16384u64, 65536u64] {
+            let mut magic = [0u8; 10];
+            let magic_ok = if page_size == 4096 {
+                if let Some(slice) = head.get(4086..4096) {
+                    magic.copy_from_slice(slice);
+                    true
                 } else {
-                    Some(format_uuid_be(&raw_uuid))
-                };
-                let label = parse_c_str(&info[28..44]);
-                (uuid, label)
+                    false
+                }
+            } else if page_size == 65536 {
+                if let Some(slice) = tail64k[..tail64k_len].get(..10) {
+                    magic.copy_from_slice(slice);
+                    true
+                } else {
+                    false
+                }
             } else {
-                (None, None)
+                read_at(reader, page_size - 10, &mut magic)?
             };
-            return Ok(Some(FsInfo {
-                fs_type,
-                uuid,
-                label,
-            }));
+            if !magic_ok {
+                continue;
+            }
+            let fs_type = if &magic == b"SWAPSPACE2" {
+                Some("swap")
+            } else if magic.starts_with(b"S1SUSPEND")
+                || magic.starts_with(b"S2SUSPEND")
+                || magic.starts_with(b"ULSUSPEND")
+            {
+                Some("swsuspend")
+            } else if &magic == b"SWAP-SPACE" {
+                return Ok(Some(FsInfo {
+                    fs_type: "swap",
+                    uuid: None,
+                    label: None,
+                }));
+            } else {
+                None
+            };
+
+            if let Some(fs_type) = fs_type {
+                let mut info = [0u8; 44];
+                let has_info = if let Some(slice) = head.get(1024..1068) {
+                    info.copy_from_slice(slice);
+                    true
+                } else {
+                    read_at(reader, 1024, &mut info)?
+                };
+                let (uuid, label) = if has_info {
+                    let raw_uuid: [u8; 16] = info[12..28].try_into().unwrap();
+                    let uuid = if is_all_zero(&raw_uuid) {
+                        None
+                    } else {
+                        Some(format_uuid_be(&raw_uuid))
+                    };
+                    let label = parse_c_str(&info[28..44]);
+                    (uuid, label)
+                } else {
+                    (None, None)
+                };
+                return Ok(Some(FsInfo {
+                    fs_type,
+                    uuid,
+                    label,
+                }));
+            }
         }
     }
 
@@ -952,9 +974,16 @@ pub fn part_spec_for_sibling(parent_disk: &str, part: &PartInfo) -> RootSpec {
     }
 }
 
-pub(crate) fn is_zero_size_block_dev(dev_name: &str) -> bool {
+pub(crate) fn block_dev_size_bytes(dev_name: &str) -> Option<u64> {
     let size_path = Path::new("/sys/class/block").join(dev_name).join("size");
-    matches!(fs::read_to_string(size_path), Ok(s) if s.trim() == "0")
+    let raw = fs::read_to_string(size_path).ok()?;
+    let sectors: u64 = raw.trim().parse().ok()?;
+    sectors.checked_mul(512)
+}
+
+#[cfg_attr(not(any(feature = "lvm", feature = "mdraid")), allow(dead_code))]
+pub(crate) fn is_zero_size_block_dev(dev_name: &str) -> bool {
+    block_dev_size_bytes(dev_name) == Some(0)
 }
 
 pub(crate) fn read_uevent_info(
@@ -978,18 +1007,21 @@ fn probe_parent_partition(dev_name: &str, pnum: u32) -> Option<PartInfo> {
         .find(|p| p.part_num == pnum)
 }
 
-fn probe_dev_fs(dev_path: &Path, opts: ProbeOpts) -> Option<FsInfo> {
+fn probe_dev_fs(dev_path: &Path, opts: ProbeOpts, known_size: Option<u64>) -> Option<FsInfo> {
     let mut file = File::open(dev_path).ok()?;
-    probe_filesystem_with_opts(&mut file, opts).ok().flatten()
+    probe_filesystem_with_opts_and_size(&mut file, opts, known_size)
+        .ok()
+        .flatten()
 }
 
 #[cfg(feature = "verity")]
 pub fn probe_block_device(dev_name: &str) -> Option<DeviceProbe> {
-    if is_zero_size_block_dev(dev_name) {
+    let known_size = block_dev_size_bytes(dev_name);
+    if known_size == Some(0) {
         return None;
     }
     let dev_path = PathBuf::from("/dev").join(dev_name);
-    let fs = probe_dev_fs(&dev_path, ProbeOpts::all());
+    let fs = probe_dev_fs(&dev_path, ProbeOpts::all(), known_size);
     let (major_minor, partn, mut part_label) = read_uevent_info(dev_name);
 
     let mut part_uuid = None;
@@ -1023,6 +1055,13 @@ pub struct PartitionCache {
 }
 
 impl PartitionCache {
+    pub fn invalidate(&mut self, dev_name: &str) {
+        self.disks.remove(dev_name);
+        if let Some(parent) = find_parent_disk_name(dev_name) {
+            self.disks.remove(&parent);
+        }
+    }
+
     fn lookup(&mut self, dev_name: &str, pnum: u32) -> Option<PartInfo> {
         let parent_disk = find_parent_disk_name(dev_name)?;
         if !self.disks.contains_key(&parent_disk) {
@@ -1085,7 +1124,8 @@ pub fn probe_block_device_for_spec(
     hint: Option<&UeventHint<'_>>,
     part_cache: Option<&mut PartitionCache>,
 ) -> Option<DeviceProbe> {
-    if is_zero_size_block_dev(dev_name) {
+    let known_size = block_dev_size_bytes(dev_name);
+    if known_size == Some(0) {
         return None;
     }
     let dev_path = PathBuf::from("/dev").join(dev_name);
@@ -1097,7 +1137,7 @@ pub fn probe_block_device_for_spec(
                 return None;
             }
             let (major_minor, _, _) = resolve_uevent_info(dev_name, hint);
-            let fs = probe_dev_fs(&dev_path, opts);
+            let fs = probe_dev_fs(&dev_path, opts, known_size);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -1113,7 +1153,7 @@ pub fn probe_block_device_for_spec(
             if major_minor != Some((*maj, *min)) {
                 return None;
             }
-            let fs = probe_dev_fs(&dev_path, opts);
+            let fs = probe_dev_fs(&dev_path, opts, known_size);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -1128,7 +1168,7 @@ pub fn probe_block_device_for_spec(
             let (major_minor, partn, mut part_label) = resolve_uevent_info(dev_name, hint);
             let pnum = partn?;
             if part_label.as_deref() == Some(lbl.as_str()) {
-                let fs = probe_dev_fs(&dev_path, opts);
+                let fs = probe_dev_fs(&dev_path, opts, known_size);
                 return Some(DeviceProbe {
                     dev_path,
                     fs,
@@ -1147,7 +1187,7 @@ pub fn probe_block_device_for_spec(
                 return None;
             }
             part_label = info.part_label;
-            let fs = probe_dev_fs(&dev_path, opts);
+            let fs = probe_dev_fs(&dev_path, opts, known_size);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -1165,7 +1205,7 @@ pub fn probe_block_device_for_spec(
             if !info.part_uuid.eq_ignore_ascii_case(u) {
                 return None;
             }
-            let fs = probe_dev_fs(&dev_path, opts);
+            let fs = probe_dev_fs(&dev_path, opts, known_size);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -1177,7 +1217,7 @@ pub fn probe_block_device_for_spec(
             })
         }
         RootSpec::Uuid(u) => {
-            let fs = probe_dev_fs(&dev_path, opts)?;
+            let fs = probe_dev_fs(&dev_path, opts, known_size)?;
             if !fs
                 .uuid
                 .as_ref()
@@ -1197,7 +1237,7 @@ pub fn probe_block_device_for_spec(
             })
         }
         RootSpec::Label(l) => {
-            let fs = probe_dev_fs(&dev_path, opts)?;
+            let fs = probe_dev_fs(&dev_path, opts, known_size)?;
             if fs.label.as_deref() != Some(l.as_str()) {
                 return None;
             }
@@ -1223,7 +1263,7 @@ pub fn probe_block_device_for_spec(
             {
                 return None;
             }
-            let fs = probe_dev_fs(&dev_path, opts);
+            let fs = probe_dev_fs(&dev_path, opts, known_size);
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -1590,6 +1630,7 @@ mod tests {
 
         let fast_opts = ProbeOpts {
             check_md_tail: false,
+            check_swap: false,
         };
 
         // Ext4 superblock detected with zero SeekFrom::End calls.

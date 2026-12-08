@@ -1,6 +1,6 @@
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256, Block};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block as Argon2Block, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use pbkdf2::pbkdf2_hmac;
@@ -631,11 +631,7 @@ fn derive_pbkdf2(
     }
 }
 
-pub fn parse_luks1_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks1Header> {
-    reader.seek(SeekFrom::Start(0))?;
-    let mut hdr = [0u8; LUKS1_HDR_LEN];
-    reader.read_exact(&mut hdr)?;
-
+fn parse_luks1_header_from_buf(hdr: &[u8; LUKS1_HDR_LEN]) -> io::Result<Luks1Header> {
     if &hdr[0..6] != LUKS_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -703,11 +699,10 @@ pub fn parse_luks1_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks1Hea
     })
 }
 
-pub fn parse_luks2_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks2Header> {
-    reader.seek(SeekFrom::Start(0))?;
-    let mut bin_hdr = [0u8; LUKS2_BIN_HDR_LEN];
-    reader.read_exact(&mut bin_hdr)?;
-
+fn parse_luks2_header_from_prefix<R: Read>(
+    reader: &mut R,
+    bin_hdr: &[u8; LUKS2_BIN_HDR_LEN],
+) -> io::Result<Luks2Header> {
     if &bin_hdr[0..6] != LUKS_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -743,8 +738,10 @@ pub fn parse_luks2_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks2Hea
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing LUKS2 UUID"))?;
 
     let mut full_hdr = vec![0u8; hdr_size as usize];
-    reader.seek(SeekFrom::Start(0))?;
-    reader.read_exact(&mut full_hdr)?;
+    full_hdr[..LUKS2_BIN_HDR_LEN].copy_from_slice(bin_hdr);
+    if full_hdr.len() > LUKS2_BIN_HDR_LEN {
+        reader.read_exact(&mut full_hdr[LUKS2_BIN_HDR_LEN..])?;
+    }
 
     let stored_csum = full_hdr[LUKS2_CSUM_OFFSET..LUKS2_CSUM_OFFSET + LUKS2_CSUM_LEN].to_vec();
     full_hdr[LUKS2_CSUM_OFFSET..LUKS2_CSUM_OFFSET + LUKS2_CSUM_LEN].fill(0);
@@ -774,20 +771,70 @@ pub fn parse_luks2_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks2Hea
     })
 }
 
+#[cfg(test)]
+pub fn parse_luks2_header<R: Read + Seek>(reader: &mut R) -> io::Result<Luks2Header> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut bin_hdr = [0u8; LUKS2_BIN_HDR_LEN];
+    reader.read_exact(&mut bin_hdr)?;
+    parse_luks2_header_from_prefix(reader, &bin_hdr)
+}
+
 pub fn parse_luks_header<R: Read + Seek>(reader: &mut R) -> io::Result<LuksHeader> {
     reader.seek(SeekFrom::Start(0))?;
-    let mut prefix = [0u8; 8];
-    reader.read_exact(&mut prefix)?;
-    if &prefix[0..6] != LUKS_MAGIC {
+    let mut prefix_buf = [0u8; LUKS2_BIN_HDR_LEN];
+    let mut done = 0usize;
+    while done < prefix_buf.len() {
+        match reader.read(&mut prefix_buf[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    if done < 6 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated LUKS header",
+        ));
+    }
+    if &prefix_buf[0..6] != LUKS_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "not a LUKS header (bad magic)",
         ));
     }
-    let version = u16::from_be_bytes([prefix[6], prefix[7]]);
+    if done < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated LUKS header",
+        ));
+    }
+
+    let version = u16::from_be_bytes([prefix_buf[6], prefix_buf[7]]);
     match version {
-        1 => Ok(LuksHeader::V1(parse_luks1_header(reader)?)),
-        2 => Ok(LuksHeader::V2(parse_luks2_header(reader)?)),
+        1 => {
+            if done < LUKS1_HDR_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated LUKS1 header",
+                ));
+            }
+            let hdr1: &[u8; LUKS1_HDR_LEN] = prefix_buf[..LUKS1_HDR_LEN].try_into().unwrap();
+            Ok(LuksHeader::V1(parse_luks1_header_from_buf(hdr1)?))
+        }
+        2 => {
+            if done < LUKS2_BIN_HDR_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated LUKS2 binary header",
+                ));
+            }
+            Ok(LuksHeader::V2(parse_luks2_header_from_prefix(
+                reader,
+                &prefix_buf,
+            )?))
+        }
         other => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("unsupported LUKS version {other}"),
@@ -888,7 +935,21 @@ pub fn parse_luksmeta_clevis_tokens<R: Read + Seek>(
     Ok(out)
 }
 
-fn derive_kdf_key(kdf: &Kdf, passphrase: &[u8], key_len: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+struct Argon2Scratch(Vec<Argon2Block>);
+
+impl Drop for Argon2Scratch {
+    fn drop(&mut self) {
+        self.0.fill(Argon2Block::new());
+        std::hint::black_box(self.0.as_ptr());
+    }
+}
+
+fn derive_kdf_key(
+    kdf: &Kdf,
+    passphrase: &[u8],
+    key_len: usize,
+    argon2_mem: &mut Argon2Scratch,
+) -> io::Result<Zeroizing<Vec<u8>>> {
     let salt = BASE64
         .decode(kdf.salt.as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("KDF salt: {e}")))?;
@@ -913,9 +974,18 @@ fn derive_kdf_key(kdf: &Kdf, passphrase: &[u8], key_len: usize) -> io::Result<Ze
             let params = Params::new(memory, time, cpus, Some(key_len)).map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("argon2 params: {e}"))
             })?;
+            let block_count = params.block_count();
+            if argon2_mem.0.len() < block_count {
+                argon2_mem.0.resize(block_count, Argon2Block::new());
+            }
             let argon = Argon2::new(alg, Version::V0x13, params);
             argon
-                .hash_password_into(passphrase, &salt, &mut out)
+                .hash_password_into_with_memory(
+                    passphrase,
+                    &salt,
+                    &mut out,
+                    &mut argon2_mem.0[..block_count],
+                )
                 .map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
                 })?;
@@ -1122,50 +1192,78 @@ fn decrypt_luks1_area(
     }
 }
 
-fn af_diffuse(data: &mut [u8], hash: &str) -> io::Result<()> {
-    let digest_len = match hash {
-        "sha1" => 20usize,
-        "sha256" => 32usize,
-        "sha512" => 64usize,
-        other => {
-            return Err(io::Error::new(
+#[derive(Clone, Copy)]
+enum AfHash {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+impl AfHash {
+    fn parse(hash: &str) -> io::Result<Self> {
+        match hash {
+            "sha1" => Ok(Self::Sha1),
+            "sha256" => Ok(Self::Sha256),
+            "sha512" => Ok(Self::Sha512),
+            other => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("unsupported AF hash: {other}"),
-            ));
+            )),
         }
-    };
-
-    let mut digest_buf = [0u8; 64];
-    let mut sha1_in = [0u8; 24];
-    let mut offset = 0usize;
-    let mut counter = 0u32;
-    while offset < data.len() {
-        let chunk_len = (data.len() - offset).min(digest_len);
-        let iv = counter.to_be_bytes();
-        match hash {
-            "sha1" => {
-                sha1_in[..4].copy_from_slice(&iv);
-                sha1_in[4..4 + chunk_len].copy_from_slice(&data[offset..offset + chunk_len]);
-                digest_buf[..20].copy_from_slice(&sha1_digest(&sha1_in[..4 + chunk_len]));
-            }
-            "sha256" => {
-                let mut h = Sha256::new();
-                h.update(iv);
-                h.update(&data[offset..offset + chunk_len]);
-                digest_buf[..32].copy_from_slice(&h.finalize());
-            }
-            "sha512" => {
-                let mut h = Sha512::new();
-                h.update(iv);
-                h.update(&data[offset..offset + chunk_len]);
-                digest_buf[..64].copy_from_slice(&h.finalize());
-            }
-            _ => unreachable!(),
-        }
-        data[offset..offset + chunk_len].copy_from_slice(&digest_buf[..chunk_len]);
-        offset += chunk_len;
-        counter += 1;
     }
+}
+
+fn af_diffuse_with(data: &mut [u8], hash: AfHash) {
+    match hash {
+        AfHash::Sha1 => {
+            let mut sha1_in = [0u8; 24];
+            let mut offset = 0usize;
+            let mut counter = 0u32;
+            while offset < data.len() {
+                let chunk_len = (data.len() - offset).min(20);
+                sha1_in[..4].copy_from_slice(&counter.to_be_bytes());
+                sha1_in[4..4 + chunk_len].copy_from_slice(&data[offset..offset + chunk_len]);
+                let digest = sha1_digest(&sha1_in[..4 + chunk_len]);
+                data[offset..offset + chunk_len].copy_from_slice(&digest[..chunk_len]);
+                offset += chunk_len;
+                counter += 1;
+            }
+        }
+        AfHash::Sha256 => {
+            let mut offset = 0usize;
+            let mut counter = 0u32;
+            while offset < data.len() {
+                let chunk_len = (data.len() - offset).min(32);
+                let mut h = Sha256::new();
+                h.update(counter.to_be_bytes());
+                h.update(&data[offset..offset + chunk_len]);
+                let digest = h.finalize();
+                data[offset..offset + chunk_len].copy_from_slice(&digest[..chunk_len]);
+                offset += chunk_len;
+                counter += 1;
+            }
+        }
+        AfHash::Sha512 => {
+            let mut offset = 0usize;
+            let mut counter = 0u32;
+            while offset < data.len() {
+                let chunk_len = (data.len() - offset).min(64);
+                let mut h = Sha512::new();
+                h.update(counter.to_be_bytes());
+                h.update(&data[offset..offset + chunk_len]);
+                let digest = h.finalize();
+                data[offset..offset + chunk_len].copy_from_slice(&digest[..chunk_len]);
+                offset += chunk_len;
+                counter += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn af_diffuse(data: &mut [u8], hash: &str) -> io::Result<()> {
+    let af_hash = AfHash::parse(hash)?;
+    af_diffuse_with(data, af_hash);
     Ok(())
 }
 
@@ -1183,12 +1281,15 @@ pub fn af_merge(
     }
 
     let mut d = Zeroizing::new(vec![0u8; key_size]);
-    for i in 0..(stripes - 1) {
-        let stripe = &split_key[i * key_size..(i + 1) * key_size];
-        for (dst, &src) in d.iter_mut().zip(stripe.iter()) {
-            *dst ^= src;
+    if stripes > 1 {
+        let af_hash = AfHash::parse(hash)?;
+        for i in 0..(stripes - 1) {
+            let stripe = &split_key[i * key_size..(i + 1) * key_size];
+            for (dst, &src) in d.iter_mut().zip(stripe.iter()) {
+                *dst ^= src;
+            }
+            af_diffuse_with(&mut d, af_hash);
         }
-        af_diffuse(&mut d, hash)?;
     }
 
     let last = &split_key[(stripes - 1) * key_size..stripes * key_size];
@@ -1405,6 +1506,7 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
     allowed_keyslots: Option<&[String]>,
 ) -> io::Result<Option<UnlockedVolume>> {
     let mut last_err: Option<io::Error> = None;
+    let mut argon2_mem = Argon2Scratch(Vec::new());
 
     for (slot_id, slot) in ordered_luks2_keyslots(header, allowed_keyslots) {
         if slot.kind != "luks2" {
@@ -1442,7 +1544,7 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
             continue;
         }
 
-        let area_key = match derive_kdf_key(kdf, passphrase, area.key_size) {
+        let area_key = match derive_kdf_key(kdf, passphrase, area.key_size, &mut argon2_mem) {
             Ok(k) => k,
             Err(e) => {
                 last_err = Some(e);

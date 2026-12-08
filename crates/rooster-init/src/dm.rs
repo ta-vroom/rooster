@@ -527,15 +527,18 @@ pub fn activate_verity_device(
     let dm_node_name = format!("dm-{minor}");
     let dm_node = PathBuf::from(format!("/dev/{dm_node_name}"));
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut backoff_ms = 2u64;
     while !dm_node.exists() {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             dm_dev_remove(ctrl_fd, name);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("timed out waiting for {}", dm_node.display()),
             ));
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 
     fs::create_dir_all("/dev/mapper")?;
@@ -688,15 +691,18 @@ pub fn activate_dm_targets(
     let dm_node_name = format!("dm-{minor}");
     let dm_node = PathBuf::from(format!("/dev/{dm_node_name}"));
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut backoff_ms = 2u64;
     while !dm_node.exists() {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             dm_dev_remove(ctrl_fd, name);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("timed out waiting for {}", dm_node.display()),
             ));
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(backoff_ms).min(deadline - now));
+        backoff_ms = (backoff_ms * 2).min(50);
     }
 
     fs::create_dir_all("/dev/mapper")?;
