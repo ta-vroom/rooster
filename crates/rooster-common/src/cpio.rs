@@ -363,4 +363,31 @@ mod tests {
         assert_eq!(visited, vec!["first", "second"]);
         assert_eq!(found, b"read_me!");
     }
+
+    #[test]
+    fn visit_cpio_entries_drains_partially_read_payloads() {
+        let mut buf = Vec::new();
+        let mut writer = CpioWriter::new(&mut buf);
+        writer.add_file("first", 0o644, b"partial").unwrap();
+        writer.add_file("second", 0o644, b"next").unwrap();
+        writer.finish().unwrap();
+
+        let mut visited = Vec::new();
+        let mut first_bytes = [0; 2];
+        let mut second_payload = Vec::new();
+        visit_cpio_entries(buf.as_slice(), |name, _mode, _size, payload| {
+            visited.push(name.to_string());
+            if name == "first" {
+                payload.read_exact(&mut first_bytes)?;
+            } else {
+                payload.read_to_end(&mut second_payload)?;
+            }
+            Ok(true)
+        })
+        .unwrap();
+
+        assert_eq!(visited, vec!["first", "second"]);
+        assert_eq!(&first_bytes, b"pa");
+        assert_eq!(second_payload, b"next");
+    }
 }
