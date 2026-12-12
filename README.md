@@ -108,6 +108,8 @@ rooster build \
   --enable-emergency-shell \
   --bundle-firmware \
   --add-firmware "rtl_nic/*" \
+  --mount "gpt-auto:var:/var:xfs:noatime" \
+  --pre-switch-root-hook /usr/local/bin/mount-etc-overlay \
   --debug
 ```
 
@@ -121,9 +123,17 @@ modules = ["nvme", "ext4", "-nouveau"]
 modules_force_load = ["ahci"]
 mount_timeout_secs = 10
 extra_files = ["/etc/modprobe.d/custom.conf:etc/modprobe.d/custom.conf"]
+pre_switch_root_hooks = ["/usr/local/bin/mount-etc-overlay"]
 bundle_firmware = false
 firmware = ["rtl_nic/rtl8168h-2.fw", "-amdgpu/*"]
 debug = false
+
+[[mounts]]
+source = "gpt-auto:var"
+target = "/var"
+fstype = "xfs"
+options = ["noatime"]
+required = true
 
 [lvm]
 enable = false
@@ -227,6 +237,7 @@ rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/roost
 | `rd.md=0\|1` | Enable (default `1`) or disable (`0`) Linux software RAID (`md`) assembly |
 | `rd.md.uuid=<uuid>` | Restrict MD RAID assembly to the specified array UUID(s) |
 | `rd.shell` / `rd.shell=0\|1` / `rooster.shell` / `rooster.shell=0\|1` | Enable or disable dropping into the bundled emergency recovery shell on boot failure |
+| `rooster.mount=<spec>` / `rd.mount=<spec>` | Mount an additional filesystem under `/newroot` after mounting root (`<source>:<target>[:<fstype>[:<options>]]`; `<source>` supports block specs including `gpt-auto:var`, pseudo-fs types like `tmpfs`/`overlay`, or `bind` sources, and `nofail` marks the mount optional) |
 
 ## Testing & CI
 
@@ -252,6 +263,7 @@ cargo build --release -p rooster-gen
 ./tests/qemu-lvm.sh
 ./tests/qemu-mdraid.sh
 ./tests/qemu-emergency-shell.sh
+./tests/qemu-mounts-hooks.sh
 ```
 
 GitHub Actions CI is configured in `.github/workflows/ci.yml` with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.

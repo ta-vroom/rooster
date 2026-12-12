@@ -159,6 +159,29 @@ pub struct EmergencyShellConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct MountConfig {
+    pub source: String,
+    pub target: String,
+    pub fstype: Option<String>,
+    pub options: Vec<String>,
+    #[serde(default = "default_true")]
+    pub required: bool,
+}
+
+impl Default for MountConfig {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            target: String::new(),
+            fstype: None,
+            options: Vec::new(),
+            required: default_true(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InitConfig {
     pub modules_force_load: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -172,6 +195,10 @@ pub struct InitConfig {
     pub mdraid: MdraidConfig,
     pub clevis: ClevisConfig,
     pub emergency_shell: EmergencyShellConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<MountConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_switch_root_hooks: Vec<String>,
 }
 
 impl Default for InitConfig {
@@ -188,6 +215,8 @@ impl Default for InitConfig {
             mdraid: MdraidConfig::default(),
             clevis: ClevisConfig::default(),
             emergency_shell: EmergencyShellConfig::default(),
+            mounts: Vec::new(),
+            pre_switch_root_hooks: Vec::new(),
         }
     }
 }
@@ -212,6 +241,10 @@ pub struct GeneratorConfig {
     pub mdraid: MdraidConfig,
     pub clevis: ClevisConfig,
     pub emergency_shell: EmergencyShellConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<MountConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_switch_root_hooks: Vec<String>,
 }
 
 impl Default for GeneratorConfig {
@@ -234,6 +267,8 @@ impl Default for GeneratorConfig {
             mdraid: MdraidConfig::default(),
             clevis: ClevisConfig::default(),
             emergency_shell: EmergencyShellConfig::default(),
+            mounts: Vec::new(),
+            pre_switch_root_hooks: Vec::new(),
         }
     }
 }
@@ -393,5 +428,55 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn mounts_and_hooks_config_roundtrip_and_defaults() {
+        let mount_defaults: MountConfig = serde_json::from_str("{}").unwrap();
+        assert!(mount_defaults.required);
+        assert!(mount_defaults.source.is_empty());
+        assert!(mount_defaults.target.is_empty());
+        assert_eq!(mount_defaults.fstype, None);
+        assert!(mount_defaults.options.is_empty());
+
+        let init_defaults: InitConfig = serde_json::from_str("{}").unwrap();
+        assert!(init_defaults.mounts.is_empty());
+        assert!(init_defaults.pre_switch_root_hooks.is_empty());
+
+        let cfg = GeneratorConfig {
+            mounts: vec![
+                MountConfig {
+                    source: "gpt-auto:var".to_string(),
+                    target: "/var".to_string(),
+                    fstype: Some("xfs".to_string()),
+                    options: vec!["noatime".to_string()],
+                    required: true,
+                },
+                MountConfig {
+                    source: "tmpfs".to_string(),
+                    target: "/etc".to_string(),
+                    fstype: Some("tmpfs".to_string()),
+                    options: vec!["mode=0755".to_string()],
+                    required: false,
+                },
+            ],
+            pre_switch_root_hooks: vec![
+                "/usr/local/bin/mount-etc-overlay".to_string(),
+                "initramfs:/usr/lib/rooster/hooks/custom".to_string(),
+            ],
+            ..GeneratorConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+
+        let init_cfg = InitConfig {
+            mounts: cfg.mounts.clone(),
+            pre_switch_root_hooks: cfg.pre_switch_root_hooks.clone(),
+            ..InitConfig::default()
+        };
+        let init_json = serde_json::to_string(&init_cfg).unwrap();
+        let parsed_init: InitConfig = serde_json::from_str(&init_json).unwrap();
+        assert_eq!(parsed_init, init_cfg);
     }
 }
