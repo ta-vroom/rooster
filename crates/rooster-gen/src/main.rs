@@ -106,6 +106,12 @@ enum Commands {
         /// Path to busybox binary for the emergency shell (implies --enable-emergency-shell)
         #[arg(long)]
         busybox: Option<PathBuf>,
+        /// Extra mount after mounting root (<source>:<target>[:<fstype>[:<options>]]); repeatable
+        #[arg(long = "mount")]
+        mounts: Vec<String>,
+        /// Pre-switch_root hook (<host_path>, <host_path>:<archive_path>, or initramfs:<path>); repeatable
+        #[arg(long = "pre-switch-root-hook")]
+        pre_switch_root_hooks: Vec<String>,
     },
     /// Inspect an existing initramfs image
     Inspect {
@@ -192,6 +198,8 @@ fn main() {
             enable_clevis,
             enable_emergency_shell,
             busybox,
+            mounts,
+            pre_switch_root_hooks,
         } => {
             let mut gen_cfg = if let Some(cfg_path) = config {
                 let raw = match fs::read_to_string(&cfg_path) {
@@ -269,6 +277,18 @@ fn main() {
             gen_cfg.modules_force_load.extend(force_load);
             gen_cfg.extra_files.extend(extra_files);
             gen_cfg.firmware.extend(add_firmware);
+            for spec in mounts {
+                match rooster_common::cmdline::parse_mount_spec(&spec) {
+                    Some(m) => gen_cfg.mounts.push(m),
+                    None => {
+                        eprintln!(
+                            "error: invalid --mount spec '{spec}' (expected <source>:<target>[:<fstype>[:<options>]])"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            gen_cfg.pre_switch_root_hooks.extend(pre_switch_root_hooks);
 
             let resolved_init_bin = resolve_init_bin(init_bin, gen_cfg.init_bin.as_deref());
             let opts = BuildOptions {
@@ -381,6 +401,12 @@ fn main() {
                             "emergency shell: enable=true, busybox={:?}",
                             cfg.emergency_shell.busybox
                         );
+                    }
+                    if !cfg.mounts.is_empty() {
+                        println!("mounts: {}", cfg.mounts.len());
+                    }
+                    if !cfg.pre_switch_root_hooks.is_empty() {
+                        println!("pre_switch_root_hooks: {:?}", cfg.pre_switch_root_hooks);
                     }
                 }
                 if list {

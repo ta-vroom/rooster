@@ -638,6 +638,14 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     validate_init_features(&opts.init_bin, &init_data, &opts.config, network_enabled)?;
 
     let host = detect_host_info(!opts.config.universal);
+    let mut configured_modules = opts.config.modules.clone();
+    for m in &opts.config.mounts {
+        if let Some(ref fstype) = m.fstype
+            && !fstype.is_empty()
+        {
+            configured_modules.push(fstype.clone());
+        }
+    }
     let selection = select_modules(
         &modules_dir,
         opts.config.universal,
@@ -645,7 +653,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         verity_enabled,
         lvm_enabled,
         mdraid_enabled,
-        &opts.config.modules,
+        &configured_modules,
         &opts.config.modules_force_load,
         &host,
     )?;
@@ -782,6 +790,75 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             init_emergency_shell.busybox = Some("/bin/busybox".to_string());
         }
 
+        let mut resolved_hooks = Vec::with_capacity(opts.config.pre_switch_root_hooks.len());
+        for (idx, hook_spec) in opts.config.pre_switch_root_hooks.iter().enumerate() {
+            let trimmed = hook_spec.trim();
+            if let Some(in_image) = trimmed.strip_prefix("initramfs:") {
+                let in_image = in_image.trim();
+                if in_image.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "empty initramfs: pre_switch_root_hook path",
+                    ));
+                }
+                let normalized = if in_image.starts_with('/') {
+                    in_image.to_string()
+                } else {
+                    format!("/{in_image}")
+                };
+                resolved_hooks.push(normalized);
+                continue;
+            }
+
+            let (host_path, archive_path) = if let Some((src, dst)) = trimmed.split_once(':') {
+                let rel = dst.trim_start_matches('/');
+                if rel.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid pre_switch_root_hook archive path in '{hook_spec}'"),
+                    ));
+                }
+                (Path::new(src), rel.to_string())
+            } else {
+                let host_path = Path::new(trimmed);
+                let basename = host_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid pre_switch_root_hook path '{hook_spec}'"),
+                        )
+                    })?;
+                let candidate = format!("usr/lib/rooster/hooks/{basename}");
+                let rel = if added_files.contains(&candidate) {
+                    format!("usr/lib/rooster/hooks/{idx}-{basename}")
+                } else {
+                    candidate
+                };
+                (host_path, rel)
+            };
+
+            entry_count += bundle_host_binary_with_libs(
+                &mut writer,
+                &mut created_dirs,
+                &mut added_files,
+                host_path,
+                &archive_path,
+            )
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "failed to bundle pre_switch_root_hook {}: {e}",
+                        host_path.display()
+                    ),
+                )
+            })?;
+            resolved_hooks.push(format!("/{archive_path}"));
+        }
+
         let init_cfg = InitConfig {
             modules_force_load: opts.config.modules_force_load.clone(),
             builtin_modules: Vec::new(),
@@ -794,6 +871,8 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             mdraid: opts.config.mdraid.clone(),
             clevis: opts.config.clevis.clone(),
             emergency_shell: init_emergency_shell,
+            mounts: opts.config.mounts.clone(),
+            pre_switch_root_hooks: resolved_hooks,
         };
         let init_cfg_json = serde_json::to_vec_pretty(&init_cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -2770,6 +2849,102 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
                 assert_eq!(*actual_data, exp_data.as_slice());
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_bundles_extra_mounts_and_pre_switch_root_hooks() {
+        let dir = make_temp_dir("mounts_and_hooks");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(mod_dir.join("kernel/fs/overlayfs")).unwrap();
+        fs::write(
+            mod_dir.join("kernel/fs/overlayfs/overlay.ko"),
+            b"OVERLAY_KO_STUB",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("modules.dep"),
+            "kernel/fs/overlayfs/overlay.ko:\n",
+        )
+        .unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"MOCK_INIT_BINARY").unwrap();
+
+        let hook_a = dir.join("mount-etc-overlay");
+        fs::write(&hook_a, b"#!/bin/sh\necho hook_a\n").unwrap();
+        let hook_b_dir = dir.join("other");
+        fs::create_dir_all(&hook_b_dir).unwrap();
+        let hook_b = hook_b_dir.join("mount-etc-overlay");
+        fs::write(&hook_b, b"#!/bin/sh\necho hook_b\n").unwrap();
+
+        let out = dir.join("mounts_hooks.img");
+        build_image(&BuildOptions {
+            output: out.clone(),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                mounts: vec![rooster_common::config::MountConfig {
+                    source: "gpt-auto:var".to_string(),
+                    target: "/var".to_string(),
+                    fstype: Some("overlay".to_string()),
+                    options: vec!["noatime".to_string()],
+                    required: true,
+                }],
+                pre_switch_root_hooks: vec![
+                    hook_a.to_string_lossy().into_owned(),
+                    hook_b.to_string_lossy().into_owned(),
+                    "initramfs:/usr/local/bin/in-image-hook".to_string(),
+                ],
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+
+        let report = inspect_image(&out).unwrap();
+        let hook_entry_a = report
+            .entries
+            .iter()
+            .find(|e| e.name == "usr/lib/rooster/hooks/mount-etc-overlay")
+            .expect("primary hook bundled");
+        assert_eq!(hook_entry_a.mode & 0o777, 0o755);
+        assert_eq!(hook_entry_a.data, b"#!/bin/sh\necho hook_a\n");
+
+        let hook_entry_b = report
+            .entries
+            .iter()
+            .find(|e| e.name == "usr/lib/rooster/hooks/1-mount-etc-overlay")
+            .expect("duplicate basename hook deduplicated");
+        assert_eq!(hook_entry_b.mode & 0o777, 0o755);
+        assert_eq!(hook_entry_b.data, b"#!/bin/sh\necho hook_b\n");
+
+        assert!(
+            report
+                .entries
+                .iter()
+                .any(|e| e.name == "usr/lib/modules/kernel/fs/overlayfs/overlay.ko"),
+            "mount fstype module should be bundled"
+        );
+
+        let init_cfg = report.init_config.expect("init config present");
+        assert_eq!(init_cfg.mounts.len(), 1);
+        assert_eq!(init_cfg.mounts[0].source, "gpt-auto:var");
+        assert_eq!(init_cfg.mounts[0].target, "/var");
+        assert_eq!(
+            init_cfg.pre_switch_root_hooks,
+            vec![
+                "/usr/lib/rooster/hooks/mount-etc-overlay",
+                "/usr/lib/rooster/hooks/1-mount-etc-overlay",
+                "/usr/local/bin/in-image-hook",
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

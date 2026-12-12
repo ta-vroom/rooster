@@ -48,14 +48,12 @@ use crate::modules::{KernelBackend, ModuleLoader};
 #[cfg(feature = "ssh")]
 use crate::ssh::{HostKey, SshUnlockServer, parse_authorized_keys, parse_openssh_private_key};
 use crate::uevent::{Uevent, UeventListener};
-#[cfg(feature = "verity")]
-use rooster_common::cmdline::parse_root_spec;
-use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline};
+use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline, parse_root_spec};
 #[cfg(feature = "luks2")]
 use rooster_common::cmdline::{KeyfileSource, LuksHeaderSource, LuksMapping};
 #[cfg(feature = "net")]
 use rooster_common::cmdline::{parse_ipv4, parse_ipv4_cidr};
-use rooster_common::config::InitConfig;
+use rooster_common::config::{InitConfig, MountConfig};
 use rooster_common::features::{INIT_FEATURES_PREFIX, INIT_FEATURES_SUFFIX};
 use std::fs as stdfs;
 #[cfg(feature = "luks2")]
@@ -493,6 +491,76 @@ fn discover_block_device(
     scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
 }
 
+fn parse_mount_options(
+    options: &[String],
+    default_ro: bool,
+    force_ro: bool,
+) -> (libc::c_ulong, Option<String>) {
+    let mut flags: libc::c_ulong = if default_ro {
+        libc::MS_RDONLY as libc::c_ulong
+    } else {
+        0
+    };
+
+    let mut data_opts = Vec::new();
+    for flag in options {
+        match flag.as_str() {
+            "ro" => flags |= libc::MS_RDONLY as libc::c_ulong,
+            "rw" => flags &= !(libc::MS_RDONLY as libc::c_ulong),
+            "nosuid" => flags |= libc::MS_NOSUID as libc::c_ulong,
+            "nodev" => flags |= libc::MS_NODEV as libc::c_ulong,
+            "noexec" => flags |= libc::MS_NOEXEC as libc::c_ulong,
+            "sync" => flags |= libc::MS_SYNCHRONOUS as libc::c_ulong,
+            "noatime" => flags |= libc::MS_NOATIME as libc::c_ulong,
+            "nodiratime" => flags |= libc::MS_NODIRATIME as libc::c_ulong,
+            "relatime" => flags |= libc::MS_RELATIME as libc::c_ulong,
+            "bind" => flags |= libc::MS_BIND as libc::c_ulong,
+            "rbind" => flags |= (libc::MS_BIND | libc::MS_REC) as libc::c_ulong,
+            "nofail" => {}
+            other => {
+                if !other.is_empty() {
+                    data_opts.push(other.to_string());
+                }
+            }
+        }
+    }
+
+    if force_ro {
+        flags |= libc::MS_RDONLY as libc::c_ulong;
+    }
+
+    let data = if data_opts.is_empty() {
+        None
+    } else {
+        Some(data_opts.join(","))
+    };
+    (flags, data)
+}
+
+fn mount_with_fs_autoload(
+    source: Option<&str>,
+    target: &str,
+    fstype: Option<&str>,
+    flags: libc::c_ulong,
+    data: Option<&str>,
+    loader: &mut ModuleLoader<KernelBackend>,
+    logger: &Logger,
+) -> io::Result<()> {
+    match syscall::mount(source, target, fstype, flags, data) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
+            if let Some(fs) = fstype {
+                let _ = loader.load_module(fs, Some(logger));
+                loader.load_by_modalias(&format!("fs-{fs}"), Some(logger));
+                syscall::mount(source, target, fstype, flags, data)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn mount_root(
     probe: &DeviceProbe,
     params: &BootParams,
@@ -514,36 +582,7 @@ fn mount_root(
             )
         })?;
 
-    let mut flags: libc::c_ulong = 0;
-    if !params.rw {
-        flags |= libc::MS_RDONLY as libc::c_ulong;
-    }
-
-    let mut data_opts = Vec::new();
-    for flag in &params.rootflags {
-        match flag.as_str() {
-            "ro" => flags |= libc::MS_RDONLY as libc::c_ulong,
-            "rw" => flags &= !(libc::MS_RDONLY as libc::c_ulong),
-            "nosuid" => flags |= libc::MS_NOSUID as libc::c_ulong,
-            "nodev" => flags |= libc::MS_NODEV as libc::c_ulong,
-            "noexec" => flags |= libc::MS_NOEXEC as libc::c_ulong,
-            "sync" => flags |= libc::MS_SYNCHRONOUS as libc::c_ulong,
-            "noatime" => flags |= libc::MS_NOATIME as libc::c_ulong,
-            "nodiratime" => flags |= libc::MS_NODIRATIME as libc::c_ulong,
-            "relatime" => flags |= libc::MS_RELATIME as libc::c_ulong,
-            other => data_opts.push(other.to_string()),
-        }
-    }
-
-    if force_ro {
-        flags |= libc::MS_RDONLY as libc::c_ulong;
-    }
-
-    let data = if data_opts.is_empty() {
-        None
-    } else {
-        Some(data_opts.join(","))
-    };
+    let (flags, data) = parse_mount_options(&params.rootflags, !params.rw, force_ro);
 
     let dev_str = probe.dev_path.to_string_lossy();
     debug_log!(
@@ -558,28 +597,268 @@ fn mount_root(
         }
     );
 
-    match syscall::mount(
+    mount_with_fs_autoload(
         Some(&dev_str),
         "/newroot",
         Some(fstype),
         flags,
         data.as_deref(),
-    ) {
-        Ok(()) => {}
-        Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
-            let _ = loader.load_module(fstype, Some(logger));
-            loader.load_by_modalias(&format!("fs-{fstype}"), Some(logger));
-            syscall::mount(
+        loader,
+        logger,
+    )?;
+    Ok(flags)
+}
+
+fn resolve_newroot_target(newroot: &Path, target: &str) -> io::Result<PathBuf> {
+    if !target.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("mount target '{target}' must be absolute"),
+        ));
+    }
+    let mut resolved = newroot.to_path_buf();
+    let mut has_component = false;
+    for comp in Path::new(target).components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                has_component = true;
+            }
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid mount target '{target}'"),
+                ));
+            }
+        }
+    }
+    if !has_component {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("mount target '{target}' cannot be '/'"),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn normalize_mount_target(target: &str) -> String {
+    let parts: Vec<&str> = target
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn merge_extra_mounts(
+    config_mounts: &[MountConfig],
+    cmdline_mounts: &[MountConfig],
+) -> Vec<MountConfig> {
+    let mut merged = config_mounts.to_vec();
+    for cm in cmdline_mounts {
+        let norm = normalize_mount_target(&cm.target);
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|m| normalize_mount_target(&m.target) == norm)
+        {
+            *existing = cm.clone();
+        } else {
+            merged.push(cm.clone());
+        }
+    }
+    merged
+}
+
+fn is_pseudo_fstype(fs: &str) -> bool {
+    matches!(
+        fs,
+        "tmpfs" | "overlay" | "ramfs" | "proc" | "sysfs" | "devtmpfs"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mount_extra_mounts(
+    params: &BootParams,
+    config: &InitConfig,
+    probe_opts: ProbeOpts,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
+    logger: &Logger,
+) -> io::Result<()> {
+    let mounts = merge_extra_mounts(&config.mounts, &params.mounts);
+    for m in mounts {
+        let res = (|| -> io::Result<()> {
+            let target_path = resolve_newroot_target(Path::new("/newroot"), &m.target)?;
+            let target_str = target_path.to_string_lossy().into_owned();
+            let (flags, data) = parse_mount_options(&m.options, false, false);
+
+            if (flags & (libc::MS_BIND as libc::c_ulong)) != 0 {
+                if !target_path.exists() {
+                    if stdfs::metadata(&m.source).is_ok_and(|meta| meta.is_file()) {
+                        if let Some(parent) = target_path.parent() {
+                            stdfs::create_dir_all(parent)?;
+                        }
+                        stdfs::OpenOptions::new()
+                            .create(true)
+                            .truncate(false)
+                            .write(true)
+                            .open(&target_path)?;
+                    } else {
+                        stdfs::create_dir_all(&target_path)?;
+                    }
+                }
+                debug_log!(logger, "bind-mounting {} onto {}", m.source, target_str);
+                syscall::mount(Some(&m.source), &target_str, None, flags, data.as_deref())?;
+                return Ok(());
+            }
+
+            let pseudo_fs = m
+                .fstype
+                .as_deref()
+                .filter(|fs| is_pseudo_fstype(fs))
+                .or_else(|| {
+                    (m.fstype.is_none() && is_pseudo_fstype(&m.source)).then_some(m.source.as_str())
+                });
+
+            if let Some(fstype) = pseudo_fs {
+                if !target_path.exists() {
+                    stdfs::create_dir_all(&target_path)?;
+                }
+                debug_log!(
+                    logger,
+                    "mounting {} as {} onto {}",
+                    m.source,
+                    fstype,
+                    target_str
+                );
+                mount_with_fs_autoload(
+                    Some(&m.source),
+                    &target_str,
+                    Some(fstype),
+                    flags,
+                    data.as_deref(),
+                    loader,
+                    logger,
+                )?;
+                return Ok(());
+            }
+
+            let spec = parse_root_spec(&m.source).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid mount source '{}'", m.source),
+                )
+            })?;
+            let probe = discover_block_device(
+                &spec, probe_opts, params, config, loader, listener, timeout, logger,
+            )
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out waiting for mount source '{}'", m.source),
+                )
+            })?;
+            let fstype = m
+                .fstype
+                .as_deref()
+                .or_else(|| probe.fs.as_ref().map(|f| f.fs_type))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "could not determine filesystem type for {} (target {})",
+                            probe.dev_path.display(),
+                            m.target
+                        ),
+                    )
+                })?;
+
+            if !target_path.exists() {
+                stdfs::create_dir_all(&target_path)?;
+            }
+
+            let dev_str = probe.dev_path.to_string_lossy();
+            debug_log!(
+                logger,
+                "mounting {} as {} onto {}",
+                dev_str,
+                fstype,
+                target_str
+            );
+            mount_with_fs_autoload(
                 Some(&dev_str),
-                "/newroot",
+                &target_str,
                 Some(fstype),
                 flags,
                 data.as_deref(),
+                loader,
+                logger,
             )?;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {}
+            Err(e) if !m.required => {
+                logger.warn(&format!(
+                    "optional mount {} -> {} failed ({e}); continuing",
+                    m.source, m.target
+                ));
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("mount {} -> {}: {e}", m.source, m.target),
+                ));
+            }
         }
-        Err(e) => return Err(e),
     }
-    Ok(flags)
+    Ok(())
+}
+
+fn run_pre_switch_root_hooks(
+    hooks: &[String],
+    newroot: &Path,
+    init_path: &str,
+    logger: &Logger,
+) -> io::Result<()> {
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let newroot_str = newroot.to_string_lossy();
+    for hook in hooks {
+        debug_log!(
+            logger,
+            "running pre-switch_root hook {} {}",
+            hook,
+            newroot.display()
+        );
+        let status = std::process::Command::new(hook)
+            .arg(newroot)
+            .env("ROOSTER_NEWROOT", newroot_str.as_ref())
+            .env("NEWROOT", newroot_str.as_ref())
+            .env("SYSROOT", newroot_str.as_ref())
+            .env("ROOSTER_INIT", init_path)
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .status()
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to execute pre-switch_root hook '{hook}': {e}"),
+                )
+            })?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "pre-switch_root hook '{hook}' exited with {status}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "luks2")]
@@ -2218,6 +2497,23 @@ fn run() -> io::Result<()> {
         }
     };
 
+    mount_extra_mounts(
+        &params,
+        &config,
+        probe_opts,
+        &mut loader,
+        &listener,
+        timeout,
+        &logger,
+    )?;
+
+    run_pre_switch_root_hooks(
+        &config.pre_switch_root_hooks,
+        Path::new("/newroot"),
+        &params.init,
+        &logger,
+    )?;
+
     let init_args = vec![params.init.clone()];
     debug_log!(&logger, "switching root to {}", params.init);
     listener.stop();
@@ -2346,5 +2642,169 @@ mod tests {
             resolve_effective_network(&parse_cmdline(""), &cfg, true),
             Some(IpConfig::Dhcp { interface: None })
         );
+    }
+
+    #[test]
+    fn parse_mount_options_handles_flags_and_data() {
+        let opts = vec![
+            "ro".to_string(),
+            "rw".to_string(),
+            "nosuid".to_string(),
+            "nodev".to_string(),
+            "noatime".to_string(),
+            "nofail".to_string(),
+            "mode=0755".to_string(),
+        ];
+        let (flags, data) = parse_mount_options(&opts, true, false);
+        assert_eq!(flags & (libc::MS_RDONLY as libc::c_ulong), 0);
+        assert_ne!(flags & (libc::MS_NOSUID as libc::c_ulong), 0);
+        assert_ne!(flags & (libc::MS_NODEV as libc::c_ulong), 0);
+        assert_ne!(flags & (libc::MS_NOATIME as libc::c_ulong), 0);
+        assert_eq!(data.as_deref(), Some("mode=0755"));
+
+        let (bind_flags, bind_data) = parse_mount_options(&["bind".to_string()], false, false);
+        assert_ne!(bind_flags & (libc::MS_BIND as libc::c_ulong), 0);
+        assert_eq!(bind_data, None);
+
+        let (ro_flags, _) = parse_mount_options(&["rw".to_string()], false, true);
+        assert_ne!(ro_flags & (libc::MS_RDONLY as libc::c_ulong), 0);
+    }
+
+    #[test]
+    fn resolve_newroot_target_validates_paths() {
+        let newroot = Path::new("/newroot");
+        assert_eq!(
+            resolve_newroot_target(newroot, "/var").unwrap(),
+            PathBuf::from("/newroot/var")
+        );
+        assert_eq!(
+            resolve_newroot_target(newroot, "/var/lib/iota/").unwrap(),
+            PathBuf::from("/newroot/var/lib/iota")
+        );
+        assert!(resolve_newroot_target(newroot, "var").is_err());
+        assert!(resolve_newroot_target(newroot, "/").is_err());
+        assert!(resolve_newroot_target(newroot, "/var/../etc").is_err());
+    }
+
+    #[test]
+    fn merge_extra_mounts_overrides_matching_target_and_appends_new() {
+        let cfg = vec![
+            MountConfig {
+                source: "gpt-auto:var".to_string(),
+                target: "/var".to_string(),
+                fstype: Some("xfs".to_string()),
+                options: Vec::new(),
+                required: true,
+            },
+            MountConfig {
+                source: "tmpfs".to_string(),
+                target: "/etc".to_string(),
+                fstype: Some("tmpfs".to_string()),
+                options: vec!["mode=0755".to_string()],
+                required: true,
+            },
+        ];
+        let cmd = vec![
+            MountConfig {
+                source: "/dev/mapper/var".to_string(),
+                target: "/var/".to_string(),
+                fstype: Some("xfs".to_string()),
+                options: vec!["noatime".to_string()],
+                required: false,
+            },
+            MountConfig {
+                source: "PARTLABEL=efi".to_string(),
+                target: "/boot".to_string(),
+                fstype: Some("vfat".to_string()),
+                options: Vec::new(),
+                required: true,
+            },
+        ];
+        let merged = merge_extra_mounts(&cfg, &cmd);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].source, "/dev/mapper/var");
+        assert_eq!(merged[0].options, vec!["noatime"]);
+        assert!(!merged[0].required);
+        assert_eq!(merged[1].target, "/etc");
+        assert_eq!(merged[2].target, "/boot");
+    }
+
+    #[test]
+    fn run_pre_switch_root_hooks_executes_in_order_and_propagates_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("rooster_hooks_test_{}", std::process::id()));
+        let _ = stdfs::remove_dir_all(&dir);
+        stdfs::create_dir_all(&dir).unwrap();
+        let newroot = dir.join("newroot");
+        stdfs::create_dir_all(&newroot).unwrap();
+        let log_file = dir.join("order.log");
+
+        let hook1 = dir.join("hook1.sh");
+        stdfs::write(
+            &hook1,
+            format!(
+                "#!/bin/sh\nprintf '1:%s:%s:%s:%s\\n' \"$1\" \"$ROOSTER_NEWROOT\" \"$SYSROOT\" \"$ROOSTER_INIT\" >> {}\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        stdfs::set_permissions(&hook1, stdfs::Permissions::from_mode(0o755)).unwrap();
+
+        let hook2 = dir.join("hook2.sh");
+        stdfs::write(
+            &hook2,
+            format!(
+                "#!/bin/sh\nprintf '2:%s\\n' \"$NEWROOT\" >> {}\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        stdfs::set_permissions(&hook2, stdfs::Permissions::from_mode(0o755)).unwrap();
+
+        let logger = Logger::new(false);
+        run_pre_switch_root_hooks(
+            &[
+                hook1.to_string_lossy().into_owned(),
+                hook2.to_string_lossy().into_owned(),
+            ],
+            &newroot,
+            "/lib/systemd/systemd",
+            &logger,
+        )
+        .unwrap();
+
+        let recorded = stdfs::read_to_string(&log_file).unwrap();
+        let nr = newroot.to_string_lossy();
+        assert_eq!(
+            recorded,
+            format!("1:{nr}:{nr}:{nr}:/lib/systemd/systemd\n2:{nr}\n")
+        );
+
+        let fail_hook = dir.join("fail.sh");
+        stdfs::write(&fail_hook, "#!/bin/sh\nexit 42\n").unwrap();
+        stdfs::set_permissions(&fail_hook, stdfs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            run_pre_switch_root_hooks(
+                &[fail_hook.to_string_lossy().into_owned()],
+                &newroot,
+                "/sbin/init",
+                &logger,
+            )
+            .is_err()
+        );
+
+        let missing_hook = dir.join("does_not_exist.sh");
+        assert!(
+            run_pre_switch_root_hooks(
+                &[missing_hook.to_string_lossy().into_owned()],
+                &newroot,
+                "/sbin/init",
+                &logger,
+            )
+            .is_err()
+        );
+
+        let _ = stdfs::remove_dir_all(&dir);
     }
 }

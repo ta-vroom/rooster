@@ -1,5 +1,7 @@
+use crate::config::MountConfig;
 use crate::kmod::normalize_mod_name;
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootSpec {
@@ -10,6 +12,7 @@ pub enum RootSpec {
     PartLabel(String),
     MajorMinor(u32, u32),
     GptAuto,
+    GptAutoVar,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +118,7 @@ pub struct BootParams {
     pub resume_offset: Option<u64>,
     pub noresume: bool,
     pub emergency_shell: Option<bool>,
+    pub mounts: Vec<MountConfig>,
 }
 
 impl Default for BootParams {
@@ -148,6 +152,7 @@ impl Default for BootParams {
             resume_offset: None,
             noresume: false,
             emergency_shell: None,
+            mounts: Vec::new(),
         }
     }
 }
@@ -207,6 +212,9 @@ pub fn parse_root_spec(val: &str) -> Option<RootSpec> {
     if val.eq_ignore_ascii_case("gpt-auto") {
         return Some(RootSpec::GptAuto);
     }
+    if val.eq_ignore_ascii_case("gpt-auto:var") || val.eq_ignore_ascii_case("gpt-auto-var") {
+        return Some(RootSpec::GptAutoVar);
+    }
     if !val.starts_with('/') {
         if let Some((maj, min)) = val.split_once(':')
             && let (Ok(maj), Ok(min)) = (maj.parse::<u32>(), min.parse::<u32>())
@@ -239,11 +247,59 @@ fn parse_luks_device_spec(spec: &str) -> Option<RootSpec> {
         || spec.starts_with("PARTUUID=")
         || spec.starts_with("LABEL=")
         || spec.starts_with("PARTLABEL=")
+        || spec.eq_ignore_ascii_case("gpt-auto:var")
+        || spec.eq_ignore_ascii_case("gpt-auto-var")
     {
         parse_root_spec(spec)
     } else {
         Some(RootSpec::Uuid(spec.to_string()))
     }
+}
+
+pub fn parse_mount_spec(spec: &str) -> Option<MountConfig> {
+    let trimmed = spec.trim();
+    let sep_idx = trimmed.find(":/")?;
+    let source = &trimmed[..sep_idx];
+    if source.is_empty() {
+        return None;
+    }
+    let rest = &trimmed[sep_idx + 1..];
+    let mut parts = rest.splitn(3, ':');
+    let target = parts.next()?;
+    if !target.starts_with('/')
+        || target.trim_end_matches('/').is_empty()
+        || Path::new(target)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+
+    let fstype = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut required = true;
+    let mut options = Vec::new();
+    if let Some(opts_raw) = parts.next() {
+        for opt in opts_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if opt == "nofail" {
+                required = false;
+            } else {
+                options.push(opt.to_string());
+            }
+        }
+    }
+
+    Some(MountConfig {
+        source: source.to_string(),
+        target: target.to_string(),
+        fstype,
+        options,
+        required,
+    })
 }
 
 pub fn parse_luks_header_source(spec: &str) -> Option<LuksHeaderSource> {
@@ -956,6 +1012,11 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                     params.emergency_shell = Some(enabled);
                 }
             }
+            "rooster.mount" | "rd.mount" => {
+                if let Some(mount) = parse_mount_spec(val) {
+                    params.mounts.push(mount);
+                }
+            }
             "cryptdevice" => {
                 let mut parts = val.splitn(3, ':');
                 let spec_str = parts.next().unwrap_or("");
@@ -1495,5 +1556,78 @@ mod tests {
         let override_chain = parse_cmdline("rd.shell=1 rooster.shell=0 rd.shell=1");
         assert_eq!(override_chain.emergency_shell, Some(true));
         assert!(override_chain.module_params.is_empty());
+    }
+
+    #[test]
+    fn parse_gpt_auto_var_and_mount_specs() {
+        assert_eq!(parse_root_spec("gpt-auto:var"), Some(RootSpec::GptAutoVar));
+        assert_eq!(parse_root_spec("GPT-AUTO-VAR"), Some(RootSpec::GptAutoVar));
+
+        let luks_var = parse_cmdline("rd.luks.name=gpt-auto:var=var");
+        assert_eq!(luks_var.luks_mappings.len(), 1);
+        assert_eq!(luks_var.luks_mappings[0].device, RootSpec::GptAutoVar);
+        assert_eq!(luks_var.luks_mappings[0].name, "var");
+
+        assert_eq!(
+            parse_mount_spec("gpt-auto:var:/var"),
+            Some(MountConfig {
+                source: "gpt-auto:var".to_string(),
+                target: "/var".to_string(),
+                fstype: None,
+                options: Vec::new(),
+                required: true,
+            })
+        );
+        assert_eq!(
+            parse_mount_spec("/dev/mapper/var:/var:xfs:noatime,nofail"),
+            Some(MountConfig {
+                source: "/dev/mapper/var".to_string(),
+                target: "/var".to_string(),
+                fstype: Some("xfs".to_string()),
+                options: vec!["noatime".to_string()],
+                required: false,
+            })
+        );
+        assert_eq!(
+            parse_mount_spec("8:2:/var::ro,nodev"),
+            Some(MountConfig {
+                source: "8:2".to_string(),
+                target: "/var".to_string(),
+                fstype: None,
+                options: vec!["ro".to_string(), "nodev".to_string()],
+                required: true,
+            })
+        );
+        assert_eq!(
+            parse_mount_spec("tmpfs:/etc:tmpfs:mode=0755"),
+            Some(MountConfig {
+                source: "tmpfs".to_string(),
+                target: "/etc".to_string(),
+                fstype: Some("tmpfs".to_string()),
+                options: vec!["mode=0755".to_string()],
+                required: true,
+            })
+        );
+
+        assert_eq!(parse_mount_spec(":/var"), None);
+        assert_eq!(parse_mount_spec("gpt-auto:var:/"), None);
+        assert_eq!(parse_mount_spec("gpt-auto:var:/../etc"), None);
+        assert_eq!(parse_mount_spec("gpt-auto:var:var"), None);
+
+        let cmd = parse_cmdline(
+            "rooster.mount=gpt-auto:var:/var:xfs:noatime rd.mount=tmpfs:/run/overlay:tmpfs:nofail,mode=0755",
+        );
+        assert_eq!(cmd.mounts.len(), 2);
+        assert_eq!(cmd.mounts[0].source, "gpt-auto:var");
+        assert_eq!(cmd.mounts[0].target, "/var");
+        assert_eq!(cmd.mounts[0].fstype.as_deref(), Some("xfs"));
+        assert_eq!(cmd.mounts[0].options, vec!["noatime"]);
+        assert!(cmd.mounts[0].required);
+        assert_eq!(cmd.mounts[1].source, "tmpfs");
+        assert_eq!(cmd.mounts[1].target, "/run/overlay");
+        assert_eq!(cmd.mounts[1].fstype.as_deref(), Some("tmpfs"));
+        assert_eq!(cmd.mounts[1].options, vec!["mode=0755"]);
+        assert!(!cmd.mounts[1].required);
+        assert!(cmd.module_params.is_empty());
     }
 }
