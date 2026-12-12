@@ -13,6 +13,19 @@ pub enum RootSpec {
     MajorMinor(u32, u32),
     GptAuto,
     GptAutoVar,
+    GptAutoEsp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshAuthorizedKeysSource {
+    Initramfs {
+        path: String,
+    },
+    DeviceFile {
+        device: RootSpec,
+        fstype: Option<String>,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +120,7 @@ pub struct BootParams {
     pub neednet: bool,
     pub ssh_enabled: Option<bool>,
     pub ssh_port: Option<u16>,
+    pub ssh_authorized_keys: Vec<String>,
     pub verity: VerityParams,
     pub lvm_enabled: bool,
     pub lvm_vgs: Vec<String>,
@@ -141,6 +155,7 @@ impl Default for BootParams {
             neednet: false,
             ssh_enabled: None,
             ssh_port: None,
+            ssh_authorized_keys: Vec::new(),
             verity: VerityParams::default(),
             lvm_enabled: true,
             lvm_vgs: Vec::new(),
@@ -215,6 +230,9 @@ pub fn parse_root_spec(val: &str) -> Option<RootSpec> {
     if val.eq_ignore_ascii_case("gpt-auto:var") || val.eq_ignore_ascii_case("gpt-auto-var") {
         return Some(RootSpec::GptAutoVar);
     }
+    if val.eq_ignore_ascii_case("gpt-auto:esp") || val.eq_ignore_ascii_case("gpt-auto-esp") {
+        return Some(RootSpec::GptAutoEsp);
+    }
     if !val.starts_with('/') {
         if let Some((maj, min)) = val.split_once(':')
             && let (Ok(maj), Ok(min)) = (maj.parse::<u32>(), min.parse::<u32>())
@@ -254,6 +272,111 @@ fn parse_luks_device_spec(spec: &str) -> Option<RootSpec> {
     } else {
         Some(RootSpec::Uuid(spec.to_string()))
     }
+}
+
+fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = input.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn parse_device_file_rest(rest: &str) -> Option<(Option<String>, String)> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('/') {
+        return Some((None, rest.to_string()));
+    }
+    if let Some((fs, path)) = rest.split_once(':') {
+        let fs = fs.trim();
+        let path = path.trim();
+        if !fs.is_empty() && path.starts_with('/') {
+            let fstype = if fs.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(fs.to_string())
+            };
+            return Some((fstype, path.to_string()));
+        }
+    }
+    Some((None, format!("/{rest}")))
+}
+
+pub fn parse_ssh_authorized_keys_spec(spec: &str) -> Option<SshAuthorizedKeysSource> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(in_image) = trimmed.strip_prefix("initramfs:") {
+        let p = in_image.trim();
+        if p.is_empty() {
+            return None;
+        }
+        let path = if p.starts_with('/') {
+            p.to_string()
+        } else {
+            format!("/{p}")
+        };
+        return Some(SshAuthorizedKeysSource::Initramfs { path });
+    }
+
+    let (had_device_prefix, body) = match trimmed.strip_prefix("device:") {
+        Some(rest) => (true, rest.trim()),
+        None => (false, trimmed),
+    };
+
+    for (prefix, device) in [
+        ("gpt-auto:esp:", RootSpec::GptAutoEsp),
+        ("gpt-auto-esp:", RootSpec::GptAutoEsp),
+        ("gpt-auto:var:", RootSpec::GptAutoVar),
+        ("gpt-auto-var:", RootSpec::GptAutoVar),
+    ] {
+        if let Some(rest) = strip_prefix_ascii_ci(body, prefix) {
+            let (fstype, path) = parse_device_file_rest(rest)?;
+            return Some(SshAuthorizedKeysSource::DeviceFile {
+                device,
+                fstype,
+                path,
+            });
+        }
+    }
+
+    let has_dev_spec_prefix = body.starts_with("PARTLABEL=")
+        || body.starts_with("PARTUUID=")
+        || body.starts_with("UUID=")
+        || body.starts_with("LABEL=")
+        || body.starts_with("/dev/");
+
+    if (had_device_prefix || has_dev_spec_prefix)
+        && let Some((dev_str, rest)) = body.split_once(':')
+    {
+        let device = parse_root_spec(dev_str.trim())?;
+        let (fstype, path) = parse_device_file_rest(rest)?;
+        return Some(SshAuthorizedKeysSource::DeviceFile {
+            device,
+            fstype,
+            path,
+        });
+    }
+
+    if had_device_prefix {
+        return None;
+    }
+
+    Some(SshAuthorizedKeysSource::Initramfs {
+        path: trimmed.to_string(),
+    })
+}
+
+pub fn is_external_ssh_authorized_keys_spec(spec: &str) -> bool {
+    matches!(
+        parse_ssh_authorized_keys_spec(spec),
+        Some(SshAuthorizedKeysSource::DeviceFile { .. })
+    )
 }
 
 pub fn parse_mount_spec(spec: &str) -> Option<MountConfig> {
@@ -930,6 +1053,11 @@ pub fn parse_cmdline(input: &str) -> BootParams {
                     && port > 0
                 {
                     params.ssh_port = Some(port);
+                }
+            }
+            "rd.ssh.authorized_keys" | "rooster.ssh.authorized_keys" => {
+                if !val.is_empty() {
+                    params.ssh_authorized_keys.push(val.to_string());
                 }
             }
             "roothash" => {
@@ -1629,5 +1757,76 @@ mod tests {
         assert_eq!(cmd.mounts[1].options, vec!["mode=0755"]);
         assert!(!cmd.mounts[1].required);
         assert!(cmd.module_params.is_empty());
+    }
+
+    #[test]
+    fn parse_gpt_auto_esp_and_ssh_authorized_keys_specs() {
+        assert_eq!(parse_root_spec("gpt-auto:esp"), Some(RootSpec::GptAutoEsp));
+        assert_eq!(parse_root_spec("GPT-AUTO-ESP"), Some(RootSpec::GptAutoEsp));
+
+        assert_eq!(
+            parse_ssh_authorized_keys_spec("/etc/rooster/authorized_keys"),
+            Some(SshAuthorizedKeysSource::Initramfs {
+                path: "/etc/rooster/authorized_keys".to_string()
+            })
+        );
+        assert_eq!(
+            parse_ssh_authorized_keys_spec("initramfs:etc/rooster/authorized_keys"),
+            Some(SshAuthorizedKeysSource::Initramfs {
+                path: "/etc/rooster/authorized_keys".to_string()
+            })
+        );
+        assert_eq!(
+            parse_ssh_authorized_keys_spec("gpt-auto:esp:/unlock/authorized_keys"),
+            Some(SshAuthorizedKeysSource::DeviceFile {
+                device: RootSpec::GptAutoEsp,
+                fstype: None,
+                path: "/unlock/authorized_keys".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_ssh_authorized_keys_spec("PARTLABEL=esp:/unlock/authorized_keys"),
+            Some(SshAuthorizedKeysSource::DeviceFile {
+                device: RootSpec::PartLabel("esp".to_string()),
+                fstype: None,
+                path: "/unlock/authorized_keys".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_ssh_authorized_keys_spec("device:PARTLABEL=esp:vfat:/unlock/authorized_keys"),
+            Some(SshAuthorizedKeysSource::DeviceFile {
+                device: RootSpec::PartLabel("esp".to_string()),
+                fstype: Some("vfat".to_string()),
+                path: "/unlock/authorized_keys".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_ssh_authorized_keys_spec("/dev/sda1:/unlock/authorized_keys"),
+            Some(SshAuthorizedKeysSource::DeviceFile {
+                device: RootSpec::Path("/dev/sda1".to_string()),
+                fstype: None,
+                path: "/unlock/authorized_keys".to_string(),
+            })
+        );
+        assert!(is_external_ssh_authorized_keys_spec(
+            "gpt-auto:esp:/unlock/authorized_keys"
+        ));
+        assert!(!is_external_ssh_authorized_keys_spec(
+            "/etc/rooster/authorized_keys"
+        ));
+        assert_eq!(parse_ssh_authorized_keys_spec(""), None);
+        assert_eq!(parse_ssh_authorized_keys_spec("device:PARTLABEL=esp"), None);
+
+        let cmd = parse_cmdline(
+            "rd.ssh=1 rd.ssh.authorized_keys=gpt-auto:esp:/unlock/authorized_keys rooster.ssh.authorized_keys=PARTLABEL=esp:/extra_keys",
+        );
+        assert_eq!(cmd.ssh_enabled, Some(true));
+        assert_eq!(
+            cmd.ssh_authorized_keys,
+            vec![
+                "gpt-auto:esp:/unlock/authorized_keys".to_string(),
+                "PARTLABEL=esp:/extra_keys".to_string(),
+            ]
+        );
     }
 }

@@ -78,6 +78,7 @@ impl ProbeOpts {
 pub const GPT_FLAG_READ_ONLY: u64 = 1u64 << 60;
 pub const GPT_FLAG_NO_AUTO: u64 = 1u64 << 63;
 pub const GPT_TYPE_VAR_GUID: &str = "4d21b016-b534-45c2-a9fb-5c16e091fd2d";
+pub const GPT_TYPE_ESP_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 
 /// Returns the Discoverable Partitions Specification GPT root partition type GUID
 /// for the current target architecture.
@@ -1253,10 +1254,11 @@ pub fn probe_block_device_for_spec(
                 major_minor,
             })
         }
-        RootSpec::GptAuto | RootSpec::GptAutoVar => {
+        RootSpec::GptAuto | RootSpec::GptAutoVar | RootSpec::GptAutoEsp => {
             let target_guid = match spec {
                 RootSpec::GptAuto => native_gpt_root_type_guid()?,
                 RootSpec::GptAutoVar => GPT_TYPE_VAR_GUID,
+                RootSpec::GptAutoEsp => GPT_TYPE_ESP_GUID,
                 _ => unreachable!(),
             };
             let (major_minor, partn, part_label) = resolve_uevent_info(dev_name, hint);
@@ -1309,10 +1311,11 @@ pub fn matches_root_spec(probe: &DeviceProbe, spec: &RootSpec) -> bool {
             .is_some_and(|found| found.eq_ignore_ascii_case(u)),
         RootSpec::PartLabel(l) => probe.part_label.as_ref().is_some_and(|found| found == l),
         RootSpec::MajorMinor(maj, min) => probe.major_minor == Some((*maj, *min)),
-        RootSpec::GptAuto | RootSpec::GptAutoVar => {
+        RootSpec::GptAuto | RootSpec::GptAutoVar | RootSpec::GptAutoEsp => {
             let Some(target_guid) = (match spec {
                 RootSpec::GptAuto => native_gpt_root_type_guid(),
                 RootSpec::GptAutoVar => Some(GPT_TYPE_VAR_GUID),
+                RootSpec::GptAutoEsp => Some(GPT_TYPE_ESP_GUID),
                 _ => None,
             }) else {
                 return false;
@@ -1881,5 +1884,49 @@ mod tests {
             major_minor: Some((254, 4)),
         };
         assert!(!matches_root_spec(&non_var, &RootSpec::GptAutoVar));
+    }
+
+    #[test]
+    fn matches_gpt_auto_esp_type_guid() {
+        let mut gpt = vec![0u8; 4096];
+        gpt[512..520].copy_from_slice(b"EFI PART");
+        gpt[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes());
+        gpt[512 + 80..512 + 84].copy_from_slice(&2u32.to_le_bytes());
+        gpt[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes());
+
+        let e0 = 1024;
+        gpt[e0..e0 + 16].copy_from_slice(&encode_gpt_guid(GPT_TYPE_ESP_GUID));
+        gpt[e0 + 16..e0 + 32].copy_from_slice(&[0x55; 16]);
+
+        let e1 = 1024 + 128;
+        gpt[e1..e1 + 16].copy_from_slice(&encode_gpt_guid(GPT_TYPE_ESP_GUID));
+        gpt[e1 + 16..e1 + 32].copy_from_slice(&[0x66; 16]);
+        gpt[e1 + 48..e1 + 56].copy_from_slice(&GPT_FLAG_NO_AUTO.to_le_bytes());
+
+        let parts = probe_gpt_partitions(&mut Cursor::new(gpt)).unwrap();
+        assert_eq!(parts.len(), 2);
+
+        let esp_probe = DeviceProbe {
+            dev_path: PathBuf::from("/dev/vda1"),
+            fs: None,
+            part_uuid: Some(parts[0].part_uuid.clone()),
+            part_label: None,
+            part_type_guid: parts[0].part_type_guid.clone(),
+            gpt_flags: parts[0].gpt_flags,
+            major_minor: Some((254, 1)),
+        };
+        assert!(matches_root_spec(&esp_probe, &RootSpec::GptAutoEsp));
+        assert!(!matches_root_spec(&esp_probe, &RootSpec::GptAutoVar));
+
+        let no_auto_esp = DeviceProbe {
+            dev_path: PathBuf::from("/dev/vda2"),
+            fs: None,
+            part_uuid: Some(parts[1].part_uuid.clone()),
+            part_label: None,
+            part_type_guid: parts[1].part_type_guid.clone(),
+            gpt_flags: parts[1].gpt_flags,
+            major_minor: Some((254, 2)),
+        };
+        assert!(!matches_root_spec(&no_auto_esp, &RootSpec::GptAutoEsp));
     }
 }

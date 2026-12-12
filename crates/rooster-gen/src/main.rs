@@ -64,9 +64,9 @@ enum Commands {
         /// Include network drivers and enable early network bring-up
         #[arg(long)]
         enable_network: bool,
-        /// Path to OpenSSH authorized_keys file for remote LUKS2/ZFS unlock (enables SSH & network)
+        /// SSH authorized_keys source (host path, initramfs:<path>, or <dev>:<path> e.g. gpt-auto:esp:/unlock/authorized_keys); repeatable
         #[arg(long)]
-        ssh_authorized_keys: Option<PathBuf>,
+        ssh_authorized_keys: Vec<String>,
         /// Optional path to OpenSSH private host key file for initramfs SSH server
         #[arg(long)]
         ssh_host_key: Option<PathBuf>,
@@ -232,10 +232,16 @@ fn main() {
             if enable_network {
                 gen_cfg.network.enable = true;
             }
-            if let Some(keys_path) = ssh_authorized_keys {
+            if !ssh_authorized_keys.is_empty() {
                 gen_cfg.ssh.enable = true;
                 gen_cfg.network.enable = true;
-                gen_cfg.ssh.authorized_keys = Some(keys_path.to_string_lossy().into_owned());
+                for spec in ssh_authorized_keys {
+                    if gen_cfg.ssh.authorized_keys.is_none() {
+                        gen_cfg.ssh.authorized_keys = Some(spec);
+                    } else {
+                        gen_cfg.ssh.authorized_keys_files.push(spec);
+                    }
+                }
             }
             if let Some(host_key_path) = ssh_host_key {
                 gen_cfg.ssh.host_key = Some(host_key_path.to_string_lossy().into_owned());

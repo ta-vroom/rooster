@@ -89,7 +89,26 @@ pub struct SshConfig {
     #[serde(default = "default_ssh_port")]
     pub port: u16,
     pub authorized_keys: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_keys_files: Vec<String>,
     pub host_key: Option<String>,
+}
+
+impl SshConfig {
+    pub fn effective_authorized_keys_sources(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for src in self
+            .authorized_keys
+            .iter()
+            .chain(self.authorized_keys_files.iter())
+        {
+            let trimmed = src.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
 }
 
 impl Default for SshConfig {
@@ -98,6 +117,7 @@ impl Default for SshConfig {
             enable: false,
             port: default_ssh_port(),
             authorized_keys: None,
+            authorized_keys_files: Vec::new(),
             host_key: None,
         }
     }
@@ -407,6 +427,7 @@ mod tests {
                 enable: true,
                 port: 2222,
                 authorized_keys: Some("/etc/rooster/authorized_keys".to_string()),
+                authorized_keys_files: vec!["gpt-auto:esp:/unlock/authorized_keys".to_string()],
                 host_key: Some("/etc/rooster/ssh_host_key".to_string()),
             },
             ..GeneratorConfig::default()
@@ -478,5 +499,55 @@ mod tests {
         let init_json = serde_json::to_string(&init_cfg).unwrap();
         let parsed_init: InitConfig = serde_json::from_str(&init_json).unwrap();
         assert_eq!(parsed_init, init_cfg);
+    }
+
+    #[test]
+    fn ssh_config_effective_authorized_keys_sources_merges_and_dedups() {
+        let single = SshConfig {
+            enable: true,
+            authorized_keys: Some("gpt-auto:esp:/unlock/authorized_keys".to_string()),
+            ..SshConfig::default()
+        };
+        assert_eq!(
+            single.effective_authorized_keys_sources(),
+            vec!["gpt-auto:esp:/unlock/authorized_keys".to_string()]
+        );
+
+        let multi: SshConfig = serde_json::from_str(
+            r#"{
+                "enable": true,
+                "authorized_keys_files": [
+                    "/etc/rooster/authorized_keys",
+                    "gpt-auto:esp:/unlock/authorized_keys",
+                    "/etc/rooster/authorized_keys"
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            multi.effective_authorized_keys_sources(),
+            vec![
+                "/etc/rooster/authorized_keys".to_string(),
+                "gpt-auto:esp:/unlock/authorized_keys".to_string(),
+            ]
+        );
+
+        let combined = SshConfig {
+            enable: true,
+            authorized_keys: Some(" /etc/rooster/authorized_keys ".to_string()),
+            authorized_keys_files: vec![
+                "".to_string(),
+                "gpt-auto:esp:/unlock/authorized_keys".to_string(),
+                "/etc/rooster/authorized_keys".to_string(),
+            ],
+            ..SshConfig::default()
+        };
+        assert_eq!(
+            combined.effective_authorized_keys_sources(),
+            vec![
+                "/etc/rooster/authorized_keys".to_string(),
+                "gpt-auto:esp:/unlock/authorized_keys".to_string(),
+            ]
+        );
     }
 }

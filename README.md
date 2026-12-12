@@ -159,7 +159,8 @@ timeout_secs = 15
 [ssh]
 enable = true
 port = 22
-authorized_keys = "/root/.ssh/authorized_keys"
+authorized_keys = "/root/.ssh/authorized_keys" # or "gpt-auto:esp:/unlock/authorized_keys" / "PARTLABEL=esp:/unlock/authorized_keys"
+# authorized_keys_files = ["gpt-auto:esp:/unlock/authorized_keys"]
 host_key = "/etc/ssh/ssh_host_ecdsa_key" # recommended: ecdsa-sha2-nistp384 (`ssh-keygen -t ecdsa -b 384`)
 
 [verity]
@@ -223,6 +224,7 @@ rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked etc/roost
 | `ip=<spec>` | Early IPv4 network configuration (when SSH or Clevis is active): `off`/`none`, `dhcp` (`[<iface>:]dhcp`), `<ip>/<prefix>`, or `<client>:<server>:<gw>:<mask>:<host>:<dev>:<autoconf>` |
 | `rd.ssh=0\|1` / `rooster.ssh=0\|1` | Enable or disable the initramfs SSH-2.0 unlock server for LUKS1/LUKS2 roots (`mlkem768x25519-sha256` / `ecdh-sha2-nistp384` KEX, `ecdsa-sha2-nistp384` keys; deprecated 256-bit `ssh-ed25519` / `ecdsa-sha2-nistp256` / `ecdh-sha2-nistp256` emit warnings) |
 | `rd.ssh.port=<port>` / `rooster.ssh.port=<port>` | Override SSH unlock server TCP listening port (default `22`) |
+| `rd.ssh.authorized_keys=<spec>` / `rooster.ssh.authorized_keys=<spec>` | Additional SSH `authorized_keys` source at boot (initramfs path or external device file such as `gpt-auto:esp:/unlock/authorized_keys` or `PARTLABEL=esp:/unlock/authorized_keys`) |
 | `roothash=<hex>` | `dm-verity` root digest (forces read-only verified mount; automatically pairs with GPT `root` / `root-verity` / `root-verity-sig` partitions when `gpt_auto` is enabled) |
 | `systemd.verity_root_hash_sig=<spec>` / `verity.roothashsig=<spec>` / `rooster.verity.roothashsig=<spec>` | `dm-verity-sig` PKCS#7 root hash signature (`base64:<b64>`, `key:<desc>`, or path inside initramfs; optional when a GPT `root-verity-sig` JSON `{rootHash, signature}` partition is present) |
 | `systemd.verity=0\|1` / `rd.verity=0\|1` / `rooster.verity=0\|1` | Enable or disable `dm-verity` verification (including zero-cmdline GPT `root-verity` + `root-verity-sig` autodiscovery) |

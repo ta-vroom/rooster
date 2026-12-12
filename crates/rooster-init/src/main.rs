@@ -51,6 +51,8 @@ use crate::uevent::{Uevent, UeventListener};
 use rooster_common::cmdline::{BootParams, IpConfig, RootSpec, parse_cmdline, parse_root_spec};
 #[cfg(feature = "luks2")]
 use rooster_common::cmdline::{KeyfileSource, LuksHeaderSource, LuksMapping};
+#[cfg(feature = "ssh")]
+use rooster_common::cmdline::{SshAuthorizedKeysSource, parse_ssh_authorized_keys_spec};
 #[cfg(feature = "net")]
 use rooster_common::cmdline::{parse_ipv4, parse_ipv4_cidr};
 use rooster_common::config::{InitConfig, MountConfig};
@@ -59,11 +61,11 @@ use std::fs as stdfs;
 #[cfg(feature = "luks2")]
 use std::fs::OpenOptions;
 use std::io;
-#[cfg(any(feature = "luks2", feature = "verity"))]
+#[cfg(any(feature = "luks2", feature = "verity", feature = "ssh"))]
 use std::io::Read;
 #[cfg(feature = "luks2")]
 use std::io::Write;
-#[cfg(feature = "luks2")]
+#[cfg(any(feature = "luks2", feature = "ssh"))]
 use std::io::{Seek, SeekFrom};
 #[cfg(feature = "ssh")]
 use std::net::SocketAddr;
@@ -72,7 +74,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-#[cfg(feature = "luks2")]
+#[cfg(any(feature = "luks2", feature = "ssh"))]
 use zeroize::Zeroizing;
 
 const ENABLED_FEATURES: &[&str] = &[
@@ -921,10 +923,10 @@ fn load_dm_verity_modules(
     loader.load_by_modalias(&format!("crypto-{algorithm}"), Some(logger));
 }
 
-#[cfg(feature = "luks2")]
-const MAX_LUKS_AUX_FILE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(any(feature = "luks2", feature = "ssh"))]
+const MAX_AUX_FILE_BYTES: usize = 16 * 1024 * 1024;
 
-#[cfg(feature = "luks2")]
+#[cfg(any(feature = "luks2", feature = "ssh"))]
 fn read_file_slice(
     path: &Path,
     offset: u64,
@@ -934,9 +936,7 @@ fn read_file_slice(
     if offset > 0 {
         f.seek(SeekFrom::Start(offset))?;
     }
-    let max_read = size
-        .unwrap_or(MAX_LUKS_AUX_FILE_BYTES)
-        .min(MAX_LUKS_AUX_FILE_BYTES);
+    let max_read = size.unwrap_or(MAX_AUX_FILE_BYTES).min(MAX_AUX_FILE_BYTES);
     let mut out = Zeroizing::new(Vec::new());
     let mut limited = f.take(max_read as u64);
     limited.read_to_end(&mut out)?;
@@ -962,7 +962,7 @@ fn read_file_slice(
     Ok(out)
 }
 
-#[cfg(feature = "luks2")]
+#[cfg(any(feature = "luks2", feature = "ssh"))]
 #[allow(clippy::too_many_arguments)]
 fn read_from_device_file(
     dev_spec: &RootSpec,
@@ -985,7 +985,7 @@ fn read_from_device_file(
     .ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("timed out waiting for auxiliary LUKS device ({dev_spec:?})"),
+            format!("timed out waiting for auxiliary device ({dev_spec:?})"),
         )
     })?;
 
@@ -1002,12 +1002,17 @@ fn read_from_device_file(
     } else if let Some(ref info) = probe.fs {
         candidates.push(info.fs_type);
     } else {
-        candidates.extend(["ext4", "vfat", "ext2", "xfs", "btrfs"]);
+        candidates.extend(["vfat", "ext4", "ext2", "xfs", "btrfs"]);
     }
 
     let mut mounted = false;
     let mut last_err = None;
     for fs_cand in candidates {
+        if fs_cand == "vfat" {
+            for nls in ["nls_cp437", "nls_iso8859_1", "nls_ascii", "nls_utf8"] {
+                let _ = loader.load_module(nls, Some(logger));
+            }
+        }
         match syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None) {
             Ok(()) => {
                 mounted = true;
@@ -1015,6 +1020,7 @@ fn read_from_device_file(
             }
             Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
                 let _ = loader.load_module(fs_cand, Some(logger));
+                loader.load_by_modalias(&format!("fs-{fs_cand}"), Some(logger));
                 match syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None) {
                     Ok(()) => {
                         mounted = true;
@@ -1338,18 +1344,23 @@ fn resolve_effective_ssh(
     params: &BootParams,
     config: &InitConfig,
     has_unlock_targets: bool,
-) -> Option<(u16, String, Option<String>)> {
+) -> Option<(u16, Vec<String>, Option<String>)> {
     let enabled = params.ssh_enabled.unwrap_or(config.ssh.enable);
     if !enabled || !has_unlock_targets {
         return None;
     }
     let port = params.ssh_port.unwrap_or(config.ssh.port);
-    let auth_keys = config
-        .ssh
-        .authorized_keys
-        .clone()
-        .unwrap_or_else(|| "/etc/rooster/authorized_keys".to_string());
-    Some((port, auth_keys, config.ssh.host_key.clone()))
+    let mut auth_sources = config.ssh.effective_authorized_keys_sources();
+    for spec in &params.ssh_authorized_keys {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() && !auth_sources.iter().any(|existing| existing == trimmed) {
+            auth_sources.push(trimmed.to_string());
+        }
+    }
+    if auth_sources.is_empty() {
+        auth_sources.push("/etc/rooster/authorized_keys".to_string());
+    }
+    Some((port, auth_sources, config.ssh.host_key.clone()))
 }
 
 #[cfg(feature = "net")]
@@ -1390,27 +1401,85 @@ fn resolve_effective_network(
 }
 
 #[cfg(feature = "ssh")]
+#[allow(clippy::too_many_arguments)]
 fn start_ssh_unlock_server(
     port: u16,
-    auth_keys_path: &str,
+    auth_keys_sources: &[String],
     host_key_path: Option<&str>,
     debug: bool,
+    probe_opts: ProbeOpts,
+    params: &BootParams,
+    config: &InitConfig,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    timeout: Duration,
     logger: &Logger,
 ) -> Option<SshUnlockServer> {
-    let auth_raw = match stdfs::read_to_string(auth_keys_path) {
-        Ok(s) => s,
-        Err(e) => {
+    let mut authorized_keys = Vec::new();
+    for (idx, source_spec) in auth_keys_sources.iter().enumerate() {
+        let Some(parsed_src) = parse_ssh_authorized_keys_spec(source_spec) else {
             logger.warn(&format!(
-                "SSH unlock enabled but failed to read authorized_keys {auth_keys_path}: {e}"
+                "SSH unlock: ignoring invalid authorized_keys source '{source_spec}'"
             ));
-            return None;
+            continue;
+        };
+        let auth_raw = match parsed_src {
+            SshAuthorizedKeysSource::Initramfs { path } => match stdfs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    logger.warn(&format!(
+                        "SSH unlock: failed to read authorized_keys {path}: {e}"
+                    ));
+                    continue;
+                }
+            },
+            SshAuthorizedKeysSource::DeviceFile {
+                device,
+                fstype,
+                path,
+            } => {
+                match read_from_device_file(
+                    &device,
+                    fstype.as_deref(),
+                    &path,
+                    0,
+                    None,
+                    &format!("ssh-ak-{idx}"),
+                    probe_opts,
+                    params,
+                    config,
+                    loader,
+                    listener,
+                    timeout,
+                    logger,
+                ) {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(e) => {
+                        logger.warn(&format!(
+                            "SSH unlock: failed to read authorized_keys from {source_spec}: {e}"
+                        ));
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let keys = parse_authorized_keys(&auth_raw);
+        if keys.is_empty() {
+            logger.warn(&format!("SSH unlock: no valid keys found in {source_spec}"));
+        } else {
+            debug_log!(
+                logger,
+                "SSH unlock: loaded {} authorized key(s) from {}",
+                keys.len(),
+                source_spec
+            );
+            authorized_keys.extend(keys);
         }
-    };
-    let authorized_keys = parse_authorized_keys(&auth_raw);
+    }
+
     if authorized_keys.is_empty() {
-        logger.warn(&format!(
-            "SSH unlock enabled but no valid keys found in {auth_keys_path}"
-        ));
+        logger.warn("SSH unlock enabled but no valid authorized_keys loaded from any source");
         return None;
     }
 
@@ -2315,12 +2384,18 @@ fn run() -> io::Result<()> {
 
     #[cfg(feature = "ssh")]
     let mut ssh_server = if configured_net.is_some() {
-        if let Some((port, ref auth_keys_path, ref host_key_path)) = ssh_cfg {
+        if let Some((port, ref auth_keys_sources, ref host_key_path)) = ssh_cfg {
             start_ssh_unlock_server(
                 port,
-                auth_keys_path,
+                auth_keys_sources,
                 host_key_path.as_deref(),
                 debug,
+                probe_opts,
+                &params,
+                &config,
+                &mut loader,
+                &listener,
+                timeout,
                 &logger,
             )
         } else {
@@ -2592,7 +2667,7 @@ mod tests {
                 &cfg,
                 true
             ),
-            Some((22, "/etc/rooster/authorized_keys".to_string(), None))
+            Some((22, vec!["/etc/rooster/authorized_keys".to_string()], None))
         );
 
         let mut cfg_enabled = InitConfig::default();
@@ -2612,7 +2687,7 @@ mod tests {
                 &cfg_enabled,
                 true
             ),
-            Some((2222, "/etc/rooster/authorized_keys".to_string(), None))
+            Some((2222, vec!["/etc/rooster/authorized_keys".to_string()], None))
         );
         assert_eq!(
             resolve_effective_ssh(
@@ -2620,7 +2695,30 @@ mod tests {
                 &cfg_enabled,
                 true
             ),
-            Some((2200, "/etc/rooster/authorized_keys".to_string(), None))
+            Some((2200, vec!["/etc/rooster/authorized_keys".to_string()], None))
+        );
+
+        let mut cfg_ext = InitConfig::default();
+        cfg_ext.ssh.enable = true;
+        cfg_ext.ssh.authorized_keys = Some("gpt-auto:esp:/unlock/authorized_keys".to_string());
+        cfg_ext.ssh.authorized_keys_files = vec!["/etc/rooster/authorized_keys".to_string()];
+        assert_eq!(
+            resolve_effective_ssh(
+                &parse_cmdline(
+                    "rd.luks.name=aaaa-bbbb=cryptroot rd.ssh.authorized_keys=PARTLABEL=esp:/extra_keys"
+                ),
+                &cfg_ext,
+                true
+            ),
+            Some((
+                22,
+                vec![
+                    "gpt-auto:esp:/unlock/authorized_keys".to_string(),
+                    "/etc/rooster/authorized_keys".to_string(),
+                    "PARTLABEL=esp:/extra_keys".to_string(),
+                ],
+                None
+            ))
         );
     }
 

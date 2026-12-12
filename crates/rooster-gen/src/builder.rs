@@ -5,6 +5,7 @@ use crate::modules::{
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use rooster_common::cmdline::is_external_ssh_authorized_keys_spec;
 use rooster_common::config::{Compression, GeneratorConfig, InitConfig};
 use rooster_common::cpio::{
     CpioEntry, CpioWriter, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, visit_cpio_entries,
@@ -637,6 +638,12 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
 
     validate_init_features(&opts.init_bin, &init_data, &opts.config, network_enabled)?;
 
+    let ssh_sources = opts.config.ssh.effective_authorized_keys_sources();
+    let needs_external_ssh_keys = opts.config.ssh.enable
+        && ssh_sources
+            .iter()
+            .any(|s| is_external_ssh_authorized_keys_spec(s));
+
     let host = detect_host_info(!opts.config.universal);
     let mut configured_modules = opts.config.modules.clone();
     for m in &opts.config.mounts {
@@ -644,6 +651,17 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             && !fstype.is_empty()
         {
             configured_modules.push(fstype.clone());
+        }
+    }
+    if needs_external_ssh_keys {
+        for m in [
+            "vfat",
+            "nls_cp437",
+            "nls_iso8859_1",
+            "nls_ascii",
+            "nls_utf8",
+        ] {
+            configured_modules.push(m.to_string());
         }
     }
     let selection = select_modules(
@@ -713,22 +731,59 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         init_network.enable = network_enabled;
 
         let mut init_ssh = opts.config.ssh.clone();
-        if let Some(ref auth_path) = opts.config.ssh.authorized_keys {
-            let data = fs::read(auth_path).map_err(|e| {
+        let mut resolved_auth_sources = Vec::with_capacity(ssh_sources.len());
+        let mut bundled_auth_idx = 0usize;
+        for auth_src in &ssh_sources {
+            if is_external_ssh_authorized_keys_spec(auth_src) {
+                resolved_auth_sources.push(auth_src.clone());
+                continue;
+            }
+            if let Some(in_image) = auth_src.trim().strip_prefix("initramfs:") {
+                let p = in_image.trim();
+                if p.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "empty initramfs: SSH authorized_keys path",
+                    ));
+                }
+                let normalized = if p.starts_with('/') {
+                    p.to_string()
+                } else {
+                    format!("/{p}")
+                };
+                resolved_auth_sources.push(normalized);
+                continue;
+            }
+
+            let data = fs::read(auth_src).map_err(|e| {
                 io::Error::new(
                     e.kind(),
-                    format!("failed to read SSH authorized_keys {auth_path}: {e}"),
+                    format!("failed to read SSH authorized_keys {auth_src}: {e}"),
                 )
             })?;
             for msg in check_ssh_authorized_keys_warnings(&data) {
-                eprintln!("warning: {auth_path}: {msg}");
+                eprintln!("warning: {auth_src}: {msg}");
             }
-            let archive_path = "etc/rooster/authorized_keys";
-            ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, archive_path)?;
-            writer.add_file(archive_path, 0o600, &data)?;
-            entry_count += 1;
-            init_ssh.authorized_keys = Some(format!("/{archive_path}"));
+            let archive_path = if bundled_auth_idx == 0 {
+                "etc/rooster/authorized_keys".to_string()
+            } else {
+                format!("etc/rooster/authorized_keys.{bundled_auth_idx}")
+            };
+            bundled_auth_idx += 1;
+            if add_file_dedup(
+                &mut writer,
+                &mut created_dirs,
+                &mut added_files,
+                &archive_path,
+                0o600,
+                &data,
+            )? {
+                entry_count += 1;
+            }
+            resolved_auth_sources.push(format!("/{archive_path}"));
         }
+        init_ssh.authorized_keys = resolved_auth_sources.first().cloned();
+        init_ssh.authorized_keys_files = resolved_auth_sources.into_iter().skip(1).collect();
         if let Some(ref host_key_path) = opts.config.ssh.host_key {
             let data = fs::read(host_key_path).map_err(|e| {
                 io::Error::new(
@@ -1793,6 +1848,7 @@ kernel/drivers/nvme/host/nvme.ko:
                     port: 2222,
                     authorized_keys: Some(auth_keys.to_string_lossy().into_owned()),
                     host_key: Some(host_key.to_string_lossy().into_owned()),
+                    ..SshConfig::default()
                 },
                 ..GeneratorConfig::default()
             },
@@ -2944,6 +3000,125 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
                 "/usr/lib/rooster/hooks/1-mount-etc-overlay",
                 "/usr/local/bin/in-image-hook",
             ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_passes_through_external_ssh_authorized_keys_and_merges_sources() {
+        use rooster_common::config::SshConfig;
+
+        let dir = make_temp_dir("ext_ssh_keys");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(mod_dir.join("kernel/fs/fat")).unwrap();
+        fs::create_dir_all(mod_dir.join("kernel/fs/nls")).unwrap();
+        fs::write(mod_dir.join("kernel/fs/fat/vfat.ko"), b"ELF_VFAT").unwrap();
+        fs::write(mod_dir.join("kernel/fs/nls/nls_cp437.ko"), b"ELF_NLS").unwrap();
+        fs::write(
+            mod_dir.join("modules.dep"),
+            "kernel/fs/fat/vfat.ko:\nkernel/fs/nls/nls_cp437.ko:\n",
+        )
+        .unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"MOCK_INIT_BINARY").unwrap();
+
+        // 1. External-only spec (must not attempt host fs::read, and should bundle vfat/nls modules)
+        let out_ext = dir.join("ext_only.img");
+        build_image(&BuildOptions {
+            output: out_ext.clone(),
+            init_bin: init_bin.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                ssh: SshConfig {
+                    enable: true,
+                    port: 2222,
+                    authorized_keys: Some("gpt-auto:esp:/unlock/authorized_keys".to_string()),
+                    ..SshConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+
+        let report_ext = inspect_image(&out_ext).unwrap();
+        assert!(
+            !report_ext
+                .entries
+                .iter()
+                .any(|e| e.name == "etc/rooster/authorized_keys")
+        );
+        assert!(
+            report_ext
+                .entries
+                .iter()
+                .any(|e| e.name == "usr/lib/modules/kernel/fs/fat/vfat.ko")
+        );
+        assert!(
+            report_ext
+                .entries
+                .iter()
+                .any(|e| e.name == "usr/lib/modules/kernel/fs/nls/nls_cp437.ko")
+        );
+        let cfg_ext = report_ext.init_config.unwrap();
+        assert_eq!(
+            cfg_ext.ssh.authorized_keys.as_deref(),
+            Some("gpt-auto:esp:/unlock/authorized_keys")
+        );
+        assert!(cfg_ext.ssh.authorized_keys_files.is_empty());
+
+        // 2. Host-bundled key + external fallback in authorized_keys_files
+        let host_keys = dir.join("host_authorized_keys");
+        fs::write(
+            &host_keys,
+            b"ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBAA= test@host\n",
+        )
+        .unwrap();
+        let out_combo = dir.join("combo.img");
+        build_image(&BuildOptions {
+            output: out_combo.clone(),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                ssh: SshConfig {
+                    enable: true,
+                    port: 2222,
+                    authorized_keys: Some(host_keys.to_string_lossy().into_owned()),
+                    authorized_keys_files: vec![
+                        "PARTLABEL=esp:/unlock/authorized_keys".to_string(),
+                    ],
+                    ..SshConfig::default()
+                },
+                ..GeneratorConfig::default()
+            },
+        })
+        .unwrap();
+
+        let report_combo = inspect_image(&out_combo).unwrap();
+        assert!(
+            report_combo
+                .entries
+                .iter()
+                .any(|e| e.name == "etc/rooster/authorized_keys")
+        );
+        let cfg_combo = report_combo.init_config.unwrap();
+        assert_eq!(
+            cfg_combo.ssh.authorized_keys.as_deref(),
+            Some("/etc/rooster/authorized_keys")
+        );
+        assert_eq!(
+            cfg_combo.ssh.authorized_keys_files,
+            vec!["PARTLABEL=esp:/unlock/authorized_keys".to_string()]
         );
 
         let _ = fs::remove_dir_all(&dir);
