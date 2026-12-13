@@ -1,3 +1,5 @@
+#![doc = include_str!(concat!(env!("OUT_DIR"), "/rooster.toml.5.md"))]
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
