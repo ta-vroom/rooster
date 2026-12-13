@@ -1003,45 +1003,44 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             &mut entry_count,
         )?;
 
-        let init_emergency_shell = if let Some(es) =
-            opts.config.emergency_shell.as_ref().filter(|e| e.enable)
-        {
-            let busybox_bin = find_busybox_binary(es.busybox.as_deref())?;
-            entry_count += bundle_host_binary_with_libs(
-                &mut writer,
-                &mut created_dirs,
-                &mut added_files,
-                &busybox_bin,
-                "bin/busybox",
-            )?;
-            if add_symlink_dedup(
-                &mut writer,
-                &mut created_dirs,
-                &mut added_files,
-                "bin/sh",
-                "busybox",
-            )? {
-                entry_count += 1;
-            }
-            for applet in discover_busybox_applets(&busybox_bin) {
-                let link_path = format!("bin/{applet}");
+        let init_emergency_shell =
+            if let Some(es) = opts.config.emergency_shell.as_ref().filter(|e| e.enable) {
+                let busybox_bin = find_busybox_binary(es.busybox.as_deref())?;
+                entry_count += bundle_host_binary_with_libs(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    &busybox_bin,
+                    "bin/busybox",
+                )?;
                 if add_symlink_dedup(
                     &mut writer,
                     &mut created_dirs,
                     &mut added_files,
-                    &link_path,
+                    "bin/sh",
                     "busybox",
                 )? {
                     entry_count += 1;
                 }
-            }
-            Some(rooster_common::config::EmergencyShellConfig {
-                enable: true,
-                busybox: Some("/bin/busybox".to_string()),
-            })
-        } else {
-            None
-        };
+                for applet in discover_busybox_applets(&busybox_bin) {
+                    let link_path = format!("bin/{applet}");
+                    if add_symlink_dedup(
+                        &mut writer,
+                        &mut created_dirs,
+                        &mut added_files,
+                        &link_path,
+                        "busybox",
+                    )? {
+                        entry_count += 1;
+                    }
+                }
+                Some(rooster_common::config::EmergencyShellConfig {
+                    enable: true,
+                    busybox: Some("/bin/busybox".to_string()),
+                })
+            } else {
+                None
+            };
 
         let mut resolved_hooks = Vec::with_capacity(resolved_hook_specs.len());
         for (idx, hook_spec) in resolved_hook_specs.iter().enumerate() {

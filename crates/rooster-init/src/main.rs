@@ -2779,8 +2779,10 @@ fn run() -> io::Result<()> {
     }
 
     #[cfg(feature = "net")]
-    let clevis_wants_net =
-        cfg!(feature = "clevis") && has_luks_mappings && params.luks_clevis && config.features.clevis;
+    let clevis_wants_net = cfg!(feature = "clevis")
+        && has_luks_mappings
+        && params.luks_clevis
+        && config.features.clevis;
     #[cfg(all(feature = "net", feature = "ssh"))]
     let net_cfg =
         resolve_effective_network(&params, &config, ssh_cfg.is_some() || clevis_wants_net);
