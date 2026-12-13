@@ -1,333 +1,147 @@
+.\" Generated from docs/rooster.cmdline.7.md by scripts/gen-man.py; do not edit manually.
 .TH ROOSTER.CMDLINE 7 "2026-12-13" "rooster 0.5.2" "Miscellaneous"
 .SH NAME
 rooster.cmdline \- kernel command-line parameters recognized by rooster-init
 .SH DESCRIPTION
-.B rooster\-init
-parses
-.I /proc/cmdline
-at boot to locate and unlock the root filesystem, configure early networking, verify
-.I dm\-verity
-images, assemble LVM2/MD RAID storage, mount extra filesystems, and control debugging or recovery behavior.
+.PP
+\fBrooster\-init\fR parses \fI/proc/cmdline\fR at boot to locate and unlock the root filesystem, configure early networking, verify \fIdm\-verity\fR images, assemble LVM2/MD RAID storage, mount extra filesystems, and control debugging or recovery behavior.
 .SH "ROOT FILESYSTEM AND BOOT"
 .TP
-.BI root= <spec>
-Root block device specification: device path
-.RI ( /dev/nvme0n1p2 ),
-.IR UUID=... ,
-.IR PARTUUID=... ,
-.IR LABEL=... ,
-.IR PARTLABEL=... ,
-.IR maj:min ,
-4-hex
-.IR MMmm ,
-or
-.I gpt\-auto
-(also used automatically when
-.B root=
-is omitted and GPT autodiscovery is enabled).
+\fBroot=\fR\fI<spec>\fR
+Root block device specification: device path (\fI/dev/nvme0n1p2\fR), \fIUUID=...\fR, \fIPARTUUID=...\fR, \fILABEL=...\fR, \fIPARTLABEL=...\fR, \fImaj:min\fR, 4-hex \fIMMmm\fR, or \fIgpt\-auto\fR (also used automatically when \fBroot=\fR is omitted and GPT autodiscovery is enabled).
 .TP
-.BR rd.gpt.auto=0|1 ", " systemd.gpt_auto=0|1 ", " rooster.gpt_auto=0|1
-Enable (default
-.BR 1 )
-or disable
-.RB ( 0 )
-Discoverable Partitions Spec GPT autodiscovery
-.RI ( root ,
-.IR root\-verity ,
-and
-.I root\-verity\-sig
-partitions) when
-.B root=
-is omitted or
-.BR root=gpt\-auto .
+\fBrd.gpt.auto=0|1\fR, \fBsystemd.gpt_auto=0|1\fR, \fBrooster.gpt_auto=0|1\fR
+Enable (default \fB1\fR) or disable (\fB0\fR) Discoverable Partitions Spec GPT autodiscovery (\fIroot\fR, \fIroot\-verity\fR, and \fIroot\-verity\-sig\fR partitions) when \fBroot=\fR is omitted or \fBroot=gpt\-auto\fR.
 .TP
-.BI rootfstype= <fs>
-Override the probed root filesystem type (for example
-.IR ext4 ,
-.IR btrfs ,
-or
-.IR xfs ).
+\fBrootfstype=\fR\fI<fs>\fR
+Override the probed root filesystem type (for example \fIext4\fR, \fIbtrfs\fR, or \fIxfs\fR).
 .TP
-.BI rootflags= <opts>
+\fBrootflags=\fR\fI<opts>\fR
 Comma-separated root filesystem mount flags or options.
 .TP
-.BR ro ", " rw
+\fBro\fR, \fBrw\fR
 Mount the root filesystem read-only (default) or read-write; the last flag on the command line wins.
 .TP
-.BI init= <path>
-Path to the real init executable inside the root filesystem (default
-.IR /sbin/init ).
+\fBinit=\fR\fI<path>\fR
+Path to the real init executable inside the root filesystem (default \fI/sbin/init\fR).
 .TP
-.BI rootdelay= <secs>
-Sleep for
-.I secs
-seconds before probing for the root block device.
+\fBrootdelay=\fR\fI<secs>\fR
+Sleep for \fIsecs\fR seconds before probing for the root block device.
 .SH "HIBERNATION RESUME"
 .TP
-.BI resume= <spec>
-Hibernation resume swap or suspend device
-.RI ( UUID=... ,
-.IR PARTUUID=... ,
-.IR LABEL=... ,
-.IR PARTLABEL=... ,
-device path, or
-.IR maj:min ).
+\fBresume=\fR\fI<spec>\fR
+Hibernation resume swap or suspend device (\fIUUID=...\fR, \fIPARTUUID=...\fR, \fILABEL=...\fR, \fIPARTLABEL=...\fR, device path, or \fImaj:min\fR).
 .TP
-.BI resume_offset= <sectors>
-Physical swapfile offset in pages/sectors written to
-.IR /sys/power/resume_offset .
+\fBresume_offset=\fR\fI<sectors>\fR
+Physical swapfile offset in pages/sectors written to \fI/sys/power/resume_offset\fR.
 .TP
-.B noresume
-Disable hibernation resume even when
-.B resume=
-is set.
+\fBnoresume\fR
+Disable hibernation resume even when \fBresume=\fR is set.
 .SH "MODULES AND DEBUGGING"
 .TP
-.BR rooster.debug ", " rd.debug
-Enable verbose debug logging to
-.IR /dev/kmsg .
+\fBrooster.debug\fR, \fBrd.debug\fR
+Enable verbose debug logging to \fI/dev/kmsg\fR.
 .TP
-.BI module_blacklist= <a,b> "\fR, \fP" rd.driver.blacklist= <a,b>
+\fBmodule_blacklist=\fR\fI<a,b>\fR, \fBrd.driver.blacklist=\fR\fI<a,b>\fR
 Comma-separated list of kernel modules not to load.
 .TP
-.IB <mod>.<param>= <val>
-Module parameters passed directly to
-.BR finit_module (2).
+\fI`<mod>.<param>=<val>`\fR
+Module parameters passed directly to \fBfinit_module\fR(2).
 .SH "LUKS1 / LUKS2 ENCRYPTION"
 .TP
-.BI rd.luks.name= <spec>=<name>
-Unlock a LUKS1 or LUKS2 device
-.RI ( <uuid> ,
-.IR UUID= ,
-.IR PARTUUID= ,
-.IR LABEL= ,
-.IR PARTLABEL= ,
-or path) as
-.IR /dev/mapper/<name> .
+\fBrd.luks.name=\fR\fI<spec>=<name>\fR
+Unlock a LUKS1 or LUKS2 device (\fI<uuid>\fR, \fIUUID=\fR, \fIPARTUUID=\fR, \fILABEL=\fR, \fIPARTLABEL=\fR, or path) as \fI/dev/mapper/<name>\fR.
 .TP
-.BI rd.luks.uuid= <uuid>
-Unlock a LUKS1 or LUKS2 device by UUID as
-.IR /dev/mapper/luks\-<uuid> .
+\fBrd.luks.uuid=\fR\fI<uuid>\fR
+Unlock a LUKS1 or LUKS2 device by UUID as \fI/dev/mapper/luks\-<uuid>\fR.
 .TP
-.BI rd.luks.options= [<uuid>=]<opts>
-Comma-separated LUKS1/LUKS2
-.I dm\-crypt
-options
-.RI ( discard / allow\-discards ,
-.IR no\-read\-workqueue ,
-.IR no\-write\-workqueue ,
-.IR header=<spec> ,
-.IR keyfile\-offset=<bytes> ,
-.IR keyfile\-size=<bytes> ).
+\fBrd.luks.options=\fR\fI[<uuid>=]<opts>\fR
+Comma-separated LUKS1/LUKS2 \fIdm\-crypt\fR options (\fIdiscard\fR/\fIallow\-discards\fR, \fIno\-read\-workqueue\fR, \fIno\-write\-workqueue\fR, \fIheader=<spec>\fR, \fIkeyfile\-offset=<bytes>\fR, \fIkeyfile\-size=<bytes>\fR).
 .TP
-.BI rd.luks.key= <path>[:<dev>[:<luksdev>]]
-Unlock a LUKS1/LUKS2 volume using a keyfile inside the initramfs or on an external filesystem
-.RI ( <dev> ).
+\fBrd.luks.key=\fR\fI<path>[:<dev>[:<luksdev>]]\fR
+Unlock a LUKS1/LUKS2 volume using a keyfile inside the initramfs or on an external filesystem (\fI<dev>\fR).
 .TP
-.BI rd.luks.header= [<uuid>=]<spec>
-Detached LUKS1/LUKS2 header
-.RI ( <path> ,
-.IR rootfs:<path> ,
-.IR <path>:<dev> ,
-.IR <dev>:<fstype>:<path> ,
-or block device specification).
+\fBrd.luks.header=\fR\fI[<uuid>=]<spec>\fR
+Detached LUKS1/LUKS2 header (\fI<path>\fR, \fIrootfs:<path>\fR, \fI<path>:<dev>\fR, \fI<dev>:<fstype>:<path>\fR, or block device specification).
 .TP
-.BI cryptdevice= <spec>:<name>[:<opts>]
-Unlock a LUKS1/LUKS2 device as
-.I /dev/mapper/<name>
-with optional comma-separated
-.I dm\-crypt
-options.
+\fBcryptdevice=\fR\fI<spec>:<name>[:<opts>]\fR
+Unlock a LUKS1/LUKS2 device as \fI/dev/mapper/<name>\fR with optional comma-separated \fIdm\-crypt\fR options.
 .TP
-.BI cryptkey= rootfs:<path> "\fR | \fP" <dev>:<fstype>:<path> "\fR | \fP" <dev>:<offset>:<size>
+\fBcryptkey=\fR\fIrootfs:<path>\fR | \fI<dev>:<fstype>:<path>\fR | \fI<dev>:<offset>:<size>\fR
 Unlock a LUKS1/LUKS2 volume from an initramfs file, external filesystem file, or raw block-device slice.
 .TP
-.BI cryptheader= <spec>
+\fBcryptheader=\fR\fI<spec>\fR
 Detached LUKS1/LUKS2 header applied to configured mappings.
 .TP
-.B rd.luks.tpm2=0|1
-Enable (default
-.BR 1 )
-or disable
-.RB ( 0 )
-TPM2 auto-unlock for LUKS2
-.I systemd\-tpm2
-tokens.
+\fBrd.luks.tpm2=0|1\fR
+Enable (default \fB1\fR) or disable (\fB0\fR) TPM2 auto-unlock for LUKS2 \fIsystemd\-tpm2\fR tokens.
 .TP
-.B rd.luks.fido2=0|1
-Enable (default
-.BR 1 )
-or disable
-.RB ( 0 )
-FIDO2 unlock for LUKS2
-.I systemd\-fido2
-tokens.
+\fBrd.luks.fido2=0|1\fR
+Enable (default \fB1\fR) or disable (\fB0\fR) FIDO2 unlock for LUKS2 \fIsystemd\-fido2\fR tokens.
 .TP
-.B rd.luks.clevis=0|1
-Enable (default
-.BR 1 )
-or disable
-.RB ( 0 )
-Clevis Tang (NBDE) auto-unlock for LUKS1/LUKS2 bindings.
+\fBrd.luks.clevis=0|1\fR
+Enable (default \fB1\fR) or disable (\fB0\fR) Clevis Tang (NBDE) auto-unlock for LUKS1/LUKS2 bindings.
 .SH "EARLY NETWORKING AND SSH UNLOCK"
 .TP
-.BI ip= <spec>
-Early IPv4 network configuration (active when SSH or Clevis is enabled):
-.IR off / none ,
-.I dhcp
-.RI ( [<iface>:]dhcp ),
-.IR <ip>/<prefix> ,
-or
-.IR <client>:<server>:<gw>:<mask>:<host>:<dev>:<autoconf> .
+\fBip=\fR\fI<spec>\fR
+Early IPv4 network configuration (active when SSH or Clevis is enabled): \fIoff\fR/\fInone\fR, \fIdhcp\fR (\fI[<iface>:]dhcp\fR), \fI<ip>/<prefix>\fR, or \fI<client>:<server>:<gw>:<mask>:<host>:<dev>:<autoconf>\fR.
 .TP
-.BR rd.ssh=0|1 ", " rooster.ssh=0|1
-Enable or disable the initramfs SSH-2.0 unlock server for LUKS1/LUKS2 roots
-.RI ( mlkem768x25519\-sha256 " / " ecdh\-sha2\-nistp384
-KEX,
-.I ecdsa\-sha2\-nistp384
-keys; deprecated 256-bit
-.IR ssh\-ed25519 ,
-.IR ecdsa\-sha2\-nistp256 ,
-and
-.I ecdh\-sha2\-nistp256
-emit warnings).
+\fBrd.ssh=0|1\fR, \fBrooster.ssh=0|1\fR
+Enable or disable the initramfs SSH-2.0 unlock server for LUKS1/LUKS2 roots (\fImlkem768x25519\-sha256\fR / \fIecdh\-sha2\-nistp384\fR KEX, \fIecdsa\-sha2\-nistp384\fR keys; deprecated 256-bit \fIssh\-ed25519\fR, \fIecdsa\-sha2\-nistp256\fR, and \fIecdh\-sha2\-nistp256\fR emit warnings).
 .TP
-.BI rd.ssh.port= <port> "\fR, \fP" rooster.ssh.port= <port>
-Override the SSH unlock server TCP listening port (default
-.BR 22 ).
+\fBrd.ssh.port=\fR\fI<port>\fR, \fBrooster.ssh.port=\fR\fI<port>\fR
+Override the SSH unlock server TCP listening port (default \fB22\fR).
 .TP
-.BI rd.ssh.authorized_keys= <spec> "\fR, \fP" rooster.ssh.authorized_keys= <spec>
-Additional SSH
-.I authorized_keys
-source at boot (initramfs path or external device file such as
-.I gpt\-auto:esp:/unlock/authorized_keys
-or
-.IR PARTLABEL=esp:/unlock/authorized_keys ).
-.SH "DM-VERITY"
+\fBrd.ssh.authorized_keys=\fR\fI<spec>\fR, \fBrooster.ssh.authorized_keys=\fR\fI<spec>\fR
+Additional SSH \fIauthorized_keys\fR source at boot (initramfs path or external device file such as \fIgpt\-auto:esp:/unlock/authorized_keys\fR or \fIPARTLABEL=esp:/unlock/authorized_keys\fR).
+.SH DM-VERITY
 .TP
-.BI roothash= <hex>
-.I dm\-verity
-root digest. Forces a read-only verified mount and automatically pairs with GPT
-.I root
-and
-.I root\-verity
-partitions when
-.I gpt_auto
-is enabled without implicitly attaching
-.IR root\-verity\-sig .
+\fBroothash=\fR\fI<hex>\fR
+\fIdm\-verity\fR root digest. Forces a read-only verified mount and automatically pairs with GPT \fIroot\fR and \fIroot\-verity\fR partitions when \fIgpt_auto\fR is enabled without implicitly attaching \fIroot\-verity\-sig\fR.
 .TP
-.BI systemd.verity_root_hash_sig= <spec> "\fR, \fP" verity.roothashsig= <spec> "\fR, \fP" rooster.verity.roothashsig= <spec>
-.I dm\-verity\-sig
-PKCS#7 root hash signature
-.RI ( base64:<b64> ,
-.IR key:<desc> ,
-or path inside initramfs).
-GPT
-.I root\-verity\-sig
-JSON
-.I {rootHash, signature}
-partitions are auto-discovered only for zero-cmdline GPT auto-discovery when
-.B roothash=
-is omitted, not implicitly attached on
-.B roothash=
-boots.
+\fBsystemd.verity_root_hash_sig=\fR\fI<spec>\fR, \fBverity.roothashsig=\fR\fI<spec>\fR, \fBrooster.verity.roothashsig=\fR\fI<spec>\fR
+\fIdm\-verity\-sig\fR PKCS#7 root hash signature (\fIbase64:<b64>\fR, \fIkey:<desc>\fR, or path inside initramfs). GPT \fIroot\-verity\-sig\fR JSON \fI{rootHash, signature}\fR partitions are auto-discovered only for zero-cmdline GPT auto-discovery when \fBroothash=\fR is omitted, not implicitly attached on \fBroothash=\fR boots.
 .TP
-.BR systemd.verity=0|1 ", " rd.verity=0|1 ", " rooster.verity=0|1
-Enable or disable
-.I dm\-verity
-verification (including zero-cmdline GPT
-.I root\-verity
-and
-.I root\-verity\-sig
-autodiscovery).
+\fBsystemd.verity=0|1\fR, \fBrd.verity=0|1\fR, \fBrooster.verity=0|1\fR
+Enable or disable \fIdm\-verity\fR verification (including zero-cmdline GPT \fIroot\-verity\fR and \fIroot\-verity\-sig\fR autodiscovery).
 .TP
-.BI systemd.verity_root_data= <spec> "\fR, \fP" verity.datadev= <spec>
-.I dm\-verity
-data device specification (defaults to GPT
-.I root
-partition when
-.I gpt_auto
-is enabled).
+\fBsystemd.verity_root_data=\fR\fI<spec>\fR, \fBverity.datadev=\fR\fI<spec>\fR
+\fIdm\-verity\fR data device specification (defaults to GPT \fIroot\fR partition when \fIgpt_auto\fR is enabled).
 .TP
-.BI systemd.verity_root_hash= <spec> "\fR, \fP" verity.hashdev= <spec>
-.I dm\-verity
-hash tree device specification (defaults to GPT
-.I root\-verity
-sibling partition when
-.I gpt_auto
-is enabled).
+\fBsystemd.verity_root_hash=\fR\fI<spec>\fR, \fBverity.hashdev=\fR\fI<spec>\fR
+\fIdm\-verity\fR hash tree device specification (defaults to GPT \fIroot\-verity\fR sibling partition when \fIgpt_auto\fR is enabled).
 .TP
-.BI systemd.verity_root_options= <opts> "\fR, \fP" verity.options= <opts>
-Comma-separated
-.I dm\-verity
-options
-.RI ( ignore\-corruption ,
-.IR restart\-on\-corruption ,
-.IR panic\-on\-corruption ,
-.IR ignore\-zero\-blocks ,
-.IR check\-at\-most\-once ,
-.IR hash\-offset=<bytes> ,
-.IR root\-hash\-signature=<spec> ,
-.IR root\-hash\-sig\-key\-desc=<desc> ).
+\fBsystemd.verity_root_options=\fR\fI<opts>\fR, \fBverity.options=\fR\fI<opts>\fR
+Comma-separated \fIdm\-verity\fR options (\fIignore\-corruption\fR, \fIrestart\-on\-corruption\fR, \fIpanic\-on\-corruption\fR, \fIignore\-zero\-blocks\fR, \fIcheck\-at\-most\-once\fR, \fIhash\-offset=<bytes>\fR, \fIroot\-hash\-signature=<spec>\fR, \fIroot\-hash\-sig\-key\-desc=<desc>\fR).
 .TP
-.BI verity.name= <name> "\fR, \fP" rooster.verity.name= <name>
-Device-mapper target name for
-.I dm\-verity
-(default
-.BR root ).
+\fBverity.name=\fR\fI<name>\fR, \fBrooster.verity.name=\fR\fI<name>\fR
+Device-mapper target name for \fIdm\-verity\fR (default \fBroot\fR).
 .TP
-.BI verity.hashoffset= <bytes>
-Byte offset of the
-.I dm\-verity
-superblock and hash tree on the hash device.
+\fBverity.hashoffset=\fR\fI<bytes>\fR
+Byte offset of the \fIdm\-verity\fR superblock and hash tree on the hash device.
 .SH "LVM2 AND MD RAID"
 .TP
-.B rd.lvm=0|1
-Enable (default
-.BR 1 )
-or disable
-.RB ( 0 )
-LVM2 assembly.
+\fBrd.lvm=0|1\fR
+Enable (default \fB1\fR) or disable (\fB0\fR) LVM2 assembly.
 .TP
-.BI rd.lvm.vg= <vg>
+\fBrd.lvm.vg=\fR\fI<vg>\fR
 Restrict LVM2 assembly to the specified volume group(s).
 .TP
-.BI rd.lvm.lv= <vg>/<lv>
+\fBrd.lvm.lv=\fR\fI<vg>/<lv>\fR
 Restrict LVM2 assembly to the specified logical volume(s).
 .TP
-.B rd.md=0|1
-Enable (default
-.BR 1 )
-or disable
-.RB ( 0 )
-Linux software RAID
-.RB ( md )
-assembly.
+\fBrd.md=0|1\fR
+Enable (default \fB1\fR) or disable (\fB0\fR) Linux software RAID (\fBmd\fR) assembly.
 .TP
-.BI rd.md.uuid= <uuid>
+\fBrd.md.uuid=\fR\fI<uuid>\fR
 Restrict MD RAID assembly to the specified array UUID(s).
 .SH "EXTRA MOUNTS AND EMERGENCY SHELL"
 .TP
-.BI rooster.mount= <spec> "\fR, \fP" rd.mount= <spec>
-Mount an additional filesystem under
-.I /newroot
-after mounting root
-.RI ( <source>:<target>[:<fstype>[:<options>]] ).
-.I <source>
-supports block specs including
-.IR gpt\-auto:var ,
-pseudo-fs types such as
-.I tmpfs
-or
-.IR overlay ,
-and
-.I bind
-sources;
-.I nofail
-marks the mount optional.
+\fBrooster.mount=\fR\fI<spec>\fR, \fBrd.mount=\fR\fI<spec>\fR
+Mount an additional filesystem under \fI/newroot\fR after mounting root (\fI<source>:<target>[:<fstype>[:<options>]]\fR). \fI<source>\fR supports block specs including \fIgpt\-auto:var\fR, pseudo-fs types such as \fItmpfs\fR or \fIoverlay\fR, and \fIbind\fR sources; \fInofail\fR marks the mount optional.
 .TP
-.BR rd.shell ", " rd.shell=0|1 ", " rooster.shell ", " rooster.shell=0|1
+\fBrd.shell\fR, \fBrd.shell=0|1\fR, \fBrooster.shell\fR, \fBrooster.shell=0|1\fR
 Enable or disable dropping into the bundled emergency recovery shell on boot failure.
 .SH "SEE ALSO"
-.BR rooster (1),
-.BR rooster.toml (5)
+.PP
+\fBrooster\fR(1), \fBrooster.toml\fR(5)

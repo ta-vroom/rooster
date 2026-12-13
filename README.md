@@ -11,9 +11,9 @@ The workspace consists of three crates:
 
 - **`rooster-common`**: Pure-Rust shared library containing:
   - `cpio`: SVR4 portable `newc` (`070701`) CPIO archive writer and reader.
-  - `cmdline`: Kernel command line parser (see [`rooster.cmdline(7)`](docs/man/rooster.cmdline.7)).
+  - `cmdline`: Kernel command line parser (see [`rooster.cmdline(7)`](docs/rooster.cmdline.7.md)).
   - `kmod`: Parsers for `modules.dep`, `modules.alias`, `modules.softdep`, `modules.builtin`, and pure-Rust `glob_match` for `MODALIAS` matching.
-  - `config`: Shared generator (`GeneratorConfig`) and init (`InitConfig`) configuration structs (see [`rooster.toml(5)`](docs/man/rooster.toml.5)).
+  - `config`: Shared generator (`GeneratorConfig`) and init (`InitConfig`) configuration structs (see [`rooster.toml(5)`](docs/rooster.toml.5.md)).
 - **`rooster-init`**: Minimal PID 1 init binary using Linux syscalls directly via `libc` (no `udev`, no `blkid` subprocesses, no C compression libraries):
   - Mounts `/proc`, `/sys`, `/dev` (`devtmpfs`), `/dev/pts`, and `/run`, then reads `/etc/rooster.init.json` and `/proc/cmdline`.
   - Force-loads configured modules, scans `/sys/devices/**/modalias`, listens on `NETLINK_KOBJECT_UEVENT`, triggers kernel coldplug uevents, and loads uncompressed `.ko` modules (resolving `modules.dep` and `modules.softdep`) via `finit_module(2)`.
@@ -21,8 +21,8 @@ The workspace consists of three crates:
   - Assembles software RAID arrays (`md` v1.x) and LVM2 volume groups/logical volumes via `/dev/mapper/control`.
   - Unlocks LUKS1 and LUKS2 encrypted volumes in pure Rust (passphrases, keyfiles, detached headers, Clevis Tang NBDE over HTTP/1.1, `systemd-tpm2`, `systemd-fido2` CTAP2/CTAPHID with silent credential pre-checking, and remote SSH-2.0 unlock over early IPv4/DHCPv4), activating `dm-crypt` mappings via `/dev/mapper/control`.
   - Verifies read-only rootfs images via `dm-verity` (including PKCS#7 `dm-verity-sig` keyring verification).
-  - Mounts `/` and configured extra `[[mounts]]`, runs `pre_switch_root_hooks` (see [`rooster.toml(5)`](docs/man/rooster.toml.5)), drops to an optional `busybox` emergency recovery shell on failure, and performs `switch_root` into real `init`.
-- **`rooster-gen`**: Host CLI (`rooster`; see [`rooster(1)`](docs/man/rooster.1)) to `build`, `inspect`, read (`cat`), and unpack (`extract`) initramfs images:
+  - Mounts `/` and configured extra `[[mounts]]`, runs `pre_switch_root_hooks` (see [`rooster.toml(5)`](docs/rooster.toml.5.md)), drops to an optional `busybox` emergency recovery shell on failure, and performs `switch_root` into real `init`.
+- **`rooster-gen`**: Host CLI (`rooster`; see [`rooster(1)`](docs/rooster.1.md)) to `build`, `inspect`, read (`cat`), and unpack (`extract`) initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
   - Decompresses `.ko.gz`, `.ko.zst`, and `.ko.xz` modules into uncompressed `.ko`, optionally bundles `.modinfo`-referenced and configured `/lib/firmware` blobs, generates pruned `modules.{dep,alias,softdep}`, and compresses the CPIO archive with `zstd` (default), `gzip`, or `none`.
 
@@ -56,11 +56,11 @@ cargo build --release --target x86_64-unknown-linux-musl -p rooster-init \
   --no-default-features --features luks2,tpm2
 ```
 
-Each `rooster-init` binary embeds its compiled-in feature list. Inspect it with `rooster-init --features` or `rooster inspect`; `rooster build` verifies that the selected `init_bin` has all features required by your configuration. See [`rooster(1)`](docs/man/rooster.1) for the full feature table.
+Each `rooster-init` binary embeds its compiled-in feature list. Inspect it with `rooster-init --features` or `rooster inspect`; `rooster build` verifies that the selected `init_bin` has all features required by your configuration. See [`rooster(1)`](docs/rooster.1.md) for the full feature table.
 
 ## Quick Start
 
-Build a host-only image for the current kernel (see [`rooster(1)`](docs/man/rooster.1) for all subcommands and flags):
+Build a host-only image for the current kernel (see [`rooster(1)`](docs/rooster.1.md) for all subcommands and flags):
 
 ```sh
 rooster build \
@@ -68,7 +68,7 @@ rooster build \
   --init-bin target/x86_64-unknown-linux-musl/release/rooster-init
 ```
 
-Build using a TOML configuration file (`rooster.toml`; see [`rooster.toml(5)`](docs/man/rooster.toml.5) for all options, `[[mounts]]`, and `pre_switch_root_hooks`):
+Build using a TOML configuration file (`rooster.toml`; see [`rooster.toml(5)`](docs/rooster.toml.5.md) for all options, `[[mounts]]`, and `pre_switch_root_hooks`):
 
 ```toml
 compression = "zstd"
@@ -88,15 +88,21 @@ rooster cat /boot/initramfs-rooster.img etc/rooster.init.json
 rooster extract /boot/initramfs-rooster.img -o /tmp/initramfs-unpacked
 ```
 
-Boot-time kernel parameters (`root=`, `rd.luks.*`, `ip=`, `rd.ssh`, `roothash=`, `rd.lvm`, `rd.md`, `rooster.mount=`, `rd.shell`, etc.) are documented in [`rooster.cmdline(7)`](docs/man/rooster.cmdline.7).
+Boot-time kernel parameters (`root=`, `rd.luks.*`, `ip=`, `rd.ssh`, `roothash=`, `rd.lvm`, `rd.md`, `rooster.mount=`, `rd.shell`, etc.) are documented in [`rooster.cmdline(7)`](docs/rooster.cmdline.7.md).
 
 ## Documentation
 
-Full reference documentation lives in the man pages under [`docs/man/`](docs/man/):
+Full reference documentation is written in Markdown under [`docs/`](docs/) (rendered on GitHub) and compiled into standard `man(7)` pages under [`docs/man/`](docs/man/) via [`scripts/gen-man.py`](scripts/gen-man.py):
 
-- [`rooster(1)`](docs/man/rooster.1) — CLI usage, subcommands, flags, and `rooster-init` feature flags
-- [`rooster.toml(5)`](docs/man/rooster.toml.5) — Configuration file format, `[[mounts]]`, and `pre_switch_root_hooks`
-- [`rooster.cmdline(7)`](docs/man/rooster.cmdline.7) — Kernel command-line parameters
+- [`rooster(1)`](docs/rooster.1.md) — CLI usage, subcommands, flags, and `rooster-init` feature flags
+- [`rooster.toml(5)`](docs/rooster.toml.5.md) — Configuration file format, `[[mounts]]`, and `pre_switch_root_hooks`
+- [`rooster.cmdline(7)`](docs/rooster.cmdline.7.md) — Kernel command-line parameters
+
+Regenerate the man pages after editing `docs/*.md`:
+
+```sh
+python3 scripts/gen-man.py
+```
 
 View locally with `man`:
 
@@ -157,6 +163,6 @@ GitHub Actions CI is configured in [`.github/workflows/ci.yml`](.github/workflow
 
 ### Differences from Booster
 
-- **FIDO2 configuration**: Instead of a generator-side `enable_fido2` config option (or `crypttab` `fido2-device=` auto-bundling), FIDO2 support is compiled into `rooster-init` by default via the `fido2` Cargo feature ([`rooster(1)`](docs/man/rooster.1)) and toggled at boot with `rd.luks.fido2=0|1` ([`rooster.cmdline(7)`](docs/man/rooster.cmdline.7)).
+- **FIDO2 configuration**: Instead of a generator-side `enable_fido2` config option (or `crypttab` `fido2-device=` auto-bundling), FIDO2 support is compiled into `rooster-init` by default via the `fido2` Cargo feature ([`rooster(1)`](docs/rooster.1.md)) and toggled at boot with `rd.luks.fido2=0|1` ([`rooster.cmdline(7)`](docs/rooster.cmdline.7.md)).
 - **Image inspection CLI subcommands**: `rooster` uses `rooster inspect --list` (instead of `booster ls`), `rooster cat`, and `rooster extract` (instead of `booster unpack`).
 - **Token orchestration order**: Non-interactive unlock paths (keyfiles, non-PIN TPM2, Clevis Tang) and FIDO2 credential pre-checking run sequentially before concurrent Phase 3 prompts (SSH, touch-only FIDO2, and console/PIN prompts) rather than racing non-interactive tokens in the background.

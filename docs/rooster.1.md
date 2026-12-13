@@ -1,0 +1,280 @@
+# rooster(1)
+<!-- man: manual="User Commands" -->
+
+## NAME
+
+rooster - fast, udev-less Linux initramfs generator and image utility
+
+## SYNOPSIS
+
+```text
+rooster build -o PATH [OPTIONS]
+rooster inspect IMAGE [--list]
+rooster cat IMAGE PATH
+rooster extract IMAGE [-o DIR] [--force] [-v] [PATH...]
+```
+
+## DESCRIPTION
+
+**rooster** builds, inspects, reads, and unpacks compressed Linux initramfs images paired with the minimal PID 1 **rooster-init** binary.
+
+When building an image, **rooster** detects the target kernel version, resolves module hard and soft dependencies, decompresses *.ko.gz*, *.ko.zst*, and *.ko.xz* kernel modules into uncompressed *.ko* files inside an SVR4 portable *newc* CPIO archive, optionally bundles firmware blobs, writes */etc/rooster.init.json* with the compiled configuration, and compresses the resulting archive.
+
+## SUBCOMMANDS
+
+### build
+
+Build a compressed initramfs image.
+
+- **`-o`**, **`--output`** *PATH*
+
+  Output initramfs image path (required).
+
+- **`--kernel`** *VERSION*
+
+  Target kernel version. Defaults to the currently running kernel (**uname**(2) release).
+
+- **`--modules-dir`** *DIR*
+
+  Override the kernel modules directory (defaults to */usr/lib/modules/<kernel>*).
+
+- **`--init-bin`** *PATH*
+
+  Path to the **rooster-init** binary to embed as */init*. Resolution order: **`--init-bin`**, then *init_bin* from the TOML configuration file, then a sibling **rooster-init** next to the **rooster** executable, then */usr/lib/rooster/rooster-init*, and finally **rooster-init** in **PATH**.
+
+- **`-c`**, **`--config`** *PATH*
+
+  Path to a TOML configuration file (see [rooster.toml(5)](rooster.toml.5.md)). Command-line flags override or extend settings loaded from the configuration file.
+
+- **`--compression`** *ALGO*
+
+  Archive compression algorithm: **zstd** (default), **gzip**, or **none**.
+
+- **`--universal`**
+
+  Include all boot-relevant storage, filesystem, and input drivers rather than scanning only host-specific *sysfs* *modalias* entries and loaded modules.
+
+- **`--add-module`** *MOD*
+
+  Include an extra kernel module (repeatable). Prefix a module name with **`-`** to exclude it.
+
+- **`--force-load`** *MOD*
+
+  Force-load a module unconditionally early during **rooster-init** startup (repeatable).
+
+- **`--extra-file`** *SPEC*
+
+  Include an extra file in the archive (repeatable). *SPEC* may be *<path>* (preserving its path relative to root) or *<host_path>:<archive_path>*.
+
+- **`--debug`**
+
+  Enable verbose debug logging inside **rooster-init** to */dev/kmsg* (with fallback to *stderr*).
+
+- **`--enable-network`**
+
+  Include network drivers and enable early IPv4/DHCPv4 network bring-up.
+
+- **`--ssh-authorized-keys`** *SPEC*
+
+  SSH *authorized_keys* source (repeatable; implies **`--enable-network`** and enables SSH unlock). *SPEC* may be a host file path, *initramfs:<path>*, or an external device path such as *gpt-auto:esp:/unlock/authorized_keys* or *PARTLABEL=esp:/unlock/authorized_keys*.
+
+- **`--ssh-host-key`** *PATH*
+
+  Path to an OpenSSH private host key file for the initramfs SSH-2.0 unlock server. **ecdsa-sha2-nistp384** keys are recommended.
+
+- **`--ssh-port`** *PORT*
+
+  TCP listening port for the initramfs SSH unlock server (default **22**).
+
+- **`--enable-verity`**
+
+  Include *dm-verity* kernel modules and enable verified read-only rootfs support.
+
+- **`--verity-root-hash-sig`** *SPEC*
+
+  PKCS#7 root hash signature for *dm-verity-sig* (implies **`--enable-verity`**). *SPEC* may be a file path, *base64:<b64>*, or *key:<desc>*.
+
+- **`--firmware-dir`** *DIR*
+
+  Override the host firmware directory (defaults to */lib/firmware* and */usr/lib/firmware*).
+
+- **`--add-firmware`** *GLOB*
+
+  Include extra firmware path or glob pattern relative to the firmware directory (repeatable). Prefix with **`-`** to exclude matching firmware.
+
+- **`--bundle-firmware`**
+
+  Automatically bundle firmware blobs referenced in included modules' *.modinfo* sections.
+
+- **`--no-firmware`**
+
+  Disable automatic firmware bundling from *.modinfo* (overrides *bundle_firmware = true* in config).
+
+- **`--enable-lvm`**
+
+  Include LVM2 device-mapper modules and enable pure-Rust LVM2 volume assembly.
+
+- **`--enable-mdraid`**
+
+  Include Linux software RAID (**md**) modules and enable *mdraid* assembly.
+
+- **`--enable-clevis`**
+
+  Enable Clevis Tang (NBDE) automatic LUKS1/LUKS2 unlocking (implies **`--enable-network`**).
+
+- **`--enable-emergency-shell`**
+
+  Bundle **busybox** and drop into an emergency recovery shell on boot failure.
+
+- **`--busybox`** *PATH*
+
+  Path to the **busybox** binary for the emergency shell (implies **`--enable-emergency-shell`**).
+
+- **`--mount`** *SPEC*
+
+  Add an extra filesystem mount after mounting the root filesystem (repeatable). Format: *<source>:<target>[:<fstype>[:<options>]]*.
+
+- **`--pre-switch-root-hook`** *SPEC*
+
+  Add a hook to run after mounting */* and configured extra mounts, right before **switch_root** (repeatable). *SPEC* may be *<host_path>*, *<host_path>:<archive_path>*, *initramfs:<path>*, or *builtin:<name>* (such as *builtin:etc-overlay*). See [rooster.toml(5)](rooster.toml.5.md) for structured hook definitions.
+
+- **`--override-hook`** *NAME=SPEC*
+
+  Replace a named pre-switch-root hook in place with a custom script/binary or another *builtin:<name>* specification (repeatable).
+
+- **`--disable-hook`** *NAME*
+
+  Remove a named pre-switch-root hook from the configuration (repeatable).
+
+### inspect
+
+Inspect an existing initramfs image, printing archive compression, file and uncompressed CPIO sizes, entry/module/firmware counts, embedded **rooster-init** feature flags, and embedded */etc/rooster.init.json* settings.
+
+- **`--list`**
+
+  Print every entry inside the CPIO archive with its mode, byte size, and archive path.
+
+### cat
+
+Print the raw contents of a file inside an initramfs image to standard output.
+
+- *IMAGE*
+
+  Path to the initramfs image.
+
+- *PATH*
+
+  File path inside the archive (for example *etc/rooster.init.json*).
+
+### extract
+
+Unpack an initramfs image into a directory.
+
+- **`-o`**, **`-C`**, **`--output`** *DIR*
+
+  Destination directory to extract into (defaults to *.*).
+
+- *PATH...*
+
+  Optional specific file or directory paths inside the archive to extract. Extracts the entire archive if omitted.
+
+- **`--force`**
+
+  Overwrite existing files in the destination directory.
+
+- **`-v`**, **`--verbose`**
+
+  Print each extracted entry path.
+
+## ROOSTER-INIT FEATURES
+
+By default, **rooster-init** compiles with all optional subsystems enabled. Smaller or more restricted binaries can be built with Cargo using **`--no-default-features`** and a subset of the following feature flags:
+
+- **`luks2`**
+
+  LUKS1/LUKS2 and *dm-crypt* volume unlocking (Argon2id/Argon2i/PBKDF2, AES-XTS, AES-CBC, keyfiles, detached headers).
+
+- **`argon2-parallel`**
+
+  Multi-threaded Argon2id/Argon2i key derivation (implies **luks2**; enabled by default).
+
+- **`tpm2`**
+
+  TPM2.0 (**systemd-tpm2**) auto-unlock over */dev/tpmrm0* (implies **luks2**).
+
+- **`fido2`**
+
+  FIDO2 (**systemd-fido2**) CTAP2/CTAPHID *hmac-secret* unlock over */dev/hidraw\** (implies **luks2**).
+
+- **`clevis`**
+
+  Clevis Tang (NBDE) auto-unlock for LUKS1 (LUKSMeta) and LUKS2 tokens (implies **net** and **luks2**).
+
+- **`net`**
+
+  Early IPv4 / DHCPv4 network bring-up (**ip=**; implied by **ssh** or **clevis**).
+
+- **`ssh`**
+
+  Initramfs SSH-2.0 server for remote LUKS1/LUKS2 unlock (implies **net**).
+
+- **`verity`**
+
+  *dm-verity* verified read-only rootfs mounting.
+
+- **`lvm`**
+
+  Pure-Rust LVM2 volume group and logical volume assembly via */dev/mapper/control*.
+
+- **`mdraid`**
+
+  Pure-Rust Linux software RAID (**md** v1.x) array assembly.
+
+Each **rooster-init** binary embeds its compiled-in feature list. Inspect it on the host with **`rooster-init --features`** or inside an existing image with **`rooster inspect`**. During **`rooster build`**, **rooster** verifies that the selected *init_bin* provides every feature required by the generator configuration.
+
+## EXAMPLES
+
+Build a host-only image for the running kernel:
+
+```sh
+rooster build \
+  --output /boot/initramfs-rooster.img \
+  --init-bin /usr/lib/rooster/rooster-init
+```
+
+Build an image from a TOML configuration file:
+
+```sh
+rooster build --output /boot/initramfs-rooster.img --config /etc/rooster.toml
+```
+
+Inspect an image and read its embedded init configuration:
+
+```sh
+rooster inspect /boot/initramfs-rooster.img --list
+rooster cat /boot/initramfs-rooster.img etc/rooster.init.json
+```
+
+Extract specific paths from an image:
+
+```sh
+rooster extract /boot/initramfs-rooster.img -o /tmp/unpacked etc/rooster.init.json usr/lib/modules
+```
+
+## FILES
+
+- */usr/lib/rooster/rooster-init*
+
+  Default system fallback path for the **rooster-init** binary.
+
+- *etc/rooster.init.json*
+
+  Generated init configuration embedded inside the initramfs CPIO archive.
+
+## EXIT STATUS
+
+**rooster** exits **0** on success and non-zero if an invalid argument, configuration error, or I/O error occurs.
+
+## SEE ALSO
+
+[rooster.toml(5)](rooster.toml.5.md), [rooster.cmdline(7)](rooster.cmdline.7.md)
