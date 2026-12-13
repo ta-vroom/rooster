@@ -1564,69 +1564,6 @@ fn merge_verity_options(config_opts: &[String], cmdline_opts: &[String]) -> Vec<
 
 #[cfg(feature = "verity")]
 #[allow(clippy::too_many_arguments)]
-fn discover_gpt_verity_sig_for_hash(
-    hash_probe: &DeviceProbe,
-    data_probe: &DeviceProbe,
-    root_hash: &str,
-    probe_opts: ProbeOpts,
-    params: &BootParams,
-    config: &InitConfig,
-    loader: &mut ModuleLoader<KernelBackend>,
-    listener: &UeventListener,
-    timeout: Duration,
-    logger: &Logger,
-) -> io::Result<Option<verity::VerityRootHashSig>> {
-    let Some(sig_guid) = blkid::native_gpt_root_verity_sig_type_guid() else {
-        return Ok(None);
-    };
-    let Some(parent_disk) = hash_probe
-        .dev_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(blkid::find_parent_disk_name)
-        .or_else(|| {
-            data_probe
-                .dev_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(blkid::find_parent_disk_name)
-        })
-    else {
-        return Ok(None);
-    };
-    let Ok(parts) = blkid::probe_disk_gpt_partitions(&parent_disk) else {
-        return Ok(None);
-    };
-    let sig_parts = verity::filter_auto_gpt_partitions(&parts, sig_guid);
-    for sig_part in sig_parts {
-        let spec = blkid::part_spec_for_sibling(&parent_disk, sig_part);
-        let Some(sig_probe) = discover_block_device(
-            &spec, probe_opts, params, config, loader, listener, timeout, logger,
-        ) else {
-            continue;
-        };
-        match verity::read_verity_sig_partition(&sig_probe.dev_path) {
-            Ok(data) if data.root_hash == root_hash => {
-                logger.info(&format!(
-                    "discovered GPT verity-sig partition {} matching root hash",
-                    sig_probe.dev_path.display()
-                ));
-                return Ok(Some(verity::VerityRootHashSig::Pkcs7(data.signature)));
-            }
-            Ok(_) => {}
-            Err(e) => {
-                logger.warn(&format!(
-                    "ignoring unreadable GPT verity-sig partition {}: {e}",
-                    sig_probe.dev_path.display()
-                ));
-            }
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(feature = "verity")]
-#[allow(clippy::too_many_arguments)]
 fn activate_verity_and_mount(
     verity_name: &str,
     data_spec: &RootSpec,
@@ -1711,28 +1648,6 @@ fn activate_verity_and_mount(
             "prepared dm-verity root hash signature key '{desc}' (temporary_id={key_id:?})"
         );
         (Some(desc), key_id)
-    } else if params.gpt_auto {
-        if let Some(sig) = discover_gpt_verity_sig_for_hash(
-            &hash_probe,
-            &data_probe,
-            &root_hash,
-            probe_opts,
-            params,
-            config,
-            loader,
-            listener,
-            timeout,
-            logger,
-        )? {
-            let (desc, key_id) = verity::load_verity_sig_key(verity_name, &sig)?;
-            debug_log!(
-                logger,
-                "prepared dm-verity root hash signature key '{desc}' from GPT verity-sig partition (temporary_id={key_id:?})"
-            );
-            (Some(desc), key_id)
-        } else {
-            (None, None)
-        }
     } else {
         (None, None)
     };
