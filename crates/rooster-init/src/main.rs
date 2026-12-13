@@ -682,6 +682,13 @@ fn is_pseudo_fstype(fs: &str) -> bool {
     )
 }
 
+fn preferred_mount_dev_path<'a>(spec: &'a RootSpec, probe: &'a DeviceProbe) -> &'a Path {
+    match spec {
+        RootSpec::Path(p) if p.starts_with("/dev/mapper/") => Path::new(p),
+        _ => &probe.dev_path,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mount_extra_mounts(
     params: &BootParams,
@@ -784,7 +791,7 @@ fn mount_extra_mounts(
                 stdfs::create_dir_all(&target_path)?;
             }
 
-            let dev_str = probe.dev_path.to_string_lossy();
+            let dev_str = preferred_mount_dev_path(&spec, &probe).to_string_lossy();
             debug_log!(
                 logger,
                 "mounting {} as {} onto {}",
@@ -2432,7 +2439,7 @@ fn run() -> io::Result<()> {
         } else if let Some(ref probe) = gpt_auto_probe {
             if gpt_auto_is_luks {
                 let mapped_spec = RootSpec::Path("/dev/mapper/root".to_string());
-                let mapped_probe = discover_block_device(
+                let mut mapped_probe = discover_block_device(
                     &mapped_spec,
                     probe_opts,
                     &params,
@@ -2448,6 +2455,8 @@ fn run() -> io::Result<()> {
                         "timed out waiting for unlocked GPT root /dev/mapper/root",
                     )
                 })?;
+                mapped_probe.dev_path =
+                    preferred_mount_dev_path(&mapped_spec, &mapped_probe).to_path_buf();
                 mount_root(
                     &mapped_probe,
                     &params,
@@ -2466,7 +2475,7 @@ fn run() -> io::Result<()> {
                 )
             })?;
 
-            let probe = discover_block_device(
+            let mut probe = discover_block_device(
                 &root_spec,
                 probe_opts,
                 &params,
@@ -2482,6 +2491,7 @@ fn run() -> io::Result<()> {
                     format!("timed out waiting for root device ({root_spec:?})"),
                 )
             })?;
+            probe.dev_path = preferred_mount_dev_path(&root_spec, &probe).to_path_buf();
 
             mount_root(&probe, &params, false, &mut loader, &logger)?
         }
@@ -2819,5 +2829,31 @@ mod tests {
         );
 
         let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferred_mount_dev_path_preserves_mapper_path() {
+        let probe = DeviceProbe {
+            dev_path: PathBuf::from("/dev/dm-0"),
+            fs: None,
+            part_uuid: None,
+            part_label: None,
+            part_type_guid: None,
+            gpt_flags: 0,
+            major_minor: Some((252, 0)),
+        };
+
+        assert_eq!(
+            preferred_mount_dev_path(&RootSpec::Path("/dev/mapper/var".to_string()), &probe),
+            Path::new("/dev/mapper/var")
+        );
+        assert_eq!(
+            preferred_mount_dev_path(&RootSpec::Path("/dev/vda8".to_string()), &probe),
+            Path::new("/dev/dm-0")
+        );
+        assert_eq!(
+            preferred_mount_dev_path(&RootSpec::Label("var".to_string()), &probe),
+            Path::new("/dev/dm-0")
+        );
     }
 }
