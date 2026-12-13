@@ -74,6 +74,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: stable
+          cache: false
 
       - name: Build rooster binaries (full and minimal)
         run: |
@@ -88,6 +89,7 @@ jobs:
           cp target/x86_64-unknown-linux-musl/release/rooster-init bench-bins/rooster-init-minimal
 
       - name: Resolve and build latest anatol/booster
+        id: build-booster
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_BOOSTER_REF: ${{ github.event.inputs.booster_ref || 'latest' }}
@@ -112,10 +114,13 @@ jobs:
           fi
 
           echo "Building anatol/booster at ref: $booster_ref"
+          echo "::remove-matcher owner=go::"
           rm -rf /tmp/booster
-          git clone --depth 1 --branch "$booster_ref" https://github.com/anatol/booster.git /tmp/booster
 
+          set +e
           (
+            set -euo pipefail
+            git clone --depth 1 --branch "$booster_ref" https://github.com/anatol/booster.git /tmp/booster
             cd /tmp/booster
             export GOPROXY="https://proxy.golang.org|direct"
             for attempt in 1 2 3 4 5; do
@@ -132,11 +137,22 @@ jobs:
             go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/bench-bins/booster" ./generator
             CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/bench-bins/booster-init" ./init
           )
+          build_rc=$?
+          set -e
 
-          file "$GITHUB_WORKSPACE/bench-bins/booster-init"
-          echo "BOOSTER_VERSION=$booster_ref" >> "$GITHUB_ENV"
+          if [ "$build_rc" -eq 0 ]; then
+            file "$GITHUB_WORKSPACE/bench-bins/booster-init"
+            echo "BOOSTER_VERSION=$booster_ref" >> "$GITHUB_ENV"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not build upstream anatol/booster ($booster_ref); skipping benchmark comparison."
+            echo "> [!WARNING]" >> "$GITHUB_STEP_SUMMARY"
+            echo "> Skipped booster benchmark: could not build upstream \`anatol/booster\` (\`$booster_ref\`)." >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Run benchmark vs booster
+        if: steps.build-booster.outputs.ready == 'true'
         env:
           ROOSTER_BIN: ${{ github.workspace }}/bench-bins/rooster
           ROOSTER_INIT_FULL_BIN: ${{ github.workspace }}/bench-bins/rooster-init-full
@@ -154,7 +170,7 @@ jobs:
         run: cat benchmark-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark artifacts
-        if: always()
+        if: always() && (hashFiles('benchmark-report.md') != '' || hashFiles('benchmark-results.json') != '')
         uses: actions/upload-artifact@v7
         with:
           name: benchmark-vs-booster
