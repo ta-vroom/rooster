@@ -323,28 +323,33 @@ When
 log non-zero exit status without aborting boot.
 .RE
 .SH "SUBSYSTEM SECTIONS"
-.SS "[lvm]"
+.SS "[features]"
 .TP
-.BI enable " = false"
+.BI lvm " = false"
 Bundle LVM2 device-mapper modules and enable pure-Rust LVM2 volume assembly.
-.SS "[mdraid]"
 .TP
-.BI enable " = false"
+.BI mdraid " = false"
 Bundle Linux software RAID
 .RB ( md )
 modules and enable
 .I mdraid
 assembly.
-.SS "[clevis]"
 .TP
-.BI enable " = false"
+.BI clevis " = false"
 Enable Clevis Tang (NBDE) automatic LUKS1/LUKS2 unlocking over HTTP/1.1.
 .SS "[emergency_shell]"
-.TP
-.BI enable " = false"
-Bundle
+Presence of this section enables bundling
 .B busybox
-and drop into a recovery shell on boot failure.
+and dropping into a recovery shell on boot failure.
+.TP
+.BI enable " = true"
+Defaults to
+.B true
+when
+.B [emergency_shell]
+is present; set to
+.B false
+to disable without removing the section.
 .TP
 .B busybox
 Optional host path to the
@@ -466,17 +471,13 @@ fstype = "xfs"
 options = ["noatime"]
 required = true
 
-[lvm]
-enable = false
+[features]
+lvm = false
+mdraid = false
+clevis = false
 
-[mdraid]
-enable = false
-
-[clevis]
-enable = false
-
-[emergency_shell]
-enable = false
+# [emergency_shell]
+# enable = false
 # busybox = "/usr/bin/busybox"
 
 [network]

@@ -69,7 +69,7 @@ impl ProbeOpts {
         Self {
             check_md_tail: cfg!(feature = "mdraid")
                 && params.md_enabled
-                && (config.mdraid.enable || !params.md_uuids.is_empty()),
+                && (config.features.mdraid || !params.md_uuids.is_empty()),
             check_swap: false,
         }
     }
