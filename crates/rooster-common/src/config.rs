@@ -156,27 +156,27 @@ impl Default for VerityConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct LvmConfig {
-    pub enable: bool,
+pub struct FeaturesConfig {
+    pub lvm: bool,
+    pub mdraid: bool,
+    pub clevis: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MdraidConfig {
-    pub enable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ClevisConfig {
-    pub enable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmergencyShellConfig {
+    #[serde(default = "default_true")]
     pub enable: bool,
     pub busybox: Option<String>,
+}
+
+impl Default for EmergencyShellConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            busybox: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -526,14 +526,19 @@ pub struct InitConfig {
     pub network: NetworkConfig,
     pub ssh: SshConfig,
     pub verity: VerityConfig,
-    pub lvm: LvmConfig,
-    pub mdraid: MdraidConfig,
-    pub clevis: ClevisConfig,
-    pub emergency_shell: EmergencyShellConfig,
+    pub features: FeaturesConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_shell: Option<EmergencyShellConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<MountConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_switch_root_hooks: Vec<InitHook>,
+}
+
+impl InitConfig {
+    pub fn emergency_shell_enabled(&self) -> bool {
+        self.emergency_shell.as_ref().is_some_and(|e| e.enable)
+    }
 }
 
 impl Default for InitConfig {
@@ -546,10 +551,8 @@ impl Default for InitConfig {
             network: NetworkConfig::default(),
             ssh: SshConfig::default(),
             verity: VerityConfig::default(),
-            lvm: LvmConfig::default(),
-            mdraid: MdraidConfig::default(),
-            clevis: ClevisConfig::default(),
-            emergency_shell: EmergencyShellConfig::default(),
+            features: FeaturesConfig::default(),
+            emergency_shell: None,
             mounts: Vec::new(),
             pre_switch_root_hooks: Vec::new(),
         }
@@ -572,10 +575,9 @@ pub struct GeneratorConfig {
     pub network: NetworkConfig,
     pub ssh: SshConfig,
     pub verity: VerityConfig,
-    pub lvm: LvmConfig,
-    pub mdraid: MdraidConfig,
-    pub clevis: ClevisConfig,
-    pub emergency_shell: EmergencyShellConfig,
+    pub features: FeaturesConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_shell: Option<EmergencyShellConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<MountConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -584,6 +586,12 @@ pub struct GeneratorConfig {
     pub override_hooks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disable_hooks: Vec<String>,
+}
+
+impl GeneratorConfig {
+    pub fn emergency_shell_enabled(&self) -> bool {
+        self.emergency_shell.as_ref().is_some_and(|e| e.enable)
+    }
 }
 
 impl Default for GeneratorConfig {
@@ -602,10 +610,8 @@ impl Default for GeneratorConfig {
             network: NetworkConfig::default(),
             ssh: SshConfig::default(),
             verity: VerityConfig::default(),
-            lvm: LvmConfig::default(),
-            mdraid: MdraidConfig::default(),
-            clevis: ClevisConfig::default(),
-            emergency_shell: EmergencyShellConfig::default(),
+            features: FeaturesConfig::default(),
+            emergency_shell: None,
             mounts: Vec::new(),
             pre_switch_root_hooks: Vec::new(),
             override_hooks: Vec::new(),
@@ -644,36 +650,47 @@ mod tests {
         assert!(!cfg.verity.enable);
         assert_eq!(cfg.verity.name, "root");
         assert!(cfg.verity.options.is_empty());
-        assert!(!cfg.lvm.enable);
-        assert!(!cfg.mdraid.enable);
-        assert!(!cfg.clevis.enable);
-        assert!(!cfg.emergency_shell.enable);
-        assert!(cfg.emergency_shell.busybox.is_none());
+        assert!(!cfg.features.lvm);
+        assert!(!cfg.features.mdraid);
+        assert!(!cfg.features.clevis);
+        assert!(!cfg.emergency_shell_enabled());
+        assert!(cfg.emergency_shell.is_none());
     }
 
     #[test]
     fn emergency_shell_config_roundtrip() {
         let cfg = GeneratorConfig {
-            emergency_shell: EmergencyShellConfig {
+            emergency_shell: Some(EmergencyShellConfig {
                 enable: true,
                 busybox: Some("/usr/bin/busybox".to_string()),
-            },
+            }),
             ..GeneratorConfig::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
-        assert!(parsed.emergency_shell.enable);
+        assert!(parsed.emergency_shell_enabled());
         assert_eq!(
-            parsed.emergency_shell.busybox.as_deref(),
+            parsed
+                .emergency_shell
+                .as_ref()
+                .and_then(|e| e.busybox.as_deref()),
             Some("/usr/bin/busybox")
         );
 
+        let present_default: GeneratorConfig =
+            serde_json::from_str(r#"{"emergency_shell":{}}"#).unwrap();
+        assert!(present_default.emergency_shell_enabled());
+
+        let disabled_override: GeneratorConfig =
+            serde_json::from_str(r#"{"emergency_shell":{"enable":false}}"#).unwrap();
+        assert!(!disabled_override.emergency_shell_enabled());
+
         let init_cfg = InitConfig {
-            emergency_shell: EmergencyShellConfig {
+            emergency_shell: Some(EmergencyShellConfig {
                 enable: true,
                 busybox: Some("/bin/busybox".to_string()),
-            },
+            }),
             ..InitConfig::default()
         };
         let init_json = serde_json::to_string(&init_cfg).unwrap();
@@ -684,13 +701,16 @@ mod tests {
     #[test]
     fn clevis_config_roundtrip() {
         let cfg = GeneratorConfig {
-            clevis: ClevisConfig { enable: true },
+            features: FeaturesConfig {
+                clevis: true,
+                ..FeaturesConfig::default()
+            },
             ..GeneratorConfig::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
-        assert!(parsed.clevis.enable);
+        assert!(parsed.features.clevis);
     }
 
     #[test]
@@ -698,14 +718,17 @@ mod tests {
         let defaults: GeneratorConfig = serde_json::from_str("{}").unwrap();
         assert!(!defaults.bundle_firmware);
         assert!(defaults.firmware.is_empty());
-        assert!(!defaults.lvm.enable);
-        assert!(!defaults.mdraid.enable);
+        assert!(!defaults.features.lvm);
+        assert!(!defaults.features.mdraid);
 
         let cfg = GeneratorConfig {
             bundle_firmware: true,
             firmware: vec!["rtl_nic/rtl8168h-2.fw".to_string(), "-amdgpu/*".to_string()],
-            lvm: LvmConfig { enable: true },
-            mdraid: MdraidConfig { enable: true },
+            features: FeaturesConfig {
+                lvm: true,
+                mdraid: true,
+                ..FeaturesConfig::default()
+            },
             ..GeneratorConfig::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();

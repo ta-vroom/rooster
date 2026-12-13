@@ -102,13 +102,13 @@ fn validate_init_features(
     {
         required.push("verity");
     }
-    if config.lvm.enable {
+    if config.features.lvm {
         required.push("lvm");
     }
-    if config.mdraid.enable {
+    if config.features.mdraid {
         required.push("mdraid");
     }
-    if config.clevis.enable {
+    if config.features.clevis {
         required.push("clevis");
     }
 
@@ -810,10 +810,10 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     })?;
 
     let network_enabled =
-        opts.config.network.enable || opts.config.ssh.enable || opts.config.clevis.enable;
+        opts.config.network.enable || opts.config.ssh.enable || opts.config.features.clevis;
     let verity_enabled = opts.config.verity.enable || opts.config.verity.root_hash_sig.is_some();
-    let lvm_enabled = opts.config.lvm.enable;
-    let mdraid_enabled = opts.config.mdraid.enable;
+    let lvm_enabled = opts.config.features.lvm;
+    let mdraid_enabled = opts.config.features.mdraid;
 
     validate_init_features(&opts.init_bin, &init_data, &opts.config, network_enabled)?;
 
@@ -1003,39 +1003,44 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             &mut entry_count,
         )?;
 
-        let mut init_emergency_shell = opts.config.emergency_shell.clone();
-        if init_emergency_shell.enable {
-            let busybox_bin = find_busybox_binary(opts.config.emergency_shell.busybox.as_deref())?;
-            entry_count += bundle_host_binary_with_libs(
-                &mut writer,
-                &mut created_dirs,
-                &mut added_files,
-                &busybox_bin,
-                "bin/busybox",
-            )?;
-            if add_symlink_dedup(
-                &mut writer,
-                &mut created_dirs,
-                &mut added_files,
-                "bin/sh",
-                "busybox",
-            )? {
-                entry_count += 1;
-            }
-            for applet in discover_busybox_applets(&busybox_bin) {
-                let link_path = format!("bin/{applet}");
+        let init_emergency_shell =
+            if let Some(es) = opts.config.emergency_shell.as_ref().filter(|e| e.enable) {
+                let busybox_bin = find_busybox_binary(es.busybox.as_deref())?;
+                entry_count += bundle_host_binary_with_libs(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    &busybox_bin,
+                    "bin/busybox",
+                )?;
                 if add_symlink_dedup(
                     &mut writer,
                     &mut created_dirs,
                     &mut added_files,
-                    &link_path,
+                    "bin/sh",
                     "busybox",
                 )? {
                     entry_count += 1;
                 }
-            }
-            init_emergency_shell.busybox = Some("/bin/busybox".to_string());
-        }
+                for applet in discover_busybox_applets(&busybox_bin) {
+                    let link_path = format!("bin/{applet}");
+                    if add_symlink_dedup(
+                        &mut writer,
+                        &mut created_dirs,
+                        &mut added_files,
+                        &link_path,
+                        "busybox",
+                    )? {
+                        entry_count += 1;
+                    }
+                }
+                Some(rooster_common::config::EmergencyShellConfig {
+                    enable: true,
+                    busybox: Some("/bin/busybox".to_string()),
+                })
+            } else {
+                None
+            };
 
         let mut resolved_hooks = Vec::with_capacity(resolved_hook_specs.len());
         for (idx, hook_spec) in resolved_hook_specs.iter().enumerate() {
@@ -1142,9 +1147,7 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             network: init_network,
             ssh: init_ssh,
             verity: init_verity,
-            lvm: opts.config.lvm.clone(),
-            mdraid: opts.config.mdraid.clone(),
-            clevis: opts.config.clevis.clone(),
+            features: opts.config.features.clone(),
             emergency_shell: init_emergency_shell,
             mounts: opts.config.mounts.clone(),
             pre_switch_root_hooks: resolved_hooks,
@@ -2354,7 +2357,10 @@ kernel/crypto/sha256_generic.ko:
             firmware_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
-                lvm: rooster_common::config::LvmConfig { enable: true },
+                features: rooster_common::config::FeaturesConfig {
+                    lvm: true,
+                    ..rooster_common::config::FeaturesConfig::default()
+                },
                 ..GeneratorConfig::default()
             },
         })
@@ -2370,7 +2376,10 @@ kernel/crypto/sha256_generic.ko:
             firmware_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
-                mdraid: rooster_common::config::MdraidConfig { enable: true },
+                features: rooster_common::config::FeaturesConfig {
+                    mdraid: true,
+                    ..rooster_common::config::FeaturesConfig::default()
+                },
                 ..GeneratorConfig::default()
             },
         })
@@ -2386,7 +2395,10 @@ kernel/crypto/sha256_generic.ko:
             firmware_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
-                clevis: rooster_common::config::ClevisConfig { enable: true },
+                features: rooster_common::config::FeaturesConfig {
+                    clevis: true,
+                    ..rooster_common::config::FeaturesConfig::default()
+                },
                 ..GeneratorConfig::default()
             },
         })
@@ -2419,7 +2431,10 @@ kernel/crypto/sha256_generic.ko:
                     enable: true,
                     ..VerityConfig::default()
                 },
-                clevis: rooster_common::config::ClevisConfig { enable: true },
+                features: rooster_common::config::FeaturesConfig {
+                    clevis: true,
+                    ..rooster_common::config::FeaturesConfig::default()
+                },
                 ..GeneratorConfig::default()
             },
         })
@@ -2443,7 +2458,7 @@ kernel/crypto/sha256_generic.ko:
 
     #[test]
     fn build_decompresses_xz_bundles_firmware_and_storage_modules() {
-        use rooster_common::config::{LvmConfig, MdraidConfig};
+        use rooster_common::config::FeaturesConfig;
 
         let dir = make_temp_dir("xz_fw_storage");
         let mod_dir = dir.join("mods");
@@ -2531,8 +2546,11 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             config: GeneratorConfig {
                 compression: Compression::None,
                 bundle_firmware: true,
-                lvm: LvmConfig { enable: true },
-                mdraid: MdraidConfig { enable: true },
+                features: FeaturesConfig {
+                    lvm: true,
+                    mdraid: true,
+                    ..FeaturesConfig::default()
+                },
                 ..GeneratorConfig::default()
             },
         })
@@ -2560,8 +2578,8 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
         );
 
         let cfg = report.init_config.unwrap();
-        assert!(cfg.lvm.enable);
-        assert!(cfg.mdraid.enable);
+        assert!(cfg.features.lvm);
+        assert!(cfg.features.mdraid);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2961,10 +2979,10 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             firmware_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
-                emergency_shell: EmergencyShellConfig {
+                emergency_shell: Some(EmergencyShellConfig {
                     enable: true,
                     busybox: Some(fake_busybox.to_string_lossy().into_owned()),
-                },
+                }),
                 ..GeneratorConfig::default()
             },
         })
@@ -2990,8 +3008,13 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
         assert!(!entry_map.contains_key("bin/init"));
 
         let cfg = report.init_config.unwrap();
-        assert!(cfg.emergency_shell.enable);
-        assert_eq!(cfg.emergency_shell.busybox.as_deref(), Some("/bin/busybox"));
+        assert!(cfg.emergency_shell_enabled());
+        assert_eq!(
+            cfg.emergency_shell
+                .as_ref()
+                .and_then(|e| e.busybox.as_deref()),
+            Some("/bin/busybox")
+        );
 
         // Non-executable stub still bundles bin/busybox and bin/sh -> busybox.
         let stub_busybox = dir.join("busybox_stub");
@@ -3005,10 +3028,10 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             firmware_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
-                emergency_shell: EmergencyShellConfig {
+                emergency_shell: Some(EmergencyShellConfig {
                     enable: true,
                     busybox: Some(stub_busybox.to_string_lossy().into_owned()),
-                },
+                }),
                 ..GeneratorConfig::default()
             },
         })
@@ -3036,10 +3059,10 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             firmware_dir: None,
             config: GeneratorConfig {
                 compression: Compression::None,
-                emergency_shell: EmergencyShellConfig {
+                emergency_shell: Some(EmergencyShellConfig {
                     enable: true,
                     busybox: Some(dir.join("does_not_exist").to_string_lossy().into_owned()),
-                },
+                }),
                 ..GeneratorConfig::default()
             },
         })
@@ -3534,6 +3557,100 @@ options = "mode=0755,size=64m"
             vec!["PARTLABEL=esp:/unlock/authorized_keys".to_string()]
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toml_parses_features_and_presence_emergency_shell() {
+        use rooster_common::config::EmergencyShellConfig;
+
+        let empty_cfg: GeneratorConfig = toml::from_str("").unwrap();
+        assert!(!empty_cfg.features.lvm);
+        assert!(!empty_cfg.features.mdraid);
+        assert!(!empty_cfg.features.clevis);
+        assert!(empty_cfg.emergency_shell.is_none());
+        assert!(!empty_cfg.emergency_shell_enabled());
+
+        let features_cfg: GeneratorConfig = toml::from_str(
+            r#"
+[features]
+lvm = true
+mdraid = true
+clevis = true
+"#,
+        )
+        .unwrap();
+        assert!(features_cfg.features.lvm);
+        assert!(features_cfg.features.mdraid);
+        assert!(features_cfg.features.clevis);
+
+        let bare_es_cfg: GeneratorConfig = toml::from_str("[emergency_shell]\n").unwrap();
+        assert_eq!(
+            bare_es_cfg.emergency_shell,
+            Some(EmergencyShellConfig {
+                enable: true,
+                busybox: None,
+            })
+        );
+        assert!(bare_es_cfg.emergency_shell_enabled());
+
+        let custom_es_cfg: GeneratorConfig = toml::from_str(
+            r#"
+[emergency_shell]
+busybox = "/usr/bin/busybox"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_es_cfg.emergency_shell,
+            Some(EmergencyShellConfig {
+                enable: true,
+                busybox: Some("/usr/bin/busybox".to_string()),
+            })
+        );
+        assert!(custom_es_cfg.emergency_shell_enabled());
+
+        let disabled_es_cfg: GeneratorConfig = toml::from_str(
+            r#"
+[emergency_shell]
+enable = false
+busybox = "/nonexistent/busybox"
+"#,
+        )
+        .unwrap();
+        assert!(!disabled_es_cfg.emergency_shell_enabled());
+
+        // Disabled [emergency_shell] must not try to bundle busybox during build_image.
+        let dir = make_temp_dir("toml_disabled_es");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::write(mod_dir.join("modules.dep"), "").unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"ELF\0").unwrap();
+        let out = dir.join("disabled_es.img");
+        build_image(&BuildOptions {
+            output: out.clone(),
+            init_bin,
+            kernel: None,
+            modules_dir: Some(mod_dir),
+            firmware_dir: None,
+            config: GeneratorConfig {
+                compression: Compression::None,
+                ..disabled_es_cfg
+            },
+        })
+        .unwrap();
+        let report = inspect_image(&out).unwrap();
+        assert!(
+            !report
+                .entries
+                .iter()
+                .any(|e| e.name == "bin/busybox" || e.name == "bin/sh")
+        );
+        assert!(!report.init_config.unwrap().emergency_shell_enabled());
         let _ = fs::remove_dir_all(&dir);
     }
 }

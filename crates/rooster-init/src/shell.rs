@@ -15,7 +15,7 @@ use std::time::Duration;
 pub fn is_emergency_shell_enabled(params: &BootParams, config: &InitConfig) -> bool {
     params
         .emergency_shell
-        .unwrap_or(config.emergency_shell.enable)
+        .unwrap_or(config.emergency_shell_enabled())
 }
 
 fn join_under_root(root_prefix: &Path, abs_path: &str) -> PathBuf {
@@ -107,9 +107,13 @@ pub fn spawn_emergency_shell_with_opts(
     attach_console: bool,
     logger: &Logger,
 ) -> io::Result<ExitStatus> {
-    let Some((program, args)) =
-        resolve_shell_invocation(config.emergency_shell.busybox.as_deref(), root_prefix)
-    else {
+    let Some((program, args)) = resolve_shell_invocation(
+        config
+            .emergency_shell
+            .as_ref()
+            .and_then(|e| e.busybox.as_deref()),
+        root_prefix,
+    ) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no executable shell or busybox binary found in initramfs",
@@ -248,7 +252,7 @@ mod tests {
             &cfg
         ));
 
-        cfg.emergency_shell.enable = true;
+        cfg.emergency_shell = Some(EmergencyShellConfig::default());
         assert!(is_emergency_shell_enabled(&parse_cmdline(""), &cfg));
         assert!(!is_emergency_shell_enabled(
             &parse_cmdline("rd.shell=0"),
@@ -328,10 +332,10 @@ mod tests {
         stdfs::set_permissions(&script, stdfs::Permissions::from_mode(0o755)).unwrap();
 
         let cfg = InitConfig {
-            emergency_shell: EmergencyShellConfig {
+            emergency_shell: Some(EmergencyShellConfig {
                 enable: true,
                 busybox: None,
-            },
+            }),
             ..InitConfig::default()
         };
         let logger = Logger::new(false);

@@ -156,22 +156,33 @@ Optional path created on success; if this marker already exists, the hook is ski
 When \fBtrue\fR, log non-zero exit status without aborting boot.
 .RE
 .SH "SUBSYSTEM SECTIONS"
-.SS "[lvm]"
+.SS "[features]"
 .TP
-\fBenable\fR \fI= false\fR
+.BI lvm " = false"
 Bundle LVM2 device-mapper modules and enable pure-Rust LVM2 volume assembly.
-.SS "[mdraid]"
 .TP
-\fBenable\fR \fI= false\fR
-Bundle Linux software RAID (\fBmd\fR) modules and enable \fImdraid\fR assembly.
-.SS "[clevis]"
+.BI mdraid " = false"
+Bundle Linux software RAID
+.RB ( md )
+modules and enable
+.I mdraid
+assembly.
 .TP
-\fBenable\fR \fI= false\fR
+.BI clevis " = false"
 Enable Clevis Tang (NBDE) automatic LUKS1/LUKS2 unlocking over HTTP/1.1.
 .SS "[emergency_shell]"
+Presence of this section enables bundling
+.B busybox
+and dropping into a recovery shell on boot failure.
 .TP
-\fBenable\fR \fI= false\fR
-Bundle \fBbusybox\fR and drop into a recovery shell on boot failure.
+.BI enable " = true"
+Defaults to
+.B true
+when
+.B [emergency_shell]
+is present; set to
+.B false
+to disable without removing the section.
 .TP
 \fBbusybox\fR
 Optional host path to the \fBbusybox\fR binary.
@@ -258,17 +269,13 @@ fstype = "xfs"
 options = ["noatime"]
 required = true
 
-[lvm]
-enable = false
+[features]
+lvm = false
+mdraid = false
+clevis = false
 
-[mdraid]
-enable = false
-
-[clevis]
-enable = false
-
-[emergency_shell]
-enable = false
+# [emergency_shell]
+# enable = false
 # busybox = "/usr/bin/busybox"
 
 [network]
