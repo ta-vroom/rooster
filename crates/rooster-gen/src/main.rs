@@ -109,9 +109,15 @@ enum Commands {
         /// Extra mount after mounting root (<source>:<target>[:<fstype>[:<options>]]); repeatable
         #[arg(long = "mount")]
         mounts: Vec<String>,
-        /// Pre-switch_root hook (<host_path>, <host_path>:<archive_path>, or initramfs:<path>); repeatable
+        /// Pre-switch_root hook (<host_path>, <host_path>:<archive_path>, initramfs:<path>, or builtin:<name>); repeatable
         #[arg(long = "pre-switch-root-hook")]
         pre_switch_root_hooks: Vec<String>,
+        /// Override a named pre-switch_root hook in place (<name>=<hook_spec>); repeatable
+        #[arg(long = "override-hook", value_name = "NAME=SPEC")]
+        override_hooks: Vec<String>,
+        /// Disable a named pre-switch_root hook (<name>); repeatable
+        #[arg(long = "disable-hook", value_name = "NAME")]
+        disable_hooks: Vec<String>,
     },
     /// Inspect an existing initramfs image
     Inspect {
@@ -200,6 +206,8 @@ fn main() {
             busybox,
             mounts,
             pre_switch_root_hooks,
+            override_hooks,
+            disable_hooks,
         } => {
             let mut gen_cfg = if let Some(cfg_path) = config {
                 let raw = match fs::read_to_string(&cfg_path) {
@@ -294,7 +302,13 @@ fn main() {
                     }
                 }
             }
-            gen_cfg.pre_switch_root_hooks.extend(pre_switch_root_hooks);
+            gen_cfg.pre_switch_root_hooks.extend(
+                pre_switch_root_hooks
+                    .into_iter()
+                    .map(rooster_common::config::PreSwitchRootHookSpec::Shorthand),
+            );
+            gen_cfg.override_hooks.extend(override_hooks);
+            gen_cfg.disable_hooks.extend(disable_hooks);
 
             let resolved_init_bin = resolve_init_bin(init_bin, gen_cfg.init_bin.as_deref());
             let opts = BuildOptions {
