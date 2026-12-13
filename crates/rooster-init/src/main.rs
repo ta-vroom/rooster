@@ -2874,7 +2874,14 @@ fn run() -> io::Result<()> {
     }
     #[cfg(feature = "net")]
     if let Some(net) = configured_net.take() {
-        net::teardown_network(&net, &logger);
+        if config.network.teardown {
+            net::teardown_network(&net, &logger);
+        } else {
+            logger.debug(&format!(
+                "keeping network interface {} up across switch_root (network.teardown = false)",
+                net.interface
+            ));
+        }
     }
 
     unlock_res?;

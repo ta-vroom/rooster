@@ -3653,4 +3653,14 @@ busybox = "/nonexistent/busybox"
         assert!(!report.init_config.unwrap().emergency_shell_enabled());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn toml_network_teardown_defaults_true_and_parses_false() {
+        let default_cfg: GeneratorConfig = toml::from_str("[network]\nenable = true\n").unwrap();
+        assert!(default_cfg.network.teardown);
+
+        let keep_up_cfg: GeneratorConfig =
+            toml::from_str("[network]\nenable = true\nteardown = false\n").unwrap();
+        assert!(!keep_up_cfg.network.teardown);
+    }
 }
