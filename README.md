@@ -109,7 +109,9 @@ rooster build \
   --bundle-firmware \
   --add-firmware "rtl_nic/*" \
   --mount "gpt-auto:var:/var:xfs:noatime" \
+  --pre-switch-root-hook builtin:etc-overlay \
   --pre-switch-root-hook /usr/local/bin/mount-etc-overlay \
+  --override-hook etc-overlay=/usr/local/bin/custom-etc-overlay \
   --debug
 ```
 
@@ -177,6 +179,33 @@ options = ["ignore_corruption"]
 ```sh
 rooster build --output /boot/initramfs-rooster.img --config rooster.toml
 ```
+
+### Pre-`switch_root` Hooks (Built-in Actions & Overrides)
+
+`pre_switch_root_hooks` runs in exact declared order after mounting `/` and `[[mounts]]`, right before `switch_root`. Each entry can be:
+
+- **External executable or shorthand**: `"/path/to/hook"`, `"/host/path:usr/libexec/hook"`, `"initramfs:/usr/libexec/hook"`, or `"builtin:etc-overlay"` (expands to a `tmpfs`-backed overlay mount on `/etc` with `mode=0755,size=64m` and auto-bundles `overlay.ko`).
+- **Built-in structured action** (`[[pre_switch_root_hooks]]` tables, or inline `{ ... }` tables if mixing strings and tables in the same TOML array):
+  - `action = "tmpfiles"`: `tmpfiles.d`-style `entries` (`d`, `f`, `L`, `z`; supports `%random_uuid_hex` and `%random_uuid` for non-clobbering file creation when missing/empty), with optional `when_mounted = "/var"`.
+  - `action = "mount"`: `systemd.mount`-style fields `what`, `where`, `type` (`"overlay"`, `"bind"`, `"tmpfs"`, etc.), `options` (comma-separated string or array), `directory_mode`, plus `when_mounted`, `only_if_exists`, and `only_if_nonempty`. For `type = "overlay"`, omitting `upperdir=`/`workdir=` auto-provisions a backing `tmpfs` (using `size=`/`mode=` from `options`, defaulting to `mode=0755,size=64m`).
+  - `action = "exec"`: `program`, `args`, `chroot` (default `false`; when `true`, runs `program` inside `/newroot` without bundling from the host), `when_mounted`, `require_files`, `skip_if_missing`, `marker_file`, and `ignore_errors`.
+
+```toml
+pre_switch_root_hooks = [
+  { name = "var-tmpfiles", action = "tmpfiles", when_mounted = "/var", entries = [
+    "d /var/lib/ssh 0700 - - -",
+    "f /var/lib/iota/machine-id 0444 - - - %random_uuid_hex",
+  ] },
+  { name = "relabel-var", action = "exec", chroot = true, when_mounted = "/var", program = "/usr/sbin/setfiles", args = ["-m", "-F", "/etc/selinux/targeted/contexts/files/file_contexts", "/var"], require_files = ["/etc/selinux/targeted/contexts/files/file_contexts"], skip_if_missing = true, marker_file = "/var/.selinux-labeled" },
+  "builtin:etc-overlay",
+  { name = "bind-machine-id", action = "mount", what = "/var/lib/iota/machine-id", where = "/etc/machine-id", type = "bind", options = "bind", when_mounted = "/var", only_if_nonempty = true },
+]
+```
+
+Any named hook (using `name`, or the default action/shorthand name such as `etc-overlay`, `tmpfiles`, `mount`, `exec`) can be swapped or disabled at image build time:
+
+- `--override-hook <name>=<hook_spec>` (or `override_hooks = [...]` in `rooster.toml`) replaces the matching hook in place with a custom script/binary or another `builtin:<name>`.
+- `--disable-hook <name>` (or `disable_hooks = [...]` in `rooster.toml`) removes the matching hook.
 
 ### Inspect an initramfs image
 

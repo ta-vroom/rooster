@@ -55,15 +55,16 @@ use rooster_common::cmdline::{KeyfileSource, LuksHeaderSource, LuksMapping};
 use rooster_common::cmdline::{SshAuthorizedKeysSource, parse_ssh_authorized_keys_spec};
 #[cfg(feature = "net")]
 use rooster_common::cmdline::{parse_ipv4, parse_ipv4_cidr};
-use rooster_common::config::{InitConfig, MountConfig};
+use rooster_common::config::{
+    ExecHookConfig, HookActionSpec, InitConfig, InitHook, MountConfig, MountHookConfig,
+    MountOptions, TmpfilesHookConfig, TmpfilesKind, parse_octal_mode, parse_tmpfiles_entry,
+};
 use rooster_common::features::{INIT_FEATURES_PREFIX, INIT_FEATURES_SUFFIX};
 use std::fs as stdfs;
-#[cfg(feature = "luks2")]
 use std::fs::OpenOptions;
 use std::io;
 #[cfg(any(feature = "luks2", feature = "verity", feature = "ssh"))]
 use std::io::Read;
-#[cfg(feature = "luks2")]
 use std::io::Write;
 #[cfg(any(feature = "luks2", feature = "ssh"))]
 use std::io::{Seek, SeekFrom};
@@ -71,6 +72,8 @@ use std::io::{Seek, SeekFrom};
 use std::net::SocketAddr;
 #[cfg(feature = "luks2")]
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -830,41 +833,545 @@ fn mount_extra_mounts(
     Ok(())
 }
 
-fn run_pre_switch_root_hooks(
-    hooks: &[String],
+fn is_newroot_mountpoint(newroot: &Path, target: &str) -> io::Result<bool> {
+    let target_path = resolve_newroot_target(newroot, target)?;
+    let Ok(child_meta) = stdfs::metadata(&target_path) else {
+        return Ok(false);
+    };
+    let Some(parent) = target_path.parent() else {
+        return Ok(false);
+    };
+    let Ok(parent_meta) = stdfs::metadata(parent) else {
+        return Ok(false);
+    };
+    Ok(child_meta.dev() != parent_meta.dev())
+}
+
+fn create_dir_all_with_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
+    if !path.exists() {
+        stdfs::create_dir_all(path)?;
+        if let Some(m) = mode {
+            stdfs::set_permissions(path, stdfs::Permissions::from_mode(m))?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_mode_and_owner(
+    path: &Path,
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> io::Result<()> {
+    let is_symlink = stdfs::symlink_metadata(path)?.file_type().is_symlink();
+    if !is_symlink && let Some(m) = mode {
+        stdfs::set_permissions(path, stdfs::Permissions::from_mode(m))?;
+    }
+    if uid.is_some() || gid.is_some() {
+        let c_path = std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in path"))?;
+        let raw_uid = uid.map_or(!0 as libc::uid_t, |u| u as libc::uid_t);
+        let raw_gid = gid.map_or(!0 as libc::gid_t, |g| g as libc::gid_t);
+        let rc = unsafe { libc::lchown(c_path.as_ptr(), raw_uid, raw_gid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn expand_tmpfiles_argument(arg: &str, uuid_source: &Path) -> io::Result<String> {
+    if !arg.contains("%random_uuid_hex") && !arg.contains("%random_uuid") {
+        return Ok(arg.to_string());
+    }
+    let raw_uuid = stdfs::read_to_string(uuid_source).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to read UUID from {}: {e}", uuid_source.display()),
+        )
+    })?;
+    let trimmed_uuid = raw_uuid.trim().to_ascii_lowercase();
+    let hex_uuid: String = trimmed_uuid.chars().filter(|&ch| ch != '-').collect();
+    let mut expanded = arg
+        .replace("%random_uuid_hex", &hex_uuid)
+        .replace("%random_uuid", &trimmed_uuid);
+    if !expanded.ends_with('\n') {
+        expanded.push('\n');
+    }
+    Ok(expanded)
+}
+
+fn run_tmpfiles_hook(
+    cfg: &TmpfilesHookConfig,
+    newroot: &Path,
+    uuid_source: &Path,
+    logger: &Logger,
+) -> io::Result<()> {
+    if let Some(ref wm) = cfg.when_mounted
+        && !is_newroot_mountpoint(newroot, wm)?
+    {
+        debug_log!(logger, "skipping tmpfiles hook: {} is not mounted", wm);
+        return Ok(());
+    }
+    for line in &cfg.entries {
+        let entry = parse_tmpfiles_entry(line)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let path = resolve_newroot_target(newroot, &entry.path)?;
+        match entry.kind {
+            TmpfilesKind::Dir => {
+                stdfs::create_dir_all(&path)?;
+                apply_mode_and_owner(&path, entry.mode, entry.uid, entry.gid)?;
+            }
+            TmpfilesKind::File => {
+                let missing_or_empty = stdfs::metadata(&path).map_or(true, |m| m.len() == 0);
+                if missing_or_empty {
+                    if let Some(parent) = path.parent() {
+                        stdfs::create_dir_all(parent)?;
+                    }
+                    if let Some(ref arg) = entry.argument {
+                        let content = expand_tmpfiles_argument(arg, uuid_source)?;
+                        let mut file = OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&path)?;
+                        file.write_all(content.as_bytes())?;
+                    } else {
+                        OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(&path)?;
+                    }
+                }
+                apply_mode_and_owner(&path, entry.mode, entry.uid, entry.gid)?;
+            }
+            TmpfilesKind::Symlink => {
+                if stdfs::symlink_metadata(&path).is_err() {
+                    if let Some(parent) = path.parent() {
+                        stdfs::create_dir_all(parent)?;
+                    }
+                    let target = entry.argument.as_deref().unwrap_or("");
+                    symlink(target, &path)?;
+                }
+                apply_mode_and_owner(&path, entry.mode, entry.uid, entry.gid)?;
+            }
+            TmpfilesKind::Adjust => {
+                if stdfs::symlink_metadata(&path).is_ok() {
+                    apply_mode_and_owner(&path, entry.mode, entry.uid, entry.gid)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_mount_hook(
+    idx: usize,
+    cfg: &MountHookConfig,
+    newroot: &Path,
+    loader: &mut ModuleLoader<KernelBackend>,
+    logger: &Logger,
+) -> io::Result<()> {
+    if let Some(ref wm) = cfg.when_mounted
+        && !is_newroot_mountpoint(newroot, wm)?
+    {
+        debug_log!(
+            logger,
+            "skipping mount hook on {}: {} is not mounted",
+            cfg.where_path,
+            wm
+        );
+        return Ok(());
+    }
+
+    let options_vec = cfg
+        .options
+        .as_ref()
+        .map(MountOptions::to_vec)
+        .unwrap_or_default();
+    let target_path = resolve_newroot_target(newroot, &cfg.where_path)?;
+    let target_str = target_path.to_string_lossy().into_owned();
+    let dir_mode = cfg
+        .directory_mode
+        .as_deref()
+        .map(parse_octal_mode)
+        .transpose()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    let (mut flags, data) = parse_mount_options(&options_vec, false, false);
+    let fstype = cfg
+        .fs_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_bind = (flags & (libc::MS_BIND as libc::c_ulong)) != 0 || fstype == Some("bind");
+
+    if is_bind {
+        flags |= libc::MS_BIND as libc::c_ulong;
+        let src_path = resolve_newroot_target(newroot, &cfg.what)?;
+        if cfg.only_if_exists && stdfs::symlink_metadata(&src_path).is_err() {
+            debug_log!(
+                logger,
+                "skipping bind mount {} -> {}: source missing",
+                src_path.display(),
+                target_str
+            );
+            return Ok(());
+        }
+        if cfg.only_if_nonempty && stdfs::metadata(&src_path).map_or(true, |m| m.len() == 0) {
+            debug_log!(
+                logger,
+                "skipping bind mount {} -> {}: source missing or empty",
+                src_path.display(),
+                target_str
+            );
+            return Ok(());
+        }
+        if !target_path.exists() {
+            if stdfs::metadata(&src_path).is_ok_and(|m| m.is_file()) {
+                if let Some(parent) = target_path.parent() {
+                    stdfs::create_dir_all(parent)?;
+                }
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&target_path)?;
+            } else {
+                create_dir_all_with_mode(&target_path, dir_mode)?;
+            }
+        }
+        let src_str = src_path.to_string_lossy().into_owned();
+        debug_log!(logger, "hook bind-mounting {} onto {}", src_str, target_str);
+        return syscall::mount(Some(&src_str), &target_str, None, flags, data.as_deref());
+    }
+
+    if fstype == Some("overlay") {
+        create_dir_all_with_mode(&target_path, dir_mode)?;
+        let what = if cfg.what.trim().is_empty() {
+            "overlay"
+        } else {
+            cfg.what.trim()
+        };
+        let has_explicit_dirs = options_vec
+            .iter()
+            .any(|o| o.starts_with("upperdir=") || o.starts_with("workdir="));
+        if has_explicit_dirs {
+            debug_log!(logger, "hook mounting overlay onto {}", target_str);
+            return mount_with_fs_autoload(
+                Some(what),
+                &target_str,
+                Some("overlay"),
+                flags,
+                data.as_deref(),
+                loader,
+                logger,
+            );
+        }
+
+        let mut tmpfs_opts = Vec::new();
+        let mut overlay_opts = Vec::new();
+        for item in data
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter(|s| !s.is_empty())
+        {
+            if item.starts_with("size=") || item.starts_with("mode=") {
+                tmpfs_opts.push(item.to_string());
+            } else {
+                overlay_opts.push(item.to_string());
+            }
+        }
+        let tmpfs_data = if tmpfs_opts.is_empty() {
+            "mode=0755,size=64m".to_string()
+        } else {
+            tmpfs_opts.join(",")
+        };
+        let backing_dir = format!("/run/.rooster-overlay/{idx}");
+        stdfs::create_dir_all(&backing_dir)?;
+        syscall::mount(
+            Some("tmpfs"),
+            &backing_dir,
+            Some("tmpfs"),
+            0,
+            Some(&tmpfs_data),
+        )?;
+        let upper_dir = format!("{backing_dir}/upper");
+        let work_dir = format!("{backing_dir}/work");
+        stdfs::create_dir_all(&upper_dir)?;
+        stdfs::create_dir_all(&work_dir)?;
+
+        let mut overlay_data_parts = Vec::new();
+        if !overlay_opts.iter().any(|o| o.starts_with("lowerdir=")) {
+            overlay_data_parts.push(format!("lowerdir={target_str}"));
+        }
+        overlay_data_parts.push(format!("upperdir={upper_dir}"));
+        overlay_data_parts.push(format!("workdir={work_dir}"));
+        overlay_data_parts.extend(overlay_opts);
+        let overlay_data = overlay_data_parts.join(",");
+
+        debug_log!(
+            logger,
+            "hook mounting overlay onto {} (backing={}, opts={})",
+            target_str,
+            backing_dir,
+            overlay_data
+        );
+        return mount_with_fs_autoload(
+            Some(what),
+            &target_str,
+            Some("overlay"),
+            flags,
+            Some(&overlay_data),
+            loader,
+            logger,
+        );
+    }
+
+    create_dir_all_with_mode(&target_path, dir_mode)?;
+    let what = cfg.what.trim();
+    debug_log!(
+        logger,
+        "hook mounting {} ({:?}) onto {}",
+        what,
+        fstype,
+        target_str
+    );
+    mount_with_fs_autoload(
+        Some(what),
+        &target_str,
+        fstype,
+        flags,
+        data.as_deref(),
+        loader,
+        logger,
+    )
+}
+
+fn run_exec_hook(
+    cfg: &ExecHookConfig,
     newroot: &Path,
     init_path: &str,
+    logger: &Logger,
+) -> io::Result<()> {
+    if let Some(ref wm) = cfg.when_mounted
+        && !is_newroot_mountpoint(newroot, wm)?
+    {
+        debug_log!(
+            logger,
+            "skipping exec hook '{}': {} is not mounted",
+            cfg.program,
+            wm
+        );
+        return Ok(());
+    }
+
+    for req in &cfg.require_files {
+        let req_path = resolve_newroot_target(newroot, req)?;
+        if stdfs::symlink_metadata(&req_path).is_err() {
+            debug_log!(
+                logger,
+                "skipping exec hook '{}': required file {} missing",
+                cfg.program,
+                req_path.display()
+            );
+            return Ok(());
+        }
+    }
+
+    if cfg.skip_if_missing {
+        let check_path = if cfg.chroot {
+            resolve_newroot_target(newroot, &cfg.program)?
+        } else {
+            PathBuf::from(&cfg.program)
+        };
+        if stdfs::symlink_metadata(&check_path).is_err() {
+            debug_log!(
+                logger,
+                "skipping exec hook '{}': program {} missing",
+                cfg.program,
+                check_path.display()
+            );
+            return Ok(());
+        }
+    }
+
+    let created_marker = if let Some(ref marker) = cfg.marker_file {
+        let marker_path = resolve_newroot_target(newroot, marker)?;
+        if stdfs::symlink_metadata(&marker_path).is_ok() {
+            debug_log!(
+                logger,
+                "skipping exec hook '{}': marker {} already exists",
+                cfg.program,
+                marker_path.display()
+            );
+            return Ok(());
+        }
+        if let Some(parent) = marker_path.parent() {
+            stdfs::create_dir_all(parent)?;
+        }
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&marker_path)?;
+        Some(marker_path)
+    } else {
+        None
+    };
+
+    let exec_result = (|| -> io::Result<()> {
+        if cfg.chroot {
+            debug_log!(
+                logger,
+                "running chroot exec hook {} {:?} in {}",
+                cfg.program,
+                cfg.args,
+                newroot.display()
+            );
+            let c_newroot =
+                std::ffi::CString::new(newroot.to_string_lossy().as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in newroot")
+                })?;
+            let mut cmd = std::process::Command::new(&cfg.program);
+            cmd.args(&cfg.args)
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+            // Safety: chroot + chdir("/") use pre-allocated C string and async-signal-safe syscalls.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::chroot(c_newroot.as_ptr()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::chdir(c"/".as_ptr()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let status = cmd.status().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to execute chroot hook '{}': {e}", cfg.program),
+                )
+            })?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "chroot hook '{}' exited with {status}",
+                    cfg.program
+                )));
+            }
+            Ok(())
+        } else {
+            let newroot_str = newroot.to_string_lossy();
+            debug_log!(
+                logger,
+                "running exec hook {} {:?} on {}",
+                cfg.program,
+                cfg.args,
+                newroot.display()
+            );
+            let mut cmd = std::process::Command::new(&cfg.program);
+            if cfg.args.is_empty() {
+                cmd.arg(newroot);
+            } else {
+                cmd.args(&cfg.args);
+            }
+            let status = cmd
+                .env("ROOSTER_NEWROOT", newroot_str.as_ref())
+                .env("NEWROOT", newroot_str.as_ref())
+                .env("SYSROOT", newroot_str.as_ref())
+                .env("ROOSTER_INIT", init_path)
+                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                .status()
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to execute hook '{}': {e}", cfg.program),
+                    )
+                })?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "exec hook '{}' exited with {status}",
+                    cfg.program
+                )));
+            }
+            Ok(())
+        }
+    })();
+
+    if let Err(e) = exec_result {
+        if let Some(marker_path) = created_marker {
+            let _ = stdfs::remove_file(marker_path);
+        }
+        if cfg.ignore_errors {
+            debug_log!(logger, "ignoring failed exec hook '{}': {e}", cfg.program);
+            return Ok(());
+        }
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+fn run_pre_switch_root_hooks(
+    hooks: &[InitHook],
+    newroot: &Path,
+    init_path: &str,
+    loader: &mut ModuleLoader<KernelBackend>,
     logger: &Logger,
 ) -> io::Result<()> {
     if hooks.is_empty() {
         return Ok(());
     }
     let newroot_str = newroot.to_string_lossy();
-    for hook in hooks {
-        debug_log!(
-            logger,
-            "running pre-switch_root hook {} {}",
-            hook,
-            newroot.display()
-        );
-        let status = std::process::Command::new(hook)
-            .arg(newroot)
-            .env("ROOSTER_NEWROOT", newroot_str.as_ref())
-            .env("NEWROOT", newroot_str.as_ref())
-            .env("SYSROOT", newroot_str.as_ref())
-            .env("ROOSTER_INIT", init_path)
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .status()
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("failed to execute pre-switch_root hook '{hook}': {e}"),
-                )
-            })?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "pre-switch_root hook '{hook}' exited with {status}"
-            )));
+    let uuid_source = Path::new("/proc/sys/kernel/random/uuid");
+    for (idx, hook) in hooks.iter().enumerate() {
+        match hook {
+            InitHook::Path(path) => {
+                debug_log!(
+                    logger,
+                    "running pre-switch_root hook {} {}",
+                    path,
+                    newroot.display()
+                );
+                let status = std::process::Command::new(path)
+                    .arg(newroot)
+                    .env("ROOSTER_NEWROOT", newroot_str.as_ref())
+                    .env("NEWROOT", newroot_str.as_ref())
+                    .env("SYSROOT", newroot_str.as_ref())
+                    .env("ROOSTER_INIT", init_path)
+                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+                    .status()
+                    .map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("failed to execute pre-switch_root hook '{path}': {e}"),
+                        )
+                    })?;
+                if !status.success() {
+                    return Err(io::Error::other(format!(
+                        "pre-switch_root hook '{path}' exited with {status}"
+                    )));
+                }
+            }
+            InitHook::Structured(spec) => {
+                let hook_label = spec
+                    .name
+                    .as_deref()
+                    .unwrap_or_else(|| spec.action.default_name());
+                debug_log!(logger, "running built-in hook '{hook_label}'");
+                match &spec.action {
+                    HookActionSpec::Tmpfiles(cfg) => {
+                        run_tmpfiles_hook(cfg, newroot, uuid_source, logger)?
+                    }
+                    HookActionSpec::Mount(cfg) => {
+                        run_mount_hook(idx, cfg, newroot, loader, logger)?
+                    }
+                    HookActionSpec::Exec(cfg) => run_exec_hook(cfg, newroot, init_path, logger)?,
+                }
+            }
         }
     }
     Ok(())
@@ -2511,6 +3018,7 @@ fn run() -> io::Result<()> {
         &config.pre_switch_root_hooks,
         Path::new("/newroot"),
         &params.init,
+        &mut loader,
         &logger,
     )?;
 
@@ -2786,13 +3294,21 @@ mod tests {
         stdfs::set_permissions(&hook2, stdfs::Permissions::from_mode(0o755)).unwrap();
 
         let logger = Logger::new(false);
+        let mut loader = ModuleLoader::from_dir(
+            PathBuf::from("/nonexistent"),
+            std::iter::empty::<String>(),
+            std::collections::HashSet::new(),
+            std::collections::HashMap::new(),
+            KernelBackend,
+        );
         run_pre_switch_root_hooks(
             &[
-                hook1.to_string_lossy().into_owned(),
-                hook2.to_string_lossy().into_owned(),
+                InitHook::Path(hook1.to_string_lossy().into_owned()),
+                InitHook::Path(hook2.to_string_lossy().into_owned()),
             ],
             &newroot,
             "/lib/systemd/systemd",
+            &mut loader,
             &logger,
         )
         .unwrap();
@@ -2809,9 +3325,10 @@ mod tests {
         stdfs::set_permissions(&fail_hook, stdfs::Permissions::from_mode(0o755)).unwrap();
         assert!(
             run_pre_switch_root_hooks(
-                &[fail_hook.to_string_lossy().into_owned()],
+                &[InitHook::Path(fail_hook.to_string_lossy().into_owned())],
                 &newroot,
                 "/sbin/init",
+                &mut loader,
                 &logger,
             )
             .is_err()
@@ -2820,13 +3337,155 @@ mod tests {
         let missing_hook = dir.join("does_not_exist.sh");
         assert!(
             run_pre_switch_root_hooks(
-                &[missing_hook.to_string_lossy().into_owned()],
+                &[InitHook::Path(missing_hook.to_string_lossy().into_owned())],
                 &newroot,
                 "/sbin/init",
+                &mut loader,
                 &logger,
             )
             .is_err()
         );
+
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmpfiles_hook_creates_dirs_files_uuids_symlinks_and_adjusts_modes() {
+        let dir =
+            std::env::temp_dir().join(format!("rooster_tmpfiles_test_{}", std::process::id()));
+        let _ = stdfs::remove_dir_all(&dir);
+        let newroot = dir.join("newroot");
+        stdfs::create_dir_all(newroot.join("var")).unwrap();
+        let uuid_src = dir.join("uuid");
+        stdfs::write(&uuid_src, "12345678-90ab-cdef-1234-567890abcdef\n").unwrap();
+
+        // Pre-create a non-empty file to verify f does not clobber existing contents.
+        stdfs::create_dir_all(newroot.join("var/existing")).unwrap();
+        stdfs::write(newroot.join("var/existing/keep"), "preserve-me\n").unwrap();
+        // Pre-create an empty file to verify f populates empty files.
+        stdfs::write(newroot.join("var/existing/empty"), "").unwrap();
+
+        let logger = Logger::new(false);
+        let cfg = TmpfilesHookConfig {
+            when_mounted: None,
+            entries: vec![
+                "d /var/lib/ssh 0700 - - -".to_string(),
+                "f /var/lib/iota/machine-id 0444 - - - %random_uuid_hex".to_string(),
+                "f /var/existing/keep 0644 - - - overwritten".to_string(),
+                "f /var/existing/empty 0640 - - - populated".to_string(),
+                "L /etc/mtab - - - - /proc/self/mounts".to_string(),
+                "z /var/existing/empty 0600 - - -".to_string(),
+            ],
+        };
+        run_tmpfiles_hook(&cfg, &newroot, &uuid_src, &logger).unwrap();
+
+        let ssh_mode = stdfs::metadata(newroot.join("var/lib/ssh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(ssh_mode, 0o700);
+
+        assert_eq!(
+            stdfs::read_to_string(newroot.join("var/lib/iota/machine-id")).unwrap(),
+            "1234567890abcdef1234567890abcdef\n"
+        );
+        let mid_mode = stdfs::metadata(newroot.join("var/lib/iota/machine-id"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mid_mode, 0o444);
+
+        assert_eq!(
+            stdfs::read_to_string(newroot.join("var/existing/keep")).unwrap(),
+            "preserve-me\n"
+        );
+        assert_eq!(
+            stdfs::read_to_string(newroot.join("var/existing/empty")).unwrap(),
+            "populated"
+        );
+        let empty_mode = stdfs::metadata(newroot.join("var/existing/empty"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(empty_mode, 0o600);
+
+        assert_eq!(
+            stdfs::read_link(newroot.join("etc/mtab")).unwrap(),
+            Path::new("/proc/self/mounts")
+        );
+
+        let _ = stdfs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exec_hook_handles_args_require_files_marker_and_ignore_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("rooster_exec_hook_test_{}", std::process::id()));
+        let _ = stdfs::remove_dir_all(&dir);
+        let newroot = dir.join("newroot");
+        stdfs::create_dir_all(newroot.join("etc")).unwrap();
+        let out_log = dir.join("exec.log");
+
+        let script = dir.join("run.sh");
+        stdfs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s:%s\\n' \"$1\" \"$2\" >> {}\n",
+                out_log.display()
+            ),
+        )
+        .unwrap();
+        stdfs::set_permissions(&script, stdfs::Permissions::from_mode(0o755)).unwrap();
+
+        let logger = Logger::new(false);
+
+        // Skips when require_files is missing.
+        let skipped_req = ExecHookConfig {
+            program: script.to_string_lossy().into_owned(),
+            args: vec!["a".to_string(), "b".to_string()],
+            require_files: vec!["/etc/missing".to_string()],
+            ..ExecHookConfig::default()
+        };
+        run_exec_hook(&skipped_req, &newroot, "/sbin/init", &logger).unwrap();
+        assert!(!out_log.exists());
+
+        // Runs once and creates marker_file; second invocation skips.
+        stdfs::write(newroot.join("etc/present"), "ok").unwrap();
+        let marked = ExecHookConfig {
+            program: script.to_string_lossy().into_owned(),
+            args: vec!["hello".to_string(), "world".to_string()],
+            require_files: vec!["/etc/present".to_string()],
+            marker_file: Some("/etc/.ran".to_string()),
+            ..ExecHookConfig::default()
+        };
+        run_exec_hook(&marked, &newroot, "/sbin/init", &logger).unwrap();
+        run_exec_hook(&marked, &newroot, "/sbin/init", &logger).unwrap();
+        assert_eq!(stdfs::read_to_string(&out_log).unwrap(), "hello:world\n");
+        assert!(newroot.join("etc/.ran").exists());
+
+        // Failure removes marker_file; ignore_errors allows continuing.
+        let fail_script = dir.join("fail.sh");
+        stdfs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+        stdfs::set_permissions(&fail_script, stdfs::Permissions::from_mode(0o755)).unwrap();
+
+        let fail_with_marker = ExecHookConfig {
+            program: fail_script.to_string_lossy().into_owned(),
+            marker_file: Some("/etc/.fail-marker".to_string()),
+            ignore_errors: false,
+            ..ExecHookConfig::default()
+        };
+        assert!(run_exec_hook(&fail_with_marker, &newroot, "/sbin/init", &logger).is_err());
+        assert!(!newroot.join("etc/.fail-marker").exists());
+
+        let fail_ignored = ExecHookConfig {
+            program: fail_script.to_string_lossy().into_owned(),
+            ignore_errors: true,
+            ..ExecHookConfig::default()
+        };
+        run_exec_hook(&fail_ignored, &newroot, "/sbin/init", &logger).unwrap();
 
         let _ = stdfs::remove_dir_all(&dir);
     }
