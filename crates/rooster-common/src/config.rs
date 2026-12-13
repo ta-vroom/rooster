@@ -69,6 +69,8 @@ pub struct NetworkConfig {
     pub gateway: Option<String>,
     #[serde(default = "default_network_timeout_secs")]
     pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub teardown: bool,
 }
 
 impl Default for NetworkConfig {
@@ -80,6 +82,7 @@ impl Default for NetworkConfig {
             static_ip: None,
             gateway: None,
             timeout_secs: default_network_timeout_secs(),
+            teardown: default_true(),
         }
     }
 }
@@ -643,6 +646,7 @@ mod tests {
         assert!(!cfg.network.enable);
         assert!(cfg.network.dhcp);
         assert_eq!(cfg.network.timeout_secs, 15);
+        assert!(cfg.network.teardown);
         assert!(!cfg.ssh.enable);
         assert_eq!(cfg.ssh.port, 22);
         assert!(cfg.ssh.authorized_keys.is_none());
@@ -766,6 +770,7 @@ mod tests {
                 static_ip: Some("10.0.2.15/24".to_string()),
                 gateway: Some("10.0.2.2".to_string()),
                 timeout_secs: 20,
+                teardown: false,
             },
             ssh: SshConfig {
                 enable: true,
@@ -779,6 +784,17 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn network_teardown_defaults_true_and_parses_false() {
+        let default_cfg: GeneratorConfig =
+            serde_json::from_str(r#"{"network":{"enable":true}}"#).unwrap();
+        assert!(default_cfg.network.teardown);
+
+        let keep_up_cfg: GeneratorConfig =
+            serde_json::from_str(r#"{"network":{"enable":true,"teardown":false}}"#).unwrap();
+        assert!(!keep_up_cfg.network.teardown);
     }
 
     #[test]

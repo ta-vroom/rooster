@@ -255,6 +255,10 @@ Presence of this section enables bundling **busybox** and dropping into a recove
 
   Timeout in seconds for link-up and DHCPv4 configuration.
 
+- **`teardown`** *= true*
+
+  Tear down the early-boot network interface (flush IPv4 and clear `IFF_UP`) before `switch_root`. Set to `false` to leave the interface up and configured for real-root network managers such as `systemd-networkd`.
+
 ### `[ssh]`
 
 - **`enable`** *= false*
@@ -350,6 +354,7 @@ dhcp = true
 # static_ip = "192.168.1.50/24"
 # gateway = "192.168.1.1"
 timeout_secs = 15
+teardown = true
 
 [ssh]
 enable = true

@@ -194,6 +194,9 @@ Optional static IPv4 default gateway.
 .TP
 \fBtimeout_secs\fR \fI= 15\fR
 Timeout in seconds for link-up and DHCPv4 configuration.
+.TP
+\fBteardown\fR \fI= true\fR
+Tear down the early-boot network interface (flush IPv4 and clear \fBIFF_UP\fR) before \fBswitch_root\fR. Set to \fBfalse\fR to leave the interface up and configured for real-root network managers such as \fBsystemd\-networkd\fR.
 .SS "[ssh]"
 .TP
 \fBenable\fR \fI= false\fR
@@ -274,6 +277,7 @@ dhcp = true
 # static_ip = "192.168.1.50/24"
 # gateway = "192.168.1.1"
 timeout_secs = 15
+teardown = true
 
 [ssh]
 enable = true
