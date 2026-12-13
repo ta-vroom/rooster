@@ -1,0 +1,399 @@
+.TH ROOSTER 1 "2026-12-13" "rooster 0.5.2" "User Commands"
+.SH NAME
+rooster \- fast, udev-less Linux initramfs generator and image utility
+.SH SYNOPSIS
+.B rooster build
+.B \-o
+.I PATH
+.RI [ OPTIONS ]
+.br
+.B rooster inspect
+.I IMAGE
+.RB [ \-\-list ]
+.br
+.B rooster cat
+.I IMAGE
+.I PATH
+.br
+.B rooster extract
+.I IMAGE
+.RB [ \-o
+.IR DIR ]
+.RB [ \-\-force ]
+.RB [ \-v ]
+.RI [ PATH ...]
+.SH DESCRIPTION
+.B rooster
+builds, inspects, reads, and unpacks compressed Linux initramfs images paired with the minimal PID 1
+.B rooster\-init
+binary.
+.PP
+When building an image,
+.B rooster
+detects the target kernel version, resolves module hard and soft dependencies, decompresses
+.IR .ko.gz ,
+.IR .ko.zst ,
+and
+.I .ko.xz
+kernel modules into uncompressed
+.I .ko
+files inside an SVR4 portable
+.I newc
+CPIO archive, optionally bundles firmware blobs, writes
+.I /etc/rooster.init.json
+with the compiled configuration, and compresses the resulting archive.
+.SH SUBCOMMANDS
+.SS build
+Build a compressed initramfs image.
+.TP
+.BR \-o ", " \-\-output " " \fIPATH\fR
+Output initramfs image path (required).
+.TP
+.BI \-\-kernel " VERSION"
+Target kernel version. Defaults to the currently running kernel
+.RB ( uname (2)
+release).
+.TP
+.BI \-\-modules\-dir " DIR"
+Override the kernel modules directory (defaults to
+.IR /usr/lib/modules/<kernel> ).
+.TP
+.BI \-\-init\-bin " PATH"
+Path to the
+.B rooster\-init
+binary to embed as
+.IR /init .
+Resolution order:
+.BR \-\-init\-bin ,
+then
+.I init_bin
+from the TOML configuration file, then a sibling
+.B rooster\-init
+next to the
+.B rooster
+executable, then
+.IR /usr/lib/rooster/rooster\-init ,
+and finally
+.B rooster\-init
+in
+.BR PATH .
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to a TOML configuration file (see
+.BR rooster.toml (5)).
+Command-line flags override or extend settings loaded from the configuration file.
+.TP
+.BI \-\-compression " ALGO"
+Archive compression algorithm:
+.BR zstd " (default),"
+.BR gzip ", or"
+.BR none .
+.TP
+.B \-\-universal
+Include all boot-relevant storage, filesystem, and input drivers rather than scanning only host-specific
+.I sysfs
+.I modalias
+entries and loaded modules.
+.TP
+.BI \-\-add\-module " MOD"
+Include an extra kernel module (repeatable). Prefix a module name with
+.B \-
+to exclude it.
+.TP
+.BI \-\-force\-load " MOD"
+Force-load a module unconditionally early during
+.B rooster\-init
+startup (repeatable).
+.TP
+.BI \-\-extra\-file " SPEC"
+Include an extra file in the archive (repeatable).
+.I SPEC
+may be
+.I <path>
+(preserving its path relative to root) or
+.IR <host_path>:<archive_path> .
+.TP
+.B \-\-debug
+Enable verbose debug logging inside
+.B rooster\-init
+to
+.I /dev/kmsg
+(with fallback to
+.IR stderr ).
+.TP
+.B \-\-enable\-network
+Include network drivers and enable early IPv4/DHCPv4 network bring-up.
+.TP
+.BI \-\-ssh\-authorized\-keys " SPEC"
+SSH
+.I authorized_keys
+source (repeatable; implies
+.B \-\-enable\-network
+and enables SSH unlock).
+.I SPEC
+may be a host file path,
+.IR initramfs:<path> ,
+or an external device path such as
+.I gpt\-auto:esp:/unlock/authorized_keys
+or
+.IR PARTLABEL=esp:/unlock/authorized_keys .
+.TP
+.BI \-\-ssh\-host\-key " PATH"
+Path to an OpenSSH private host key file for the initramfs SSH-2.0 unlock server.
+.B ecdsa\-sha2\-nistp384
+keys are recommended.
+.TP
+.BI \-\-ssh\-port " PORT"
+TCP listening port for the initramfs SSH unlock server (default
+.BR 22 ).
+.TP
+.B \-\-enable\-verity
+Include
+.I dm\-verity
+kernel modules and enable verified read-only rootfs support.
+.TP
+.BI \-\-verity\-root\-hash\-sig " SPEC"
+PKCS#7 root hash signature for
+.I dm\-verity\-sig
+(implies
+.BR \-\-enable\-verity ).
+.I SPEC
+may be a file path,
+.IR base64:<b64> ,
+or
+.IR key:<desc> .
+.TP
+.BI \-\-firmware\-dir " DIR"
+Override the host firmware directory (defaults to
+.I /lib/firmware
+and
+.IR /usr/lib/firmware ).
+.TP
+.BI \-\-add\-firmware " GLOB"
+Include extra firmware path or glob pattern relative to the firmware directory (repeatable). Prefix with
+.B \-
+to exclude matching firmware.
+.TP
+.B \-\-bundle\-firmware
+Automatically bundle firmware blobs referenced in included modules\(aq
+.I .modinfo
+sections.
+.TP
+.B \-\-no\-firmware
+Disable automatic firmware bundling from
+.I .modinfo
+(overrides
+.I bundle_firmware = true
+in config).
+.TP
+.B \-\-enable\-lvm
+Include LVM2 device-mapper modules and enable pure-Rust LVM2 volume assembly.
+.TP
+.B \-\-enable\-mdraid
+Include Linux software RAID
+.RB ( md )
+modules and enable
+.I mdraid
+assembly.
+.TP
+.B \-\-enable\-clevis
+Enable Clevis Tang (NBDE) automatic LUKS1/LUKS2 unlocking (implies
+.BR \-\-enable\-network ).
+.TP
+.B \-\-enable\-emergency\-shell
+Bundle
+.B busybox
+and drop into an emergency recovery shell on boot failure.
+.TP
+.BI \-\-busybox " PATH"
+Path to the
+.B busybox
+binary for the emergency shell (implies
+.BR \-\-enable\-emergency\-shell ).
+.TP
+.BI \-\-mount " SPEC"
+Add an extra filesystem mount after mounting the root filesystem (repeatable).
+Format:
+.IR <source>:<target>[:<fstype>[:<options>]] .
+.TP
+.BI \-\-pre\-switch\-root\-hook " SPEC"
+Add a hook to run after mounting
+.I /
+and configured extra mounts, right before
+.B switch_root
+(repeatable).
+.I SPEC
+may be
+.IR <host_path> ,
+.IR <host_path>:<archive_path> ,
+.IR initramfs:<path> ,
+or
+.IR builtin:<name>
+(such as
+.IR builtin:etc\-overlay ).
+See
+.BR rooster.toml (5)
+for structured hook definitions.
+.TP
+.BI \-\-override\-hook " NAME=SPEC"
+Replace a named pre-switch-root hook in place with a custom script/binary or another
+.I builtin:<name>
+specification (repeatable).
+.TP
+.BI \-\-disable\-hook " NAME"
+Remove a named pre-switch-root hook from the configuration (repeatable).
+.SS inspect
+Inspect an existing initramfs image, printing archive compression, file and uncompressed CPIO sizes, entry/module/firmware counts, embedded
+.B rooster\-init
+feature flags, and embedded
+.I /etc/rooster.init.json
+settings.
+.TP
+.B \-\-list
+Print every entry inside the CPIO archive with its mode, byte size, and archive path.
+.SS cat
+Print the raw contents of a file inside an initramfs image to standard output.
+.TP
+.I IMAGE
+Path to the initramfs image.
+.TP
+.I PATH
+File path inside the archive (for example
+.IR etc/rooster.init.json ).
+.SS extract
+Unpack an initramfs image into a directory.
+.TP
+.BR \-o ", " \-C ", " \-\-output " " \fIDIR\fR
+Destination directory to extract into (defaults to
+.IR . ).
+.TP
+.I PATH...
+Optional specific file or directory paths inside the archive to extract. Extracts the entire archive if omitted.
+.TP
+.B \-\-force
+Overwrite existing files in the destination directory.
+.TP
+.BR \-v ", " \-\-verbose
+Print each extracted entry path.
+.SH "ROOSTER-INIT FEATURES"
+By default,
+.B rooster\-init
+compiles with all optional subsystems enabled. Smaller or more restricted binaries can be built with Cargo using
+.B \-\-no\-default\-features
+and a subset of the following feature flags:
+.TP
+.B luks2
+LUKS1/LUKS2 and
+.I dm\-crypt
+volume unlocking (Argon2id/Argon2i/PBKDF2, AES-XTS, AES-CBC, keyfiles, detached headers).
+.TP
+.B argon2\-parallel
+Multi-threaded Argon2id/Argon2i key derivation (implies
+.BR luks2 ;
+enabled by default).
+.TP
+.B tpm2
+TPM2.0
+.RB ( systemd\-tpm2 )
+auto-unlock over
+.I /dev/tpmrm0
+(implies
+.BR luks2 ).
+.TP
+.B fido2
+FIDO2
+.RB ( systemd\-fido2 )
+CTAP2/CTAPHID
+.I hmac\-secret
+unlock over
+.I /dev/hidraw*
+(implies
+.BR luks2 ).
+.TP
+.B clevis
+Clevis Tang (NBDE) auto-unlock for LUKS1 (LUKSMeta) and LUKS2 tokens (implies
+.B net
+and
+.BR luks2 ).
+.TP
+.B net
+Early IPv4 / DHCPv4 network bring-up
+.RB ( ip= ;
+implied by
+.B ssh
+or
+.BR clevis ).
+.TP
+.B ssh
+Initramfs SSH-2.0 server for remote LUKS1/LUKS2 unlock (implies
+.BR net ).
+.TP
+.B verity
+.I dm\-verity
+verified read-only rootfs mounting.
+.TP
+.B lvm
+Pure-Rust LVM2 volume group and logical volume assembly via
+.IR /dev/mapper/control .
+.TP
+.B mdraid
+Pure-Rust Linux software RAID
+.RB ( md
+v1.x) array assembly.
+.PP
+Each
+.B rooster\-init
+binary embeds its compiled-in feature list. Inspect it on the host with
+.B rooster\-init \-\-features
+or inside an existing image with
+.BR "rooster inspect" .
+During
+.BR "rooster build" ,
+.B rooster
+verifies that the selected
+.I init_bin
+provides every feature required by the generator configuration.
+.SH EXAMPLES
+Build a host-only image for the running kernel:
+.PP
+.EX
+rooster build \\
+  \-\-output /boot/initramfs\-rooster.img \\
+  \-\-init\-bin /usr/lib/rooster/rooster\-init
+.EE
+.PP
+Build an image from a TOML configuration file:
+.PP
+.EX
+rooster build \-\-output /boot/initramfs\-rooster.img \-\-config /etc/rooster.toml
+.EE
+.PP
+Inspect an image and read its embedded init configuration:
+.PP
+.EX
+rooster inspect /boot/initramfs\-rooster.img \-\-list
+rooster cat /boot/initramfs\-rooster.img etc/rooster.init.json
+.EE
+.PP
+Extract specific paths from an image:
+.PP
+.EX
+rooster extract /boot/initramfs\-rooster.img \-o /tmp/unpacked etc/rooster.init.json usr/lib/modules
+.EE
+.SH FILES
+.TP
+.I /usr/lib/rooster/rooster\-init
+Default system fallback path for the
+.B rooster\-init
+binary.
+.TP
+.I etc/rooster.init.json
+Generated init configuration embedded inside the initramfs CPIO archive.
+.SH "EXIT STATUS"
+.B rooster
+exits
+.B 0
+on success and non-zero if an invalid argument, configuration error, or I/O error occurs.
+.SH "SEE ALSO"
+.BR rooster.toml (5),
+.BR rooster.cmdline (7)

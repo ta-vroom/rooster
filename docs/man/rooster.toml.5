@@ -1,0 +1,528 @@
+.TH ROOSTER.TOML 5 "2026-12-13" "rooster 0.5.2" "File Formats"
+.SH NAME
+rooster.toml \- configuration file for the rooster initramfs generator
+.SH SYNOPSIS
+.B rooster build \-o
+.I /boot/initramfs\-rooster.img
+.B \-c
+.I rooster.toml
+.SH DESCRIPTION
+.B rooster.toml
+is an optional TOML configuration file passed to
+.BR "rooster build \-\-config" .
+It controls archive compression, host-only vs.\& universal module selection, firmware bundling, early networking, SSH remote LUKS unlocking,
+.IR dm\-verity ,
+LVM2, software RAID, Clevis NBDE, emergency shell recovery, extra mounts, and pre\-\fBswitch_root\fR hooks.
+.PP
+Every field is optional and defaults to the value shown below.
+Command-line flags passed to
+.BR "rooster build"
+override scalar options or append to list options from the file.
+.SH "TOP-LEVEL OPTIONS"
+.TP
+.BI compression " = ""zstd"""
+CPIO archive compression algorithm:
+.BR """zstd""" ,
+.BR """gzip""" ,
+or
+.BR """none""" .
+.TP
+.BI universal " = false"
+When
+.BR true ,
+bundle all boot-relevant storage, filesystem, and input drivers instead of restricting to host-detected modules.
+.TP
+.BI init_bin " = ""/path/to/rooster\-init"""
+Optional path to the
+.B rooster\-init
+binary to embed as
+.IR /init .
+Overridden by
+.BR \-\-init\-bin .
+.TP
+.BI modules " = []"
+Array of additional module names to include.
+Prefix a module name with
+.B \-
+(for example
+.BR """\-nouveau""" )
+to exclude it.
+.TP
+.BI modules_force_load " = []"
+Array of module names loaded unconditionally early during
+.B rooster\-init
+startup.
+.TP
+.BI mount_timeout_secs " = 10"
+Timeout in seconds when waiting for root and configured block devices.
+.TP
+.BI extra_files " = []"
+Array of extra files to embed into the archive, each formatted as
+.I """<path>"""
+or
+.IR """<host_path>:<archive_path>""" .
+.TP
+.BI bundle_firmware " = false"
+When
+.BR true ,
+automatically bundle firmware blobs referenced in included modules\(aq
+.I .modinfo
+sections.
+.TP
+.BI firmware " = []"
+Array of firmware paths or glob patterns relative to the firmware directory (for example
+.IR """rtl_nic/rtl8168h\-2.fw""" ).
+Prefix an entry with
+.B \-
+(for example
+.IR """\-amdgpu/*""" )
+to exclude matching blobs.
+.TP
+.BI debug " = false"
+Enable verbose debug logging inside
+.B rooster\-init
+to
+.IR /dev/kmsg .
+.TP
+.BI override_hooks " = []"
+Array of hook overrides formatted as
+.IR """<name>=<hook_spec>""" ,
+replacing a matching named hook in
+.I pre_switch_root_hooks
+in place.
+.TP
+.BI disable_hooks " = []"
+Array of hook names to remove from
+.IR pre_switch_root_hooks .
+.SH "EXTRA MOUNTS ([[mounts]])"
+Each
+.B [[mounts]]
+table defines an additional filesystem mounted under
+.I /newroot
+after mounting the root filesystem and before running
+.IR pre_switch_root_hooks .
+.TP
+.B source
+Source device or pseudo-filesystem specification (for example a block device path,
+.IR UUID=... ,
+.IR PARTLABEL=... ,
+.IR gpt\-auto:var ,
+.IR tmpfs ,
+or a bind-mount source path).
+.TP
+.B target
+Mount point relative to the new root (for example
+.IR """/var""" ).
+.TP
+.B fstype
+Optional filesystem type override (for example
+.IR """xfs""" ).
+.TP
+.BI options " = []"
+Array of mount options (for example
+.IR "[""noatime""]" ).
+.TP
+.BI required " = true"
+When
+.BR true ,
+a failure to mount this entry aborts boot (or drops to the emergency shell if enabled).
+Set to
+.B false
+for optional mounts.
+.SH "PRE-SWITCH-ROOT HOOKS (pre_switch_root_hooks)"
+.I pre_switch_root_hooks
+runs in exact declared order after mounting
+.I /
+and all
+.B [[mounts]]
+entries, immediately before
+.BR switch_root .
+Entries may be string shorthands, inline tables
+.RB ( "{ ... }" )
+when mixing strings and structured actions in the same array, or
+.B [[pre_switch_root_hooks]]
+tables.
+.SS "Shorthand Hook Strings"
+.TP
+.I """/path/to/hook"""
+Copy a host executable into the initramfs and execute it before
+.BR switch_root .
+.TP
+.I """/host/path:usr/libexec/hook"""
+Copy a host executable to a specific archive path inside the initramfs and execute it.
+.TP
+.I """initramfs:/usr/libexec/hook"""
+Execute an existing binary already present inside the initramfs image.
+.TP
+.I """builtin:etc\-overlay"""
+Built-in shorthand that expands to a
+.IR tmpfs \-backed
+overlay mount on
+.I /etc
+with options
+.I mode=0755,size=64m
+and automatically bundles
+.IR overlay.ko .
+.SS "Structured Hook Actions"
+Every structured hook supports an optional
+.B name
+field used by
+.I override_hooks
+and
+.IR disable_hooks .
+When omitted, the default name is the action type
+.RB ( tmpfiles ,
+.BR mount ,
+or
+.BR exec )
+or the basename/built-in name of a shorthand string.
+.PP
+.B action = "tmpfiles"
+.RS
+Create directories, files, symlinks, or adjust permissions using
+.BR tmpfiles.d (5)\-style
+entries.
+.TP
+.B when_mounted
+Optional target path (for example
+.IR """/var""" );
+skip this hook if that path is not currently mounted under
+.IR /newroot .
+.TP
+.B entries
+Array of strings formatted as
+.IR "<type> <path> [mode] [uid] [gid] [age] [arg]" .
+Supported types are
+.B d
+(directory),
+.B f
+(non-clobbering file creation when missing or empty),
+.B L
+(symlink; requires non-empty
+.IR arg ),
+and
+.B z
+(adjust mode/ownership).
+UID and GID accept
+.BR \- ,
+.BR root ,
+or numeric IDs;
+.I age
+must be
+.B \-
+or omitted.
+File contents in
+.I arg
+expand
+.B %random_uuid_hex
+and
+.B %random_uuid
+tokens.
+.RE
+.PP
+.B action = "mount"
+.RS
+Mount a filesystem or bind mount under
+.IR /newroot .
+.TP
+.B what
+Source path, device, or filesystem identifier (for example
+.IR """overlay"""
+or
+.IR """/var/lib/iota/machine\-id""" ).
+.TP
+.B where
+Mount target path (for example
+.IR """/etc"""
+or
+.IR """/etc/machine\-id""" ).
+.TP
+.B type
+Optional filesystem type such as
+.BR """overlay""" ,
+.BR """bind""" ,
+or
+.BR """tmpfs""" .
+For
+.IR type = """overlay""" ,
+omitting
+.I upperdir=
+and
+.I workdir=
+from
+.I options
+automatically provisions a backing
+.I tmpfs
+using any
+.I size=
+and
+.I mode=
+from
+.I options
+(defaulting to
+.IR mode=0755,size=64m ).
+.TP
+.B options
+Comma-separated string or array of strings.
+.TP
+.B directory_mode
+Optional octal mode string for creating missing mount directories.
+.TP
+.B when_mounted
+Optional mount point required before running this hook.
+.TP
+.BI only_if_exists " = false"
+Skip the mount if the source path does not exist.
+.TP
+.BI only_if_nonempty " = false"
+Skip the mount if the source file or directory is missing or empty.
+.RE
+.PP
+.B action = "exec"
+.RS
+Execute a program inside the initramfs environment or chrooted inside
+.IR /newroot .
+.TP
+.B program
+Executable path.
+.TP
+.BI args " = []"
+Array of command-line arguments passed to
+.IR program .
+.TP
+.BI chroot " = false"
+When
+.BR true ,
+execute
+.I program
+inside
+.I /newroot
+without bundling the binary from the host.
+.TP
+.B when_mounted
+Optional mount point required before running this hook.
+.TP
+.BI require_files " = []"
+Array of paths that must exist before execution.
+.TP
+.BI skip_if_missing " = false"
+When
+.BR true ,
+skip the hook silently instead of failing if
+.I program
+or any path in
+.I require_files
+is missing.
+.TP
+.B marker_file
+Optional path created on success; if this marker already exists, the hook is skipped.
+.TP
+.BI ignore_errors " = false"
+When
+.BR true ,
+log non-zero exit status without aborting boot.
+.RE
+.SH "SUBSYSTEM SECTIONS"
+.SS "[lvm]"
+.TP
+.BI enable " = false"
+Bundle LVM2 device-mapper modules and enable pure-Rust LVM2 volume assembly.
+.SS "[mdraid]"
+.TP
+.BI enable " = false"
+Bundle Linux software RAID
+.RB ( md )
+modules and enable
+.I mdraid
+assembly.
+.SS "[clevis]"
+.TP
+.BI enable " = false"
+Enable Clevis Tang (NBDE) automatic LUKS1/LUKS2 unlocking over HTTP/1.1.
+.SS "[emergency_shell]"
+.TP
+.BI enable " = false"
+Bundle
+.B busybox
+and drop into a recovery shell on boot failure.
+.TP
+.B busybox
+Optional host path to the
+.B busybox
+binary.
+.SS "[network]"
+.TP
+.BI enable " = false"
+Include network drivers and bring up early IPv4 networking.
+.TP
+.BI dhcp " = true"
+Use DHCPv4 when
+.I static_ip
+is not set.
+.TP
+.B interface
+Optional network interface name (for example
+.IR """eth0""" ).
+.TP
+.B static_ip
+Optional static IPv4 CIDR address (for example
+.IR """192.168.1.50/24""" ).
+.TP
+.B gateway
+Optional static IPv4 default gateway.
+.TP
+.BI timeout_secs " = 15"
+Timeout in seconds for link-up and DHCPv4 configuration.
+.SS "[ssh]"
+.TP
+.BI enable " = false"
+Start the pure-Rust SSH-2.0 remote LUKS unlock server during boot.
+.TP
+.BI port " = 22"
+TCP listening port.
+.TP
+.B authorized_keys
+Primary
+.I authorized_keys
+source: host path,
+.IR initramfs:<path> ,
+or external device file such as
+.I """gpt\-auto:esp:/unlock/authorized_keys"""
+or
+.IR """PARTLABEL=esp:/unlock/authorized_keys""" .
+.TP
+.BI authorized_keys_files " = []"
+Additional
+.I authorized_keys
+sources.
+.TP
+.B host_key
+Path to an OpenSSH private host key file.
+.B ecdsa\-sha2\-nistp384
+keys
+.RB ( "ssh\-keygen \-t ecdsa \-b 384" )
+are recommended.
+.SS "[verity]"
+.TP
+.BI enable " = false"
+Include
+.I dm\-verity
+modules and enable verified read-only rootfs mounting.
+.TP
+.BI name " = ""root"""
+Device-mapper target name for the verified root device.
+.TP
+.B data_device
+Data block device specification (for example
+.IR """PARTLABEL=root""" ).
+.TP
+.B hash_device
+Hash tree block device specification (for example
+.IR """PARTLABEL=verity""" ).
+.TP
+.B root_hash
+Hexadecimal
+.I dm\-verity
+root digest.
+.TP
+.B root_hash_sig
+PKCS#7 root hash signature for
+.I dm\-verity\-sig
+(file path,
+.IR """base64:<b64>""" ,
+or
+.IR """key:<desc>""" ).
+.TP
+.B hash_offset
+Byte offset of the
+.I dm\-verity
+superblock/hash tree on
+.IR hash_device .
+.TP
+.BI options " = []"
+Array of
+.I dm\-verity
+options (for example
+.IR "[""ignore_corruption""]" ).
+.SH EXAMPLES
+Full configuration example:
+.PP
+.EX
+compression = "zstd"
+universal = false
+# init_bin = "/usr/local/lib/rooster/rooster\-init\-minimal"
+modules = ["nvme", "ext4", "\-nouveau"]
+modules_force_load = ["ahci"]
+mount_timeout_secs = 10
+extra_files = ["/etc/modprobe.d/custom.conf:etc/modprobe.d/custom.conf"]
+bundle_firmware = false
+firmware = ["rtl_nic/rtl8168h\-2.fw", "\-amdgpu/*"]
+debug = false
+
+[[mounts]]
+source = "gpt\-auto:var"
+target = "/var"
+fstype = "xfs"
+options = ["noatime"]
+required = true
+
+[lvm]
+enable = false
+
+[mdraid]
+enable = false
+
+[clevis]
+enable = false
+
+[emergency_shell]
+enable = false
+# busybox = "/usr/bin/busybox"
+
+[network]
+enable = true
+dhcp = true
+# interface = "eth0"
+# static_ip = "192.168.1.50/24"
+# gateway = "192.168.1.1"
+timeout_secs = 15
+
+[ssh]
+enable = true
+port = 22
+authorized_keys = "/root/.ssh/authorized_keys"
+host_key = "/etc/ssh/ssh_host_ecdsa_key"
+
+[verity]
+enable = true
+name = "root"
+# data_device = "PARTLABEL=root"
+# hash_device = "PARTLABEL=verity"
+# root_hash = "<hex>"
+# root_hash_sig = "/etc/rooster/root.p7s"
+# hash_offset = 0
+options = ["ignore_corruption"]
+.EE
+.PP
+Pre-\fBswitch_root\fR hooks mixing structured tables and built-in shorthands:
+.PP
+.EX
+pre_switch_root_hooks = [
+  { name = "var\-tmpfiles", action = "tmpfiles", when_mounted = "/var", entries = [
+    "d /var/lib/ssh 0700 \- \- \-",
+    "f /var/lib/iota/machine\-id 0444 \- \- \- %random_uuid_hex",
+  ] },
+  { name = "relabel\-var", action = "exec", chroot = true, when_mounted = "/var",
+    program = "/usr/sbin/setfiles",
+    args = ["\-m", "\-F", "/etc/selinux/targeted/contexts/files/file_contexts", "/var"],
+    require_files = ["/etc/selinux/targeted/contexts/files/file_contexts"],
+    skip_if_missing = true, marker_file = "/var/.selinux\-labeled" },
+  "builtin:etc\-overlay",
+  { name = "bind\-machine\-id", action = "mount",
+    what = "/var/lib/iota/machine\-id", where = "/etc/machine\-id",
+    type = "bind", options = "bind", when_mounted = "/var", only_if_nonempty = true },
+]
+.EE
+.SH "SEE ALSO"
+.BR rooster (1),
+.BR rooster.cmdline (7)

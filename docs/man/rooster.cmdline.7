@@ -1,0 +1,333 @@
+.TH ROOSTER.CMDLINE 7 "2026-12-13" "rooster 0.5.2" "Miscellaneous"
+.SH NAME
+rooster.cmdline \- kernel command-line parameters recognized by rooster-init
+.SH DESCRIPTION
+.B rooster\-init
+parses
+.I /proc/cmdline
+at boot to locate and unlock the root filesystem, configure early networking, verify
+.I dm\-verity
+images, assemble LVM2/MD RAID storage, mount extra filesystems, and control debugging or recovery behavior.
+.SH "ROOT FILESYSTEM AND BOOT"
+.TP
+.BI root= <spec>
+Root block device specification: device path
+.RI ( /dev/nvme0n1p2 ),
+.IR UUID=... ,
+.IR PARTUUID=... ,
+.IR LABEL=... ,
+.IR PARTLABEL=... ,
+.IR maj:min ,
+4-hex
+.IR MMmm ,
+or
+.I gpt\-auto
+(also used automatically when
+.B root=
+is omitted and GPT autodiscovery is enabled).
+.TP
+.BR rd.gpt.auto=0|1 ", " systemd.gpt_auto=0|1 ", " rooster.gpt_auto=0|1
+Enable (default
+.BR 1 )
+or disable
+.RB ( 0 )
+Discoverable Partitions Spec GPT autodiscovery
+.RI ( root ,
+.IR root\-verity ,
+and
+.I root\-verity\-sig
+partitions) when
+.B root=
+is omitted or
+.BR root=gpt\-auto .
+.TP
+.BI rootfstype= <fs>
+Override the probed root filesystem type (for example
+.IR ext4 ,
+.IR btrfs ,
+or
+.IR xfs ).
+.TP
+.BI rootflags= <opts>
+Comma-separated root filesystem mount flags or options.
+.TP
+.BR ro ", " rw
+Mount the root filesystem read-only (default) or read-write; the last flag on the command line wins.
+.TP
+.BI init= <path>
+Path to the real init executable inside the root filesystem (default
+.IR /sbin/init ).
+.TP
+.BI rootdelay= <secs>
+Sleep for
+.I secs
+seconds before probing for the root block device.
+.SH "HIBERNATION RESUME"
+.TP
+.BI resume= <spec>
+Hibernation resume swap or suspend device
+.RI ( UUID=... ,
+.IR PARTUUID=... ,
+.IR LABEL=... ,
+.IR PARTLABEL=... ,
+device path, or
+.IR maj:min ).
+.TP
+.BI resume_offset= <sectors>
+Physical swapfile offset in pages/sectors written to
+.IR /sys/power/resume_offset .
+.TP
+.B noresume
+Disable hibernation resume even when
+.B resume=
+is set.
+.SH "MODULES AND DEBUGGING"
+.TP
+.BR rooster.debug ", " rd.debug
+Enable verbose debug logging to
+.IR /dev/kmsg .
+.TP
+.BI module_blacklist= <a,b> "\fR, \fP" rd.driver.blacklist= <a,b>
+Comma-separated list of kernel modules not to load.
+.TP
+.IB <mod>.<param>= <val>
+Module parameters passed directly to
+.BR finit_module (2).
+.SH "LUKS1 / LUKS2 ENCRYPTION"
+.TP
+.BI rd.luks.name= <spec>=<name>
+Unlock a LUKS1 or LUKS2 device
+.RI ( <uuid> ,
+.IR UUID= ,
+.IR PARTUUID= ,
+.IR LABEL= ,
+.IR PARTLABEL= ,
+or path) as
+.IR /dev/mapper/<name> .
+.TP
+.BI rd.luks.uuid= <uuid>
+Unlock a LUKS1 or LUKS2 device by UUID as
+.IR /dev/mapper/luks\-<uuid> .
+.TP
+.BI rd.luks.options= [<uuid>=]<opts>
+Comma-separated LUKS1/LUKS2
+.I dm\-crypt
+options
+.RI ( discard / allow\-discards ,
+.IR no\-read\-workqueue ,
+.IR no\-write\-workqueue ,
+.IR header=<spec> ,
+.IR keyfile\-offset=<bytes> ,
+.IR keyfile\-size=<bytes> ).
+.TP
+.BI rd.luks.key= <path>[:<dev>[:<luksdev>]]
+Unlock a LUKS1/LUKS2 volume using a keyfile inside the initramfs or on an external filesystem
+.RI ( <dev> ).
+.TP
+.BI rd.luks.header= [<uuid>=]<spec>
+Detached LUKS1/LUKS2 header
+.RI ( <path> ,
+.IR rootfs:<path> ,
+.IR <path>:<dev> ,
+.IR <dev>:<fstype>:<path> ,
+or block device specification).
+.TP
+.BI cryptdevice= <spec>:<name>[:<opts>]
+Unlock a LUKS1/LUKS2 device as
+.I /dev/mapper/<name>
+with optional comma-separated
+.I dm\-crypt
+options.
+.TP
+.BI cryptkey= rootfs:<path> "\fR | \fP" <dev>:<fstype>:<path> "\fR | \fP" <dev>:<offset>:<size>
+Unlock a LUKS1/LUKS2 volume from an initramfs file, external filesystem file, or raw block-device slice.
+.TP
+.BI cryptheader= <spec>
+Detached LUKS1/LUKS2 header applied to configured mappings.
+.TP
+.B rd.luks.tpm2=0|1
+Enable (default
+.BR 1 )
+or disable
+.RB ( 0 )
+TPM2 auto-unlock for LUKS2
+.I systemd\-tpm2
+tokens.
+.TP
+.B rd.luks.fido2=0|1
+Enable (default
+.BR 1 )
+or disable
+.RB ( 0 )
+FIDO2 unlock for LUKS2
+.I systemd\-fido2
+tokens.
+.TP
+.B rd.luks.clevis=0|1
+Enable (default
+.BR 1 )
+or disable
+.RB ( 0 )
+Clevis Tang (NBDE) auto-unlock for LUKS1/LUKS2 bindings.
+.SH "EARLY NETWORKING AND SSH UNLOCK"
+.TP
+.BI ip= <spec>
+Early IPv4 network configuration (active when SSH or Clevis is enabled):
+.IR off / none ,
+.I dhcp
+.RI ( [<iface>:]dhcp ),
+.IR <ip>/<prefix> ,
+or
+.IR <client>:<server>:<gw>:<mask>:<host>:<dev>:<autoconf> .
+.TP
+.BR rd.ssh=0|1 ", " rooster.ssh=0|1
+Enable or disable the initramfs SSH-2.0 unlock server for LUKS1/LUKS2 roots
+.RI ( mlkem768x25519\-sha256 " / " ecdh\-sha2\-nistp384
+KEX,
+.I ecdsa\-sha2\-nistp384
+keys; deprecated 256-bit
+.IR ssh\-ed25519 ,
+.IR ecdsa\-sha2\-nistp256 ,
+and
+.I ecdh\-sha2\-nistp256
+emit warnings).
+.TP
+.BI rd.ssh.port= <port> "\fR, \fP" rooster.ssh.port= <port>
+Override the SSH unlock server TCP listening port (default
+.BR 22 ).
+.TP
+.BI rd.ssh.authorized_keys= <spec> "\fR, \fP" rooster.ssh.authorized_keys= <spec>
+Additional SSH
+.I authorized_keys
+source at boot (initramfs path or external device file such as
+.I gpt\-auto:esp:/unlock/authorized_keys
+or
+.IR PARTLABEL=esp:/unlock/authorized_keys ).
+.SH "DM-VERITY"
+.TP
+.BI roothash= <hex>
+.I dm\-verity
+root digest. Forces a read-only verified mount and automatically pairs with GPT
+.I root
+and
+.I root\-verity
+partitions when
+.I gpt_auto
+is enabled without implicitly attaching
+.IR root\-verity\-sig .
+.TP
+.BI systemd.verity_root_hash_sig= <spec> "\fR, \fP" verity.roothashsig= <spec> "\fR, \fP" rooster.verity.roothashsig= <spec>
+.I dm\-verity\-sig
+PKCS#7 root hash signature
+.RI ( base64:<b64> ,
+.IR key:<desc> ,
+or path inside initramfs).
+GPT
+.I root\-verity\-sig
+JSON
+.I {rootHash, signature}
+partitions are auto-discovered only for zero-cmdline GPT auto-discovery when
+.B roothash=
+is omitted, not implicitly attached on
+.B roothash=
+boots.
+.TP
+.BR systemd.verity=0|1 ", " rd.verity=0|1 ", " rooster.verity=0|1
+Enable or disable
+.I dm\-verity
+verification (including zero-cmdline GPT
+.I root\-verity
+and
+.I root\-verity\-sig
+autodiscovery).
+.TP
+.BI systemd.verity_root_data= <spec> "\fR, \fP" verity.datadev= <spec>
+.I dm\-verity
+data device specification (defaults to GPT
+.I root
+partition when
+.I gpt_auto
+is enabled).
+.TP
+.BI systemd.verity_root_hash= <spec> "\fR, \fP" verity.hashdev= <spec>
+.I dm\-verity
+hash tree device specification (defaults to GPT
+.I root\-verity
+sibling partition when
+.I gpt_auto
+is enabled).
+.TP
+.BI systemd.verity_root_options= <opts> "\fR, \fP" verity.options= <opts>
+Comma-separated
+.I dm\-verity
+options
+.RI ( ignore\-corruption ,
+.IR restart\-on\-corruption ,
+.IR panic\-on\-corruption ,
+.IR ignore\-zero\-blocks ,
+.IR check\-at\-most\-once ,
+.IR hash\-offset=<bytes> ,
+.IR root\-hash\-signature=<spec> ,
+.IR root\-hash\-sig\-key\-desc=<desc> ).
+.TP
+.BI verity.name= <name> "\fR, \fP" rooster.verity.name= <name>
+Device-mapper target name for
+.I dm\-verity
+(default
+.BR root ).
+.TP
+.BI verity.hashoffset= <bytes>
+Byte offset of the
+.I dm\-verity
+superblock and hash tree on the hash device.
+.SH "LVM2 AND MD RAID"
+.TP
+.B rd.lvm=0|1
+Enable (default
+.BR 1 )
+or disable
+.RB ( 0 )
+LVM2 assembly.
+.TP
+.BI rd.lvm.vg= <vg>
+Restrict LVM2 assembly to the specified volume group(s).
+.TP
+.BI rd.lvm.lv= <vg>/<lv>
+Restrict LVM2 assembly to the specified logical volume(s).
+.TP
+.B rd.md=0|1
+Enable (default
+.BR 1 )
+or disable
+.RB ( 0 )
+Linux software RAID
+.RB ( md )
+assembly.
+.TP
+.BI rd.md.uuid= <uuid>
+Restrict MD RAID assembly to the specified array UUID(s).
+.SH "EXTRA MOUNTS AND EMERGENCY SHELL"
+.TP
+.BI rooster.mount= <spec> "\fR, \fP" rd.mount= <spec>
+Mount an additional filesystem under
+.I /newroot
+after mounting root
+.RI ( <source>:<target>[:<fstype>[:<options>]] ).
+.I <source>
+supports block specs including
+.IR gpt\-auto:var ,
+pseudo-fs types such as
+.I tmpfs
+or
+.IR overlay ,
+and
+.I bind
+sources;
+.I nofail
+marks the mount optional.
+.TP
+.BR rd.shell ", " rd.shell=0|1 ", " rooster.shell ", " rooster.shell=0|1
+Enable or disable dropping into the bundled emergency recovery shell on boot failure.
+.SH "SEE ALSO"
+.BR rooster (1),
+.BR rooster.toml (5)
