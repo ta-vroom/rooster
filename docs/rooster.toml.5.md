@@ -203,29 +203,27 @@ Every structured hook supports an optional **name** field used by *override_hook
 
 ## SUBSYSTEM SECTIONS
 
-### `[lvm]`
+### `[features]`
 
-- **`enable`** *= false*
+- **`lvm`** *= false*
 
   Bundle LVM2 device-mapper modules and enable pure-Rust LVM2 volume assembly.
 
-### `[mdraid]`
-
-- **`enable`** *= false*
+- **`mdraid`** *= false*
 
   Bundle Linux software RAID (**md**) modules and enable *mdraid* assembly.
 
-### `[clevis]`
-
-- **`enable`** *= false*
+- **`clevis`** *= false*
 
   Enable Clevis Tang (NBDE) automatic LUKS1/LUKS2 unlocking over HTTP/1.1.
 
 ### `[emergency_shell]`
 
-- **`enable`** *= false*
+Presence of this section enables bundling **busybox** and dropping into a recovery shell on boot failure.
 
-  Bundle **busybox** and drop into a recovery shell on boot failure.
+- **`enable`** *= true*
+
+  Defaults to **true** when **`[emergency_shell]`** is present; set to **false** to disable without removing the section.
 
 - **`busybox`**
 
@@ -336,17 +334,13 @@ fstype = "xfs"
 options = ["noatime"]
 required = true
 
-[lvm]
-enable = false
+[features]
+lvm = false
+mdraid = false
+clevis = false
 
-[mdraid]
-enable = false
-
-[clevis]
-enable = false
-
-[emergency_shell]
-enable = false
+# [emergency_shell]
+# enable = false
 # busybox = "/usr/bin/busybox"
 
 [network]
