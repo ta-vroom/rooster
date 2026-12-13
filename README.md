@@ -104,6 +104,12 @@ Regenerate the man pages after editing `docs/*.md`:
 python3 scripts/gen-man.py
 ```
 
+Build and open the Rust API + embedded reference docs with `cargo doc`:
+
+```sh
+cargo doc --workspace --no-deps --open
+```
+
 View locally with `man`:
 
 ```sh
