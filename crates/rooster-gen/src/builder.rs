@@ -6,7 +6,10 @@ use crate::modules::{
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use rooster_common::cmdline::is_external_ssh_authorized_keys_spec;
-use rooster_common::config::{Compression, GeneratorConfig, InitConfig};
+use rooster_common::config::{
+    Compression, GeneratorConfig, HookActionSpec, InitConfig, InitHook, PreSwitchRootHookSpec,
+    StructuredHookSpec, expand_builtin_hook_shorthand, parse_octal_mode, parse_tmpfiles_entry,
+};
 use rooster_common::cpio::{
     CpioEntry, CpioWriter, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, visit_cpio_entries,
 };
@@ -598,6 +601,182 @@ fn write_modules_parallel<W: Write>(
     Ok(modinfo_fw_requests)
 }
 
+fn validate_newroot_hook_path(path: &str, field: &str) -> io::Result<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "pre_switch_root_hook {field} '{path}' must be an absolute path starting with '/'"
+            ),
+        ));
+    }
+    if trimmed.split('/').any(|comp| comp == "..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pre_switch_root_hook {field} '{path}' must not contain '..' components"),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_configured_hooks(config: &GeneratorConfig) -> io::Result<Vec<PreSwitchRootHookSpec>> {
+    let mut hooks = config.pre_switch_root_hooks.clone();
+
+    for spec in &config.override_hooks {
+        let Some((raw_name, raw_replacement)) = spec.split_once('=') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid override_hook '{spec}' (expected <name>=<hook_spec>)"),
+            ));
+        };
+        let name = raw_name.trim();
+        let replacement_raw = raw_replacement.trim();
+        if name.is_empty() || replacement_raw.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid override_hook '{spec}' (expected non-empty <name>=<hook_spec>)"),
+            ));
+        }
+
+        let matching_indices: Vec<usize> = hooks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| (h.effective_name().as_deref() == Some(name)).then_some(i))
+            .collect();
+        if matching_indices.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("override_hook '{name}' matched no configured pre_switch_root_hook"),
+            ));
+        }
+
+        let replacement = if let Some(builtin_name) = replacement_raw.strip_prefix("builtin:") {
+            let mut expanded = expand_builtin_hook_shorthand(builtin_name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            expanded.name = Some(name.to_string());
+            PreSwitchRootHookSpec::Structured(expanded)
+        } else {
+            PreSwitchRootHookSpec::Shorthand(replacement_raw.to_string())
+        };
+
+        for idx in matching_indices {
+            hooks[idx] = replacement.clone();
+        }
+    }
+
+    for raw_name in &config.disable_hooks {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "disable_hook name must not be empty",
+            ));
+        }
+        let before = hooks.len();
+        hooks.retain(|h| h.effective_name().as_deref() != Some(name));
+        if hooks.len() == before {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("disable_hook '{name}' matched no configured pre_switch_root_hook"),
+            ));
+        }
+    }
+
+    let mut expanded_hooks = Vec::with_capacity(hooks.len());
+    for hook in hooks {
+        match hook {
+            PreSwitchRootHookSpec::Shorthand(ref raw) => {
+                let trimmed = raw.trim();
+                if let Some(builtin_name) = trimmed.strip_prefix("builtin:") {
+                    let expanded = expand_builtin_hook_shorthand(builtin_name)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                    expanded_hooks.push(PreSwitchRootHookSpec::Structured(expanded));
+                } else {
+                    expanded_hooks.push(hook);
+                }
+            }
+            PreSwitchRootHookSpec::Structured(_) => expanded_hooks.push(hook),
+        }
+    }
+
+    Ok(expanded_hooks)
+}
+
+fn bundle_hook_executable<W: Write>(
+    writer: &mut CpioWriter<W>,
+    created_dirs: &mut HashSet<String>,
+    added_files: &mut HashSet<String>,
+    idx: usize,
+    hook_spec: &str,
+) -> io::Result<(String, usize)> {
+    let trimmed = hook_spec.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty pre_switch_root_hook path",
+        ));
+    }
+    if let Some(in_image) = trimmed.strip_prefix("initramfs:") {
+        let in_image = in_image.trim();
+        if in_image.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty initramfs: pre_switch_root_hook path",
+            ));
+        }
+        let normalized = if in_image.starts_with('/') {
+            in_image.to_string()
+        } else {
+            format!("/{in_image}")
+        };
+        return Ok((normalized, 0));
+    }
+
+    let (host_path, archive_path) = if let Some((src, dst)) = trimmed.split_once(':') {
+        let rel = dst.trim_start_matches('/');
+        if rel.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid pre_switch_root_hook archive path in '{hook_spec}'"),
+            ));
+        }
+        (Path::new(src), rel.to_string())
+    } else {
+        let host_path = Path::new(trimmed);
+        let basename = host_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid pre_switch_root_hook path '{hook_spec}'"),
+                )
+            })?;
+        let candidate = format!("usr/lib/rooster/hooks/{basename}");
+        let rel = if added_files.contains(&candidate) {
+            format!("usr/lib/rooster/hooks/{idx}-{basename}")
+        } else {
+            candidate
+        };
+        (host_path, rel)
+    };
+
+    let entries_added =
+        bundle_host_binary_with_libs(writer, created_dirs, added_files, host_path, &archive_path)
+            .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to bundle pre_switch_root_hook {}: {e}",
+                    host_path.display()
+                ),
+            )
+        })?;
+    Ok((format!("/{archive_path}"), entries_added))
+}
+
 pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     let modules_dir = match &opts.modules_dir {
         Some(dir) => dir.clone(),
@@ -644,6 +823,8 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             .iter()
             .any(|s| is_external_ssh_authorized_keys_spec(s));
 
+    let resolved_hook_specs = resolve_configured_hooks(&opts.config)?;
+
     let host = detect_host_info(!opts.config.universal);
     let mut configured_modules = opts.config.modules.clone();
     for m in &opts.config.mounts {
@@ -651,6 +832,17 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             && !fstype.is_empty()
         {
             configured_modules.push(fstype.clone());
+        }
+    }
+    for hook in &resolved_hook_specs {
+        if let PreSwitchRootHookSpec::Structured(spec) = hook
+            && let HookActionSpec::Mount(ref m) = spec.action
+            && let Some(ref fstype) = m.fs_type
+        {
+            let fs = fstype.trim();
+            if !fs.is_empty() && fs != "bind" {
+                configured_modules.push(fs.to_string());
+            }
         }
     }
     if needs_external_ssh_keys {
@@ -845,73 +1037,101 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             init_emergency_shell.busybox = Some("/bin/busybox".to_string());
         }
 
-        let mut resolved_hooks = Vec::with_capacity(opts.config.pre_switch_root_hooks.len());
-        for (idx, hook_spec) in opts.config.pre_switch_root_hooks.iter().enumerate() {
-            let trimmed = hook_spec.trim();
-            if let Some(in_image) = trimmed.strip_prefix("initramfs:") {
-                let in_image = in_image.trim();
-                if in_image.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "empty initramfs: pre_switch_root_hook path",
-                    ));
+        let mut resolved_hooks = Vec::with_capacity(resolved_hook_specs.len());
+        for (idx, hook_spec) in resolved_hook_specs.iter().enumerate() {
+            match hook_spec {
+                PreSwitchRootHookSpec::Shorthand(raw) => {
+                    let (resolved_path, added) = bundle_hook_executable(
+                        &mut writer,
+                        &mut created_dirs,
+                        &mut added_files,
+                        idx,
+                        raw,
+                    )?;
+                    entry_count += added;
+                    resolved_hooks.push(InitHook::Path(resolved_path));
                 }
-                let normalized = if in_image.starts_with('/') {
-                    in_image.to_string()
-                } else {
-                    format!("/{in_image}")
-                };
-                resolved_hooks.push(normalized);
-                continue;
+                PreSwitchRootHookSpec::Structured(spec) => {
+                    let resolved_spec = match &spec.action {
+                        HookActionSpec::Tmpfiles(cfg) => {
+                            if let Some(ref wm) = cfg.when_mounted {
+                                validate_newroot_hook_path(wm, "when_mounted")?;
+                            }
+                            for entry in &cfg.entries {
+                                parse_tmpfiles_entry(entry).map_err(|e| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        format!("invalid tmpfiles hook entry '{entry}': {e}"),
+                                    )
+                                })?;
+                            }
+                            spec.clone()
+                        }
+                        HookActionSpec::Mount(cfg) => {
+                            let mut next = cfg.clone();
+                            next.where_path = next.where_path.trim().to_string();
+                            validate_newroot_hook_path(&next.where_path, "where")?;
+                            if let Some(ref wm) = next.when_mounted {
+                                validate_newroot_hook_path(wm, "when_mounted")?;
+                            }
+                            if let Some(ref mode) = next.directory_mode {
+                                parse_octal_mode(mode).map_err(|e| {
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        format!("invalid mount hook directory_mode '{mode}': {e}"),
+                                    )
+                                })?;
+                            }
+                            next.what = next.what.trim().to_string();
+                            if next.what.is_empty() {
+                                if next.fs_type.as_deref().map(str::trim) == Some("overlay") {
+                                    next.what = "overlay".to_string();
+                                } else {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        "mount hook 'what' must not be empty",
+                                    ));
+                                }
+                            }
+                            StructuredHookSpec {
+                                name: spec.name.clone(),
+                                action: HookActionSpec::Mount(next),
+                            }
+                        }
+                        HookActionSpec::Exec(cfg) => {
+                            let mut next = cfg.clone();
+                            if let Some(ref wm) = next.when_mounted {
+                                validate_newroot_hook_path(wm, "when_mounted")?;
+                            }
+                            for req in &next.require_files {
+                                validate_newroot_hook_path(req, "require_files")?;
+                            }
+                            if let Some(ref marker) = next.marker_file {
+                                validate_newroot_hook_path(marker, "marker_file")?;
+                            }
+                            next.program = next.program.trim().to_string();
+                            if next.chroot {
+                                validate_newroot_hook_path(&next.program, "program")?;
+                            } else {
+                                let (resolved_program, added) = bundle_hook_executable(
+                                    &mut writer,
+                                    &mut created_dirs,
+                                    &mut added_files,
+                                    idx,
+                                    &next.program,
+                                )?;
+                                entry_count += added;
+                                next.program = resolved_program;
+                            }
+                            StructuredHookSpec {
+                                name: spec.name.clone(),
+                                action: HookActionSpec::Exec(next),
+                            }
+                        }
+                    };
+                    resolved_hooks.push(InitHook::Structured(resolved_spec));
+                }
             }
-
-            let (host_path, archive_path) = if let Some((src, dst)) = trimmed.split_once(':') {
-                let rel = dst.trim_start_matches('/');
-                if rel.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid pre_switch_root_hook archive path in '{hook_spec}'"),
-                    ));
-                }
-                (Path::new(src), rel.to_string())
-            } else {
-                let host_path = Path::new(trimmed);
-                let basename = host_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("invalid pre_switch_root_hook path '{hook_spec}'"),
-                        )
-                    })?;
-                let candidate = format!("usr/lib/rooster/hooks/{basename}");
-                let rel = if added_files.contains(&candidate) {
-                    format!("usr/lib/rooster/hooks/{idx}-{basename}")
-                } else {
-                    candidate
-                };
-                (host_path, rel)
-            };
-
-            entry_count += bundle_host_binary_with_libs(
-                &mut writer,
-                &mut created_dirs,
-                &mut added_files,
-                host_path,
-                &archive_path,
-            )
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "failed to bundle pre_switch_root_hook {}: {e}",
-                        host_path.display()
-                    ),
-                )
-            })?;
-            resolved_hooks.push(format!("/{archive_path}"));
         }
 
         let init_cfg = InitConfig {
@@ -2955,9 +3175,11 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
                     required: true,
                 }],
                 pre_switch_root_hooks: vec![
-                    hook_a.to_string_lossy().into_owned(),
-                    hook_b.to_string_lossy().into_owned(),
-                    "initramfs:/usr/local/bin/in-image-hook".to_string(),
+                    PreSwitchRootHookSpec::Shorthand(hook_a.to_string_lossy().into_owned()),
+                    PreSwitchRootHookSpec::Shorthand(hook_b.to_string_lossy().into_owned()),
+                    PreSwitchRootHookSpec::Shorthand(
+                        "initramfs:/usr/local/bin/in-image-hook".to_string(),
+                    ),
                 ],
                 ..GeneratorConfig::default()
             },
@@ -2996,10 +3218,201 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
         assert_eq!(
             init_cfg.pre_switch_root_hooks,
             vec![
-                "/usr/lib/rooster/hooks/mount-etc-overlay",
-                "/usr/lib/rooster/hooks/1-mount-etc-overlay",
-                "/usr/local/bin/in-image-hook",
+                InitHook::Path("/usr/lib/rooster/hooks/mount-etc-overlay".to_string()),
+                InitHook::Path("/usr/lib/rooster/hooks/1-mount-etc-overlay".to_string()),
+                InitHook::Path("/usr/local/bin/in-image-hook".to_string()),
             ]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_expands_builtin_hooks_supports_overrides_disables_and_validates() {
+        use rooster_common::config::{
+            ExecHookConfig, MountHookConfig, MountOptions, TmpfilesHookConfig,
+        };
+
+        let dir = make_temp_dir("builtin_hooks_override");
+        let mod_dir = dir.join("mods");
+        fs::create_dir_all(mod_dir.join("kernel/fs/overlayfs")).unwrap();
+        fs::write(
+            mod_dir.join("kernel/fs/overlayfs/overlay.ko"),
+            b"OVERLAY_KO_STUB",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("modules.dep"),
+            "kernel/fs/overlayfs/overlay.ko:\n",
+        )
+        .unwrap();
+        fs::write(mod_dir.join("modules.alias"), "").unwrap();
+        fs::write(mod_dir.join("modules.softdep"), "").unwrap();
+        fs::write(mod_dir.join("modules.builtin"), "").unwrap();
+
+        let init_bin = dir.join("rooster-init");
+        fs::write(&init_bin, b"MOCK_INIT_BINARY").unwrap();
+
+        let custom_hook = dir.join("custom-etc");
+        fs::write(&custom_hook, b"#!/bin/sh\necho custom\n").unwrap();
+
+        // 1. TOML config + builtin:etc-overlay auto-includes overlay.ko and serializes structured hooks.
+        let toml_raw = r#"
+compression = "none"
+pre_switch_root_hooks = [
+  "builtin:etc-overlay",
+  { name = "var-tmpfiles", action = "tmpfiles", when_mounted = "/var", entries = ["d /var/lib/ssh 0700 - - -", "f /var/lib/iota/machine-id 0444 - - - %random_uuid_hex"] },
+  { name = "relabel", action = "exec", chroot = true, program = "/usr/sbin/setfiles", args = ["-m", "/var"], marker_file = "/var/.selinux-labeled" },
+  { name = "bind-credstore", action = "mount", what = "/var/lib/credstore.encrypted", where = "/etc/credstore.encrypted", type = "bind", options = "bind", when_mounted = "/var" },
+]
+"#;
+        let toml_tables_only = r#"
+[[pre_switch_root_hooks]]
+name = "var-tmpfiles"
+action = "tmpfiles"
+when_mounted = "/var"
+entries = ["d /var/lib/ssh 0700 - - -"]
+
+[[pre_switch_root_hooks]]
+name = "etc-overlay"
+action = "mount"
+what = "overlay"
+where = "/etc"
+type = "overlay"
+options = "mode=0755,size=64m"
+"#;
+        let tables_cfg: GeneratorConfig = toml::from_str(toml_tables_only).unwrap();
+        assert_eq!(tables_cfg.pre_switch_root_hooks.len(), 2);
+        let toml_cfg: GeneratorConfig = toml::from_str(toml_raw).unwrap();
+        let out_builtin = dir.join("builtin.img");
+        build_image(&BuildOptions {
+            output: out_builtin.clone(),
+            init_bin: init_bin.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            config: toml_cfg.clone(),
+        })
+        .unwrap();
+
+        let report_builtin = inspect_image(&out_builtin).unwrap();
+        assert!(
+            report_builtin
+                .entries
+                .iter()
+                .any(|e| e.name == "usr/lib/modules/kernel/fs/overlayfs/overlay.ko"),
+            "builtin:etc-overlay should auto-bundle overlay.ko"
+        );
+        let init_cfg = report_builtin.init_config.unwrap();
+        assert_eq!(init_cfg.pre_switch_root_hooks.len(), 4);
+        assert_eq!(
+            init_cfg.pre_switch_root_hooks[0],
+            InitHook::Structured(StructuredHookSpec {
+                name: Some("etc-overlay".to_string()),
+                action: HookActionSpec::Mount(MountHookConfig {
+                    what: "overlay".to_string(),
+                    where_path: "/etc".to_string(),
+                    fs_type: Some("overlay".to_string()),
+                    options: Some(MountOptions::Single("mode=0755,size=64m".to_string())),
+                    ..MountHookConfig::default()
+                }),
+            })
+        );
+        assert_eq!(
+            init_cfg.pre_switch_root_hooks[2],
+            InitHook::Structured(StructuredHookSpec {
+                name: Some("relabel".to_string()),
+                action: HookActionSpec::Exec(ExecHookConfig {
+                    program: "/usr/sbin/setfiles".to_string(),
+                    args: vec!["-m".to_string(), "/var".to_string()],
+                    chroot: true,
+                    marker_file: Some("/var/.selinux-labeled".to_string()),
+                    ..ExecHookConfig::default()
+                }),
+            })
+        );
+
+        // 2. Override etc-overlay in place and disable relabel.
+        let mut overridden_cfg = toml_cfg.clone();
+        overridden_cfg.override_hooks = vec![format!("etc-overlay={}", custom_hook.display())];
+        overridden_cfg.disable_hooks = vec!["relabel".to_string()];
+
+        let out_override = dir.join("override.img");
+        build_image(&BuildOptions {
+            output: out_override.clone(),
+            init_bin: init_bin.clone(),
+            kernel: None,
+            modules_dir: Some(mod_dir.clone()),
+            firmware_dir: None,
+            config: overridden_cfg,
+        })
+        .unwrap();
+
+        let report_override = inspect_image(&out_override).unwrap();
+        let bundled_custom = report_override
+            .entries
+            .iter()
+            .find(|e| e.name == "usr/lib/rooster/hooks/custom-etc")
+            .expect("overridden script should be bundled");
+        assert_eq!(bundled_custom.data, b"#!/bin/sh\necho custom\n");
+        let override_init_cfg = report_override.init_config.unwrap();
+        assert_eq!(override_init_cfg.pre_switch_root_hooks.len(), 3);
+        assert_eq!(
+            override_init_cfg.pre_switch_root_hooks[0],
+            InitHook::Path("/usr/lib/rooster/hooks/custom-etc".to_string())
+        );
+
+        // 3. Unknown override/disable names fail build_image.
+        let mut bad_override = toml_cfg.clone();
+        bad_override.override_hooks = vec!["missing=/bin/true".to_string()];
+        assert!(
+            build_image(&BuildOptions {
+                output: dir.join("bad_override.img"),
+                init_bin: init_bin.clone(),
+                kernel: None,
+                modules_dir: Some(mod_dir.clone()),
+                firmware_dir: None,
+                config: bad_override,
+            })
+            .is_err()
+        );
+
+        let mut bad_disable = toml_cfg;
+        bad_disable.disable_hooks = vec!["missing".to_string()];
+        assert!(
+            build_image(&BuildOptions {
+                output: dir.join("bad_disable.img"),
+                init_bin: init_bin.clone(),
+                kernel: None,
+                modules_dir: Some(mod_dir.clone()),
+                firmware_dir: None,
+                config: bad_disable,
+            })
+            .is_err()
+        );
+
+        // 4. Invalid tmpfiles entry fails build_image.
+        let bad_tmpfiles_cfg = GeneratorConfig {
+            compression: Compression::None,
+            pre_switch_root_hooks: vec![PreSwitchRootHookSpec::Structured(StructuredHookSpec {
+                name: Some("bad-tmpfiles".to_string()),
+                action: HookActionSpec::Tmpfiles(TmpfilesHookConfig {
+                    when_mounted: None,
+                    entries: vec!["x /var/foo".to_string()],
+                }),
+            })],
+            ..GeneratorConfig::default()
+        };
+        assert!(
+            build_image(&BuildOptions {
+                output: dir.join("bad_tmpfiles.img"),
+                init_bin,
+                kernel: None,
+                modules_dir: Some(mod_dir),
+                firmware_dir: None,
+                config: bad_tmpfiles_cfg,
+            })
+            .is_err()
         );
 
         let _ = fs::remove_dir_all(&dir);

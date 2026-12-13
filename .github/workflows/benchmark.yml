@@ -117,6 +117,18 @@ jobs:
 
           (
             cd /tmp/booster
+            export GOPROXY="https://proxy.golang.org|direct"
+            for attempt in 1 2 3 4 5; do
+              if go mod download; then
+                break
+              fi
+              if [ "$attempt" -eq 5 ]; then
+                echo "go mod download failed after 5 attempts" >&2
+                exit 1
+              fi
+              echo "go mod download failed (attempt $attempt/5), retrying in $((attempt * 5))s..." >&2
+              sleep $((attempt * 5))
+            done
             go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/bench-bins/booster" ./generator
             CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/bench-bins/booster-init" ./init
           )
