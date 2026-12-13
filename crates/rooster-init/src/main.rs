@@ -293,7 +293,7 @@ fn assemble_storage(
         #[cfg(feature = "mdraid")]
         {
             let should_md = force_scan
-                || config.mdraid.enable
+                || config.features.mdraid
                 || !params.md_uuids.is_empty()
                 || cache.saw_md_member
                 || matches!(spec, Some(RootSpec::Path(p)) if p.starts_with("/dev/md"));
@@ -307,7 +307,7 @@ fn assemble_storage(
         #[cfg(feature = "lvm")]
         {
             let should_lvm = force_scan
-                || config.lvm.enable
+                || config.features.lvm
                 || !params.lvm_vgs.is_empty()
                 || !params.lvm_lvs.is_empty()
                 || cache.saw_lvm_member
@@ -2772,15 +2772,17 @@ fn run() -> io::Result<()> {
     }
 
     #[cfg(not(feature = "clevis"))]
-    if has_luks_mappings && params.luks_clevis && config.clevis.enable {
+    if has_luks_mappings && params.luks_clevis && config.features.clevis {
         logger.warn(
             "Clevis auto-unlock configured, but rooster-init was built without the 'clevis' feature",
         );
     }
 
     #[cfg(feature = "net")]
-    let clevis_wants_net =
-        cfg!(feature = "clevis") && has_luks_mappings && params.luks_clevis && config.clevis.enable;
+    let clevis_wants_net = cfg!(feature = "clevis")
+        && has_luks_mappings
+        && params.luks_clevis
+        && config.features.clevis;
     #[cfg(all(feature = "net", feature = "ssh"))]
     let net_cfg =
         resolve_effective_network(&params, &config, ssh_cfg.is_some() || clevis_wants_net);

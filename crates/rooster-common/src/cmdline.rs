@@ -1,3 +1,5 @@
+#![doc = include_str!(concat!(env!("OUT_DIR"), "/rooster.cmdline.7.md"))]
+
 use crate::config::MountConfig;
 use crate::kmod::normalize_mod_name;
 use std::collections::{HashMap, HashSet};

@@ -7,7 +7,7 @@ use crate::builder::{
     BuildOptions, ExtractOptions, build_image, extract_image, inspect_image, read_image_file,
 };
 use clap::{Parser, Subcommand};
-use rooster_common::config::{Compression, GeneratorConfig};
+use rooster_common::config::{Compression, EmergencyShellConfig, GeneratorConfig};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -271,21 +271,27 @@ fn main() {
                 gen_cfg.bundle_firmware = false;
             }
             if enable_lvm {
-                gen_cfg.lvm.enable = true;
+                gen_cfg.features.lvm = true;
             }
             if enable_mdraid {
-                gen_cfg.mdraid.enable = true;
+                gen_cfg.features.mdraid = true;
             }
             if enable_clevis {
-                gen_cfg.clevis.enable = true;
+                gen_cfg.features.clevis = true;
                 gen_cfg.network.enable = true;
             }
             if enable_emergency_shell {
-                gen_cfg.emergency_shell.enable = true;
+                gen_cfg
+                    .emergency_shell
+                    .get_or_insert_with(EmergencyShellConfig::default)
+                    .enable = true;
             }
             if let Some(bb_path) = busybox {
-                gen_cfg.emergency_shell.enable = true;
-                gen_cfg.emergency_shell.busybox = Some(bb_path.to_string_lossy().into_owned());
+                let es = gen_cfg
+                    .emergency_shell
+                    .get_or_insert_with(EmergencyShellConfig::default);
+                es.enable = true;
+                es.busybox = Some(bb_path.to_string_lossy().into_owned());
             }
             gen_cfg.modules.extend(add_modules);
             gen_cfg.modules_force_load.extend(force_load);
@@ -407,20 +413,17 @@ fn main() {
                             );
                         }
                     }
-                    if cfg.lvm.enable || cfg.mdraid.enable {
+                    if cfg.features.lvm || cfg.features.mdraid {
                         println!(
                             "storage: lvm={}, mdraid={}",
-                            cfg.lvm.enable, cfg.mdraid.enable
+                            cfg.features.lvm, cfg.features.mdraid
                         );
                     }
-                    if cfg.clevis.enable {
+                    if cfg.features.clevis {
                         println!("clevis: enable=true");
                     }
-                    if cfg.emergency_shell.enable {
-                        println!(
-                            "emergency shell: enable=true, busybox={:?}",
-                            cfg.emergency_shell.busybox
-                        );
+                    if let Some(es) = cfg.emergency_shell.as_ref().filter(|e| e.enable) {
+                        println!("emergency shell: enable=true, busybox={:?}", es.busybox);
                     }
                     if !cfg.mounts.is_empty() {
                         println!("mounts: {}", cfg.mounts.len());
