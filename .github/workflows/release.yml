@@ -112,10 +112,11 @@ jobs:
       - name: Package release tarball
         run: |
           stage="rooster-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "$stage"
+          mkdir -p "$stage/man"
           cp "target/${{ matrix.target }}/release/rooster" "$stage/"
           cp "target/${{ matrix.target }}/release/rooster-init" "$stage/"
           cp README.md "$stage/"
+          cp docs/man/* "$stage/man/"
           tar -czf "${stage}.tar.gz" "$stage"
 
       - name: Upload release artifact
