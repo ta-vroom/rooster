@@ -38,6 +38,26 @@ const BOOT_PREFIXES: &[&str] = &[
     "kernel/lib/crc",
 ];
 
+const BOOT_EXCLUDED_PREFIXES: &[&str] = &[
+    "kernel/drivers/scsi/qla2xxx/",
+    "kernel/drivers/scsi/lpfc/",
+    "kernel/drivers/scsi/bfa/",
+    "kernel/drivers/scsi/fcoe/",
+    "kernel/drivers/scsi/bnx2fc/",
+    "kernel/drivers/scsi/bnx2i/",
+    "kernel/drivers/scsi/qedi/",
+    "kernel/drivers/scsi/qedf/",
+    "kernel/drivers/scsi/cxgbi/",
+    "kernel/drivers/scsi/be2iscsi/",
+    "kernel/drivers/scsi/elx/",
+    "kernel/drivers/scsi/csiostor/",
+    "kernel/drivers/block/rbd",
+    "kernel/drivers/block/drbd/",
+    "kernel/drivers/block/nbd",
+    "kernel/drivers/block/zram/",
+    "kernel/drivers/block/floppy",
+];
+
 const NET_PREFIXES: &[&str] = &[
     "kernel/drivers/net/virtio_net",
     "kernel/drivers/net/ethernet/",
@@ -65,6 +85,12 @@ pub struct ModuleSelection {
 }
 
 fn is_boot_relevant_path(path: &str, include_network: bool) -> bool {
+    if BOOT_EXCLUDED_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+    {
+        return false;
+    }
     BOOT_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
         || (include_network && NET_PREFIXES.iter().any(|prefix| path.starts_with(prefix)))
 }
@@ -184,7 +210,23 @@ pub fn select_modules(
 
     for spec in configured_modules {
         if let Some(ex) = spec.strip_prefix('-') {
-            excluded.insert(normalize_mod_name(ex));
+            if ex.contains(['/', '*', '?', '[']) {
+                let ex_norm = ex.trim_start_matches('/');
+                for (mod_name, entry) in &deps_map {
+                    let full = entry.path.as_str();
+                    let without_kernel = full.strip_prefix("kernel/").unwrap_or(full);
+                    let matched = if ex_norm.ends_with('/') {
+                        full.starts_with(ex_norm) || without_kernel.starts_with(ex_norm)
+                    } else {
+                        glob_match(ex_norm, full) || glob_match(ex_norm, without_kernel)
+                    };
+                    if matched {
+                        excluded.insert(mod_name.clone());
+                    }
+                }
+            } else {
+                excluded.insert(normalize_mod_name(ex));
+            }
         } else {
             seeds.insert(normalize_mod_name(spec));
         }
@@ -495,6 +537,96 @@ mod tests {
         let mut ctx = DecompressCtx::new().unwrap();
         let decoded = read_decompressed_file(&xz_path, &mut ctx).unwrap();
         assert_eq!(decoded, payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_modules_trims_enterprise_bloat_and_supports_path_glob_exclusions() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rooster_mod_filter_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("modules.dep"),
+            "\
+kernel/drivers/nvme/host/nvme.ko:
+kernel/drivers/scsi/scsi_mod.ko:
+kernel/drivers/scsi/qla2xxx/qla2xxx.ko: kernel/drivers/scsi/scsi_mod.ko
+kernel/drivers/scsi/lpfc/lpfc.ko: kernel/drivers/scsi/scsi_mod.ko
+kernel/drivers/block/rbd.ko:
+kernel/drivers/block/nbd.ko:
+kernel/drivers/block/floppy.ko:
+kernel/drivers/net/virtio_net.ko:
+kernel/drivers/net/ethernet/intel/igb/igb.ko:
+kernel/drivers/net/ethernet/mellanox/mlx5/core/mlx5_core.ko:
+kernel/drivers/net/phy/libphy.ko:
+",
+        )
+        .unwrap();
+        fs::write(dir.join("modules.alias"), "").unwrap();
+        fs::write(dir.join("modules.softdep"), "").unwrap();
+        fs::write(dir.join("modules.builtin"), "").unwrap();
+
+        let host = HostInfo::default();
+        let sel = select_modules(
+            &dir,
+            true,
+            true,
+            false,
+            false,
+            false,
+            &[
+                "-drivers/net/ethernet/*".to_string(),
+                "-kernel/drivers/net/phy/".to_string(),
+            ],
+            &[],
+            &host,
+        )
+        .unwrap();
+
+        let selected: Vec<&str> = sel
+            .modules
+            .iter()
+            .map(|m| m.dst_rel_path.as_str())
+            .collect();
+        assert!(selected.contains(&"kernel/drivers/nvme/host/nvme.ko"));
+        assert!(selected.contains(&"kernel/drivers/scsi/scsi_mod.ko"));
+        assert!(selected.contains(&"kernel/drivers/net/virtio_net.ko"));
+        assert!(!selected.iter().any(|p| p.contains("qla2xxx")));
+        assert!(!selected.iter().any(|p| p.contains("lpfc")));
+        assert!(!selected.iter().any(|p| p.contains("rbd")));
+        assert!(!selected.iter().any(|p| p.contains("nbd")));
+        assert!(!selected.iter().any(|p| p.contains("floppy")));
+        assert!(!selected.iter().any(|p| p.contains("igb")));
+        assert!(!selected.iter().any(|p| p.contains("mlx5_core")));
+        assert!(!selected.iter().any(|p| p.contains("libphy")));
+
+        // Explicitly configured module still overrides BOOT_EXCLUDED_PREFIXES.
+        let sel_explicit = select_modules(
+            &dir,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &["rbd".to_string()],
+            &[],
+            &host,
+        )
+        .unwrap();
+        assert!(
+            sel_explicit
+                .modules
+                .iter()
+                .any(|m| m.dst_rel_path.ends_with("rbd.ko"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

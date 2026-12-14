@@ -46,6 +46,9 @@ enum Commands {
         /// Compression algorithm (none, gzip, zstd)
         #[arg(long)]
         compression: Option<Compression>,
+        /// Compression level (1-19 for zstd, 0-9 for gzip)
+        #[arg(long)]
+        compression_level: Option<u32>,
         /// Include all boot-relevant storage/fs/input drivers rather than host-only
         #[arg(long)]
         universal: bool,
@@ -184,6 +187,7 @@ fn main() {
             init_bin,
             config,
             compression,
+            compression_level,
             universal,
             add_modules,
             force_load,
@@ -230,6 +234,9 @@ fn main() {
 
             if let Some(comp) = compression {
                 gen_cfg.compression = comp;
+            }
+            if let Some(level) = compression_level {
+                gen_cfg.compression_level = Some(level);
             }
             if universal {
                 gen_cfg.universal = true;

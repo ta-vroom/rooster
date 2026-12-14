@@ -566,6 +566,8 @@ impl Default for InitConfig {
 #[serde(default)]
 pub struct GeneratorConfig {
     pub compression: Compression,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression_level: Option<u32>,
     pub universal: bool,
     pub init_bin: Option<String>,
     pub modules: Vec<String>,
@@ -601,6 +603,7 @@ impl Default for GeneratorConfig {
     fn default() -> Self {
         Self {
             compression: Compression::Zstd,
+            compression_level: None,
             universal: false,
             init_bin: None,
             modules: Vec::new(),
@@ -634,6 +637,21 @@ mod tests {
             assert_eq!(Compression::from_str(&s).unwrap(), c);
         }
         assert!(Compression::from_str("lz4").is_err());
+    }
+
+    #[test]
+    fn generator_config_compression_level_roundtrip() {
+        let cfg = GeneratorConfig {
+            compression: Compression::Zstd,
+            compression_level: Some(15),
+            ..GeneratorConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: GeneratorConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.compression_level, Some(15));
+
+        let default_json = serde_json::to_string(&GeneratorConfig::default()).unwrap();
+        assert!(!default_json.contains("compression_level"));
     }
 
     #[test]

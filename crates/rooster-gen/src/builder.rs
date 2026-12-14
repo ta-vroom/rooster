@@ -430,16 +430,26 @@ enum CompressedSink {
 }
 
 impl CompressedSink {
-    fn new(out_file: File, compression: Compression, zstd_workers: u32) -> io::Result<Self> {
+    fn new(
+        out_file: File,
+        compression: Compression,
+        compression_level: Option<u32>,
+        zstd_workers: u32,
+    ) -> io::Result<Self> {
         let buffered = BufWriter::with_capacity(256 * 1024, out_file);
         match compression {
             Compression::None => Ok(Self::None(buffered)),
-            Compression::Gzip => Ok(Self::Gzip(GzEncoder::new(
-                buffered,
-                flate2::Compression::default(),
-            ))),
+            Compression::Gzip => {
+                let level = compression_level.map_or_else(flate2::Compression::default, |l| {
+                    flate2::Compression::new(l.min(9))
+                });
+                Ok(Self::Gzip(GzEncoder::new(buffered, level)))
+            }
             Compression::Zstd => {
-                let mut enc = zstd::stream::Encoder::new(buffered, 3)?;
+                // Clamp at 19 so zstd never picks ultra levels (20-22) whose windowLog > 27 can
+                // break Linux kernel initramfs decompression.
+                let level = compression_level.unwrap_or(3).clamp(1, 19) as i32;
+                let mut enc = zstd::stream::Encoder::new(buffered, level)?;
                 if zstd_workers > 1 {
                     let _ = enc.multithread(zstd_workers);
                 }
@@ -884,7 +894,12 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
     };
 
     let out_file = File::create(&opts.output)?;
-    let sink = CompressedSink::new(out_file, opts.config.compression, zstd_workers)?;
+    let sink = CompressedSink::new(
+        out_file,
+        opts.config.compression,
+        opts.config.compression_level,
+        zstd_workers,
+    )?;
 
     let mut entry_count = 0usize;
     let mut firmware_count = 0usize;
@@ -1929,8 +1944,15 @@ kernel/drivers/nvme/host/nvme.ko.zst:
         let extra_src = dir.join("hello.txt");
         fs::write(&extra_src, b"hello extra").unwrap();
 
-        for comp in [Compression::None, Compression::Gzip, Compression::Zstd] {
-            let out = dir.join(format!("initrd.{comp}.img"));
+        for (comp, comp_level) in [
+            (Compression::None, None),
+            (Compression::Gzip, None),
+            (Compression::Gzip, Some(9)),
+            (Compression::Zstd, None),
+            (Compression::Zstd, Some(19)),
+        ] {
+            let level_tag = comp_level.map_or_else(|| "default".to_string(), |l| l.to_string());
+            let out = dir.join(format!("initrd.{comp}.{level_tag}.img"));
             let opts = BuildOptions {
                 output: out.clone(),
                 init_bin: init_bin.clone(),
@@ -1939,6 +1961,7 @@ kernel/drivers/nvme/host/nvme.ko.zst:
                 firmware_dir: None,
                 config: GeneratorConfig {
                     compression: comp,
+                    compression_level: comp_level,
                     universal: true,
                     init_bin: None,
                     modules: vec![],

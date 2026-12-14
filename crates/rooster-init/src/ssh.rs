@@ -938,7 +938,7 @@ impl SshTransport {
         }
     }
 
-    fn send_packet(&mut self, payload: &[u8]) -> io::Result<()> {
+    fn encode_packet(&mut self, payload: &[u8], wire: &mut Vec<u8>) {
         let seq = self.seq_out;
         self.seq_out = self.seq_out.wrapping_add(1);
 
@@ -968,25 +968,40 @@ impl SshTransport {
         let len_bytes = pkt_len.to_be_bytes();
         let mac_len = if self.send_crypto.is_some() { 32 } else { 0 };
 
-        let mut wire = Vec::with_capacity(4 + pkt_len as usize + mac_len);
+        let start = wire.len();
+        wire.reserve(4 + pkt_len as usize + mac_len);
         wire.extend_from_slice(&len_bytes);
         wire.push(pad_len as u8);
         wire.extend_from_slice(payload);
-        // Zero padding is fine when encrypted; random/deterministic non-sensitive padding
-        wire.resize(4 + pkt_len as usize, 0);
+        // Zero padding is fine when encrypted; deterministic non-sensitive padding.
+        wire.resize(start + 4 + pkt_len as usize, 0);
 
         if let Some(crypto) = &mut self.send_crypto {
+            let pkt_slice = &mut wire[start..];
             let mac_tag = if crypto.etm {
-                crypto.cipher.apply_keystream(&mut wire[4..]);
-                crypto.compute_mac(seq, &[&wire[..4], &wire[4..]])
+                crypto.cipher.apply_keystream(&mut pkt_slice[4..]);
+                crypto.compute_mac(seq, &[&pkt_slice[..4], &pkt_slice[4..]])
             } else {
-                let tag = crypto.compute_mac(seq, &[&wire[..4], &wire[4..]]);
-                crypto.cipher.apply_keystream(&mut wire);
+                let tag = crypto.compute_mac(seq, &[&pkt_slice[..4], &pkt_slice[4..]]);
+                crypto.cipher.apply_keystream(pkt_slice);
                 tag
             };
             wire.extend_from_slice(&mac_tag);
         }
+    }
 
+    fn send_packet(&mut self, payload: &[u8]) -> io::Result<()> {
+        let mut wire = Vec::with_capacity(payload.len() + 64);
+        self.encode_packet(payload, &mut wire);
+        self.stream.write_all(&wire)
+    }
+
+    fn send_packets(&mut self, payloads: &[&[u8]]) -> io::Result<()> {
+        let cap: usize = payloads.iter().map(|p| p.len() + 64).sum();
+        let mut wire = Vec::with_capacity(cap);
+        for payload in payloads {
+            self.encode_packet(payload, &mut wire);
+        }
         self.stream.write_all(&wire)
     }
 }
@@ -1524,12 +1539,10 @@ struct SessionSecurityInfo {
 fn perform_kex_and_auth(
     transport: &mut SshTransport,
     client_banner: &str,
+    server_kexinit: &[u8],
     host_key: &HostKey,
     authorized_keys: &[AuthorizedKey],
 ) -> io::Result<SessionSecurityInfo> {
-    let server_kexinit = build_server_kexinit(host_key.algorithm_name())?;
-    transport.send_packet(&server_kexinit)?;
-
     let client_kexinit = transport.read_next_packet_blocking()?;
     let kex_sel = parse_client_kexinit(&client_kexinit, host_key.algorithm_name())?;
     if kex_sel.discard_guessed_kex {
@@ -1629,7 +1642,7 @@ fn perform_kex_and_auth(
     write_ssh_string(&mut hash_input, client_banner.as_bytes());
     write_ssh_string(&mut hash_input, SERVER_BANNER.as_bytes());
     write_ssh_string(&mut hash_input, &client_kexinit);
-    write_ssh_string(&mut hash_input, &server_kexinit);
+    write_ssh_string(&mut hash_input, server_kexinit);
     write_ssh_string(&mut hash_input, host_key.public_key_blob());
     write_ssh_string(&mut hash_input, q_c);
     write_ssh_string(&mut hash_input, &q_s);
@@ -1649,9 +1662,7 @@ fn perform_kex_and_auth(
     write_ssh_string(&mut reply, host_key.public_key_blob());
     write_ssh_string(&mut reply, &q_s);
     write_ssh_string(&mut reply, &host_sig);
-    transport.send_packet(&reply)?;
-
-    transport.send_packet(&[SSH_MSG_NEWKEYS])?;
+    transport.send_packets(&[&reply, &[SSH_MSG_NEWKEYS]])?;
     let newkeys = transport.read_next_packet_blocking()?;
     if newkeys.first().copied() != Some(SSH_MSG_NEWKEYS) {
         return Err(io::Error::new(
@@ -1882,7 +1893,7 @@ fn close_channel_cleanly(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_ssh_client(
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: SocketAddr,
     authorized_keys: &[AuthorizedKey],
     host_key: &HostKey,
@@ -1897,13 +1908,23 @@ fn handle_ssh_client(
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
 
     let t_kex = logger.timer_start();
-    let banner_wire = format!("{SERVER_BANNER}\r\n");
-    stream.write_all(banner_wire.as_bytes())?;
-    stream.flush()?;
-
-    let client_banner = read_banner(&mut stream)?;
+    let server_kexinit = build_server_kexinit(host_key.algorithm_name())?;
     let mut transport = SshTransport::new(stream);
-    let sec_info = perform_kex_and_auth(&mut transport, &client_banner, host_key, authorized_keys)?;
+    let mut init_wire = Vec::with_capacity(SERVER_BANNER.len() + 2 + server_kexinit.len() + 32);
+    init_wire.extend_from_slice(SERVER_BANNER.as_bytes());
+    init_wire.extend_from_slice(b"\r\n");
+    transport.encode_packet(&server_kexinit, &mut init_wire);
+    transport.stream.write_all(&init_wire)?;
+    transport.stream.flush()?;
+
+    let client_banner = read_banner(&mut transport.stream)?;
+    let sec_info = perform_kex_and_auth(
+        &mut transport,
+        &client_banner,
+        &server_kexinit,
+        host_key,
+        authorized_keys,
+    )?;
     logger.log_timing("ssh.client_kex_and_auth", t_kex);
     logger.info(&format!("authenticated SSH unlock client from {peer}"));
     if sec_info.kex == KexKind::EcdhNistP256 {

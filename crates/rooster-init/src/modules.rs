@@ -31,6 +31,7 @@ impl ModuleBackend for KernelBackend {
 type AliasEntry = (Range<usize>, usize, Range<usize>);
 type AliasRangeVec = Vec<AliasEntry>;
 
+#[derive(Clone)]
 struct PrefixBucket {
     sub_len: usize,
     by_sub: HashMap<String, AliasRangeVec>,
@@ -692,6 +693,32 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
             });
         }
         self.worker_tx.insert(tx)
+    }
+
+    #[cfg_attr(not(all(feature = "net", feature = "ssh")), allow(dead_code))]
+    pub fn clone_shared(&mut self) -> Self {
+        self.ensure_builtins_loaded();
+        self.ensure_deps_loaded();
+        self.ensure_aliases_loaded();
+        Self {
+            modules_dir: self.modules_dir.clone(),
+            deps_loaded: true,
+            deps: Arc::clone(&self.deps),
+            softdeps: Arc::clone(&self.softdeps),
+            aliases_loaded: true,
+            alias_source: self.alias_source.clone(),
+            aliases_by_prefix: self.aliases_by_prefix.clone(),
+            wildcard_aliases: self.wildcard_aliases.clone(),
+            seen_modaliases: HashSet::new(),
+            builtins_loaded: true,
+            raw_builtins: Vec::new(),
+            builtins: Arc::clone(&self.builtins),
+            blacklist: self.blacklist.clone(),
+            module_params: self.module_params.clone(),
+            coord: Arc::clone(&self.coord),
+            worker_tx: None,
+            backend: self.backend.clone(),
+        }
     }
 
     pub fn preload_module_async(&mut self, name: &str, logger: Option<&Logger>) {

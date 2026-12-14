@@ -6,6 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use pbkdf2::pbkdf2_hmac;
 use serde::Deserialize;
+use sha2::block_api::compress256;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -612,6 +613,137 @@ fn pbkdf2_hmac_sha1(pass: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     }
 }
 
+const SHA256_INIT: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+fn sha256_finalize_with_prefix(mut state: [u32; 8], data: &[u8], prefix_bytes: u64) -> [u32; 8] {
+    let (chunks, rem) = data.as_chunks::<64>();
+    compress256(&mut state, chunks);
+    let mut block = [0u8; 64];
+    block[..rem.len()].copy_from_slice(rem);
+    block[rem.len()] = 0x80;
+    let total_bits = (prefix_bytes + data.len() as u64) * 8;
+    if rem.len() >= 56 {
+        compress256(&mut state, std::slice::from_ref(&block));
+        block.fill(0);
+    }
+    block[56..64].copy_from_slice(&total_bits.to_be_bytes());
+    compress256(&mut state, std::slice::from_ref(&block));
+    block.zeroize();
+    state
+}
+
+fn pbkdf2_hmac_sha256_fast(pass: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
+    const LEN_BITS_96: [u8; 8] = 768u64.to_be_bytes();
+
+    let mut k_block = Zeroizing::new([0u8; 64]);
+    if pass.len() > 64 {
+        let digest = Sha256::digest(pass);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..pass.len()].copy_from_slice(pass);
+    }
+
+    let mut pad = Zeroizing::new([0u8; 64]);
+    for (dst, &b) in pad.iter_mut().zip(k_block.iter()) {
+        *dst = b ^ 0x36;
+    }
+    let mut ipad = SHA256_INIT;
+    compress256(&mut ipad, std::slice::from_ref(&*pad));
+
+    for (dst, &b) in pad.iter_mut().zip(k_block.iter()) {
+        *dst = b ^ 0x5c;
+    }
+    let mut opad = SHA256_INIT;
+    compress256(&mut opad, std::slice::from_ref(&*pad));
+
+    let mut inner_block = [0u8; 64];
+    inner_block[32] = 0x80;
+    inner_block[56..64].copy_from_slice(&LEN_BITS_96);
+
+    let mut outer_block = [0u8; 64];
+    outer_block[32] = 0x80;
+    outer_block[56..64].copy_from_slice(&LEN_BITS_96);
+
+    let mut salt_buf = Zeroizing::new(Vec::with_capacity(salt.len() + 4));
+    let mut block_idx = 1u32;
+    let mut offset = 0usize;
+
+    while offset < out.len() {
+        salt_buf.clear();
+        salt_buf.extend_from_slice(salt);
+        salt_buf.extend_from_slice(&block_idx.to_be_bytes());
+
+        let mut inner_h = sha256_finalize_with_prefix(ipad, &salt_buf, 64);
+        for (dst, &w) in outer_block[..32]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(inner_h.iter())
+        {
+            *dst = w.to_be_bytes();
+        }
+        let mut u = opad;
+        compress256(&mut u, std::slice::from_ref(&outer_block));
+        let mut t = u;
+
+        for _ in 1..iterations {
+            for (dst, &w) in inner_block[..32]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(u.iter())
+            {
+                *dst = w.to_be_bytes();
+            }
+            inner_h = ipad;
+            compress256(&mut inner_h, std::slice::from_ref(&inner_block));
+
+            for (dst, &w) in outer_block[..32]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(inner_h.iter())
+            {
+                *dst = w.to_be_bytes();
+            }
+            u = opad;
+            compress256(&mut u, std::slice::from_ref(&outer_block));
+
+            for (dst, &src) in t.iter_mut().zip(u.iter()) {
+                *dst ^= src;
+            }
+        }
+
+        let mut chunk_bytes = [0u8; 32];
+        for (dst, &w) in chunk_bytes.as_chunks_mut::<4>().0.iter_mut().zip(t.iter()) {
+            *dst = w.to_be_bytes();
+        }
+        let take = (out.len() - offset).min(32);
+        out[offset..offset + take].copy_from_slice(&chunk_bytes[..take]);
+        chunk_bytes.zeroize();
+        u.zeroize();
+        t.zeroize();
+        inner_h.zeroize();
+
+        offset += take;
+        block_idx = block_idx.wrapping_add(1);
+    }
+
+    ipad.zeroize();
+    opad.zeroize();
+    inner_block.zeroize();
+    outer_block.zeroize();
+}
+
 fn compute_hash(alg: &str, data: &[u8]) -> io::Result<Vec<u8>> {
     match alg {
         "sha1" => Ok(sha1_digest(data).to_vec()),
@@ -643,7 +775,7 @@ fn derive_pbkdf2(
             Ok(())
         }
         "sha256" => {
-            pbkdf2_hmac::<Sha256>(pass, salt, iterations, out);
+            pbkdf2_hmac_sha256_fast(pass, salt, iterations, out);
             Ok(())
         }
         "sha512" => {
@@ -961,11 +1093,133 @@ pub fn parse_luksmeta_clevis_tokens<R: Read + Seek>(
     Ok(out)
 }
 
-pub(crate) struct Argon2Scratch(Vec<Argon2Block>);
+const ARGON2_HUGEPAGE_SIZE: usize = 2 * 1024 * 1024;
+const ARGON2_FALLBACK_PAGE_SIZE: usize = 4096;
+
+pub(crate) struct Argon2Scratch {
+    ptr: *mut Argon2Block,
+    cap_blocks: usize,
+    mapped_bytes: usize,
+    touched_blocks: usize,
+    dirty_blocks: usize,
+}
+
+// SAFETY: Argon2Scratch uniquely owns its private anonymous mmap region.
+unsafe impl Send for Argon2Scratch {}
+
+fn round_up_page(bytes: usize) -> io::Result<usize> {
+    let page_size = ARGON2_FALLBACK_PAGE_SIZE;
+    let rem = bytes % page_size;
+    if rem == 0 {
+        Ok(bytes)
+    } else {
+        bytes
+            .checked_add(page_size - rem)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "argon2 scratch overflow"))
+    }
+}
+
+fn mmap_argon2_blocks(block_count: usize) -> io::Result<(*mut Argon2Block, usize)> {
+    let byte_len = block_count
+        .checked_mul(std::mem::size_of::<Argon2Block>())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "argon2 size overflow"))?;
+    let mapped_bytes = round_up_page(byte_len)?;
+
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+
+    if mapped_bytes >= ARGON2_HUGEPAGE_SIZE {
+        let total = mapped_bytes
+            .checked_add(ARGON2_HUGEPAGE_SIZE)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "argon2 mmap overflow"))?;
+        // SAFETY: Anonymous private mapping with null hint and fd -1.
+        let raw = unsafe { libc::mmap(std::ptr::null_mut(), total, prot, flags, -1, 0) };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let offset = (raw as usize) & (ARGON2_HUGEPAGE_SIZE - 1);
+        let prefix_len = if offset == 0 {
+            0
+        } else {
+            ARGON2_HUGEPAGE_SIZE - offset
+        };
+        // SAFETY: `aligned` stays within `[raw, raw + total)` since `prefix_len < ARGON2_HUGEPAGE_SIZE`.
+        let aligned = unsafe { raw.cast::<u8>().add(prefix_len) };
+        if prefix_len > 0 {
+            // SAFETY: Unmapping the page-aligned prefix ahead of `aligned`.
+            unsafe {
+                libc::munmap(raw, prefix_len);
+            }
+        }
+        let suffix_len = ARGON2_HUGEPAGE_SIZE - prefix_len;
+        if suffix_len > 0 {
+            // SAFETY: Unmapping the page-aligned suffix after `aligned + mapped_bytes`.
+            unsafe {
+                libc::munmap(aligned.add(mapped_bytes).cast(), suffix_len);
+            }
+        }
+        // SAFETY: Advisory MADV_HUGEPAGE on valid 2 MiB-aligned owned mapping; failures fall back to 4 KiB pages.
+        unsafe {
+            libc::madvise(aligned.cast(), mapped_bytes, libc::MADV_HUGEPAGE);
+        }
+        Ok((aligned.cast::<Argon2Block>(), mapped_bytes))
+    } else {
+        // SAFETY: Anonymous private mapping with null hint and fd -1.
+        let raw = unsafe { libc::mmap(std::ptr::null_mut(), mapped_bytes, prot, flags, -1, 0) };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((raw.cast::<Argon2Block>(), mapped_bytes))
+    }
+}
 
 impl Argon2Scratch {
     pub(crate) fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            ptr: std::ptr::null_mut(),
+            cap_blocks: 0,
+            mapped_bytes: 0,
+            touched_blocks: 0,
+            dirty_blocks: 0,
+        }
+    }
+
+    fn release_mapping(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        let wipe_blocks = self.dirty_blocks.min(self.cap_blocks);
+        if wipe_blocks > 0 {
+            let wipe_bytes = wipe_blocks * std::mem::size_of::<Argon2Block>();
+            // SAFETY: `self.ptr` points to `self.mapped_bytes >= wipe_bytes` readable/writable bytes.
+            unsafe {
+                std::ptr::write_bytes(self.ptr.cast::<u8>(), 0, wipe_bytes);
+            }
+            std::hint::black_box(self.ptr);
+        }
+        // SAFETY: `self.ptr` was returned by `mmap_argon2_blocks` with `self.mapped_bytes` size.
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.mapped_bytes);
+        }
+        self.ptr = std::ptr::null_mut();
+        self.cap_blocks = 0;
+        self.mapped_bytes = 0;
+        self.touched_blocks = 0;
+        self.dirty_blocks = 0;
+    }
+
+    fn ensure_capacity(&mut self, block_count: usize) -> io::Result<()> {
+        if block_count == 0 || self.cap_blocks >= block_count {
+            return Ok(());
+        }
+        self.release_mapping();
+        let (ptr, mapped_bytes) = mmap_argon2_blocks(block_count)?;
+        self.ptr = ptr;
+        self.cap_blocks = block_count;
+        self.mapped_bytes = mapped_bytes;
+        self.touched_blocks = 0;
+        self.dirty_blocks = 0;
+        Ok(())
     }
 
     pub(crate) fn ensure_blocks_cancellable(
@@ -973,23 +1227,51 @@ impl Argon2Scratch {
         block_count: usize,
         is_cancelled: impl Fn() -> bool,
     ) -> bool {
-        if self.0.len() >= block_count {
+        if block_count == 0 || self.touched_blocks >= block_count {
             return true;
         }
-        self.0.reserve(block_count - self.0.len());
+        if is_cancelled() {
+            return false;
+        }
+        if self.ensure_capacity(block_count).is_err() {
+            return false;
+        }
+
         const CHUNK_BLOCKS: usize = 65536;
-        while self.0.len() < block_count {
+        // 4 Argon2 blocks == 4096 bytes == 1 base page; touching one word per page pre-faults THP or 4K pages.
+        const PAGE_BLOCK_STRIDE: usize = 4;
+        while self.touched_blocks < block_count {
             if is_cancelled() {
                 return false;
             }
-            let next_len = (self.0.len() + CHUNK_BLOCKS).min(block_count);
-            self.0.resize(next_len, Argon2Block::new());
+            let next_len = (self.touched_blocks + CHUNK_BLOCKS).min(block_count);
+            let mut idx = self.touched_blocks;
+            while idx < next_len {
+                // SAFETY: `idx < block_count <= self.cap_blocks`, `Argon2Block` is 1024-byte sized and >= 8-byte aligned.
+                unsafe {
+                    let word_ptr = self.ptr.add(idx).cast::<u64>();
+                    std::ptr::write_volatile(word_ptr, 0);
+                }
+                idx += PAGE_BLOCK_STRIDE;
+            }
+            self.touched_blocks = next_len;
         }
         true
     }
 
+    pub(crate) fn as_mut_slice(&mut self, block_count: usize) -> io::Result<&mut [Argon2Block]> {
+        if block_count == 0 {
+            return Ok(&mut []);
+        }
+        self.ensure_capacity(block_count)?;
+        self.dirty_blocks = self.dirty_blocks.max(block_count);
+        self.touched_blocks = self.touched_blocks.max(block_count);
+        // SAFETY: `self.ptr` owns a valid exclusive mapping of at least `block_count` `Argon2Block`s.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, block_count) })
+    }
+
     pub(crate) fn drop_async(self) -> Option<std::thread::JoinHandle<()>> {
-        if self.0.is_empty() {
+        if self.ptr.is_null() {
             return None;
         }
         std::thread::Builder::new().spawn(move || drop(self)).ok()
@@ -998,8 +1280,7 @@ impl Argon2Scratch {
 
 impl Drop for Argon2Scratch {
     fn drop(&mut self) {
-        self.0.fill(Argon2Block::new());
-        std::hint::black_box(self.0.as_ptr());
+        self.release_mapping();
     }
 }
 
@@ -1036,26 +1317,40 @@ fn derive_kdf_key(
             })?;
             let block_count = params.block_count();
             let t_alloc = logger.and_then(Logger::timer_start);
-            if argon2_mem.0.len() < block_count {
-                argon2_mem.0.resize(block_count, Argon2Block::new());
-            }
+            let mem_slice = argon2_mem.as_mut_slice(block_count)?;
             if let Some(l) = logger {
                 l.log_timing("luks2.argon2_alloc", t_alloc);
             }
-            let argon = Argon2::new(alg, Version::V0x13, params);
             let t_compute = logger.and_then(Logger::timer_start);
-            let res = argon.hash_password_into_with_memory(
-                passphrase,
-                &salt,
-                &mut out,
-                &mut argon2_mem.0[..block_count],
-            );
+            #[cfg(target_arch = "x86_64")]
+            let res = if crate::argon2_simd::is_available() {
+                crate::argon2_simd::hash_password_into_with_memory(
+                    alg, &params, passphrase, &salt, &mut out, mem_slice,
+                )
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
+                })
+            } else {
+                let argon = Argon2::new(alg, Version::V0x13, params);
+                argon
+                    .hash_password_into_with_memory(passphrase, &salt, &mut out, mem_slice)
+                    .map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
+                    })
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = {
+                let argon = Argon2::new(alg, Version::V0x13, params);
+                argon
+                    .hash_password_into_with_memory(passphrase, &salt, &mut out, mem_slice)
+                    .map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
+                    })
+            };
             if let Some(l) = logger {
                 l.log_timing("luks2.argon2_compute", t_compute);
             }
-            res.map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
-            })?;
+            res?;
         }
         "pbkdf2" => {
             let hash = kdf.hash.as_deref().unwrap_or("sha256");
@@ -2545,6 +2840,34 @@ mod tests {
     }
 
     #[test]
+    fn pbkdf2_hmac_sha256_fast_matches_reference() {
+        for (pass, salt, iters, len) in [
+            (b"password".as_slice(), b"salt".as_slice(), 1u32, 32usize),
+            (b"password".as_slice(), b"salt".as_slice(), 2, 32),
+            (b"password".as_slice(), b"salt".as_slice(), 1000, 32),
+            (
+                &[b'k'; 64],
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                5,
+                20,
+            ),
+            (&[b'x'; 80], b"saltSALTsaltSALTsalt", 7, 64),
+        ] {
+            let mut actual = vec![0u8; len];
+            let mut expected = vec![0u8; len];
+            pbkdf2_hmac_sha256_fast(pass, salt, iters, &mut actual);
+            pbkdf2_hmac::<Sha256>(pass, salt, iters, &mut expected);
+            assert_eq!(
+                actual,
+                expected,
+                "pbkdf2-sha256 mismatch pass_len={} salt_len={} iters={iters} len={len}",
+                pass.len(),
+                salt.len()
+            );
+        }
+    }
+
+    #[test]
     fn ordered_luks2_keyslots_prefers_non_token_slots_first() {
         let json = r#"{
             "keyslots": {
@@ -2582,10 +2905,18 @@ mod tests {
     fn argon2_scratch_prealloc_cancel_and_async_drop() {
         let mut scratch = Argon2Scratch::new();
         assert!(!scratch.ensure_blocks_cancellable(200_000, || true));
-        assert!(scratch.0.is_empty());
+        assert!(scratch.ptr.is_null());
 
         assert!(scratch.ensure_blocks_cancellable(64, || false));
-        assert_eq!(scratch.0.len(), 64);
+        assert_eq!(scratch.cap_blocks, 64);
+        assert_eq!(scratch.touched_blocks, 64);
+        assert_eq!(scratch.as_mut_slice(64).unwrap().len(), 64);
+
+        // Exercise the >= 2 MiB hugepage alignment path as well (3072 blocks = 3 MiB).
+        assert!(scratch.ensure_blocks_cancellable(3072, || false));
+        assert_eq!(scratch.cap_blocks, 3072);
+        assert_eq!((scratch.ptr as usize) & (ARGON2_HUGEPAGE_SIZE - 1), 0);
+        assert_eq!(scratch.as_mut_slice(3072).unwrap().len(), 3072);
 
         let handle = scratch.drop_async().expect("non-empty scratch spawns wipe");
         handle.join().unwrap();

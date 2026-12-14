@@ -1,3 +1,5 @@
+#[cfg(all(feature = "luks2", target_arch = "x86_64"))]
+mod argon2_simd;
 mod blkid;
 #[cfg(feature = "clevis")]
 mod clevis;
@@ -1530,26 +1532,33 @@ fn read_from_device_file(
     let mut mounted = false;
     let mut last_err = None;
     for fs_cand in candidates {
-        if fs_cand == "vfat" {
-            for nls in ["nls_cp437", "nls_iso8859_1", "nls_ascii", "nls_utf8"] {
+        let mut res = syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None);
+        if matches!(&res, Err(e) if e.raw_os_error() == Some(libc::ENODEV)) {
+            let _ = loader.load_module(fs_cand, Some(logger));
+            loader.load_by_modalias(&format!("fs-{fs_cand}"), Some(logger));
+            if fs_cand == "vfat" {
+                for nls in ["nls_cp437", "nls_iso8859_1"] {
+                    let _ = loader.load_module(nls, Some(logger));
+                }
+            }
+            res = syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None);
+        }
+        if fs_cand == "vfat" && matches!(&res, Err(e) if e.raw_os_error() == Some(libc::EINVAL)) {
+            for nls in ["nls_cp437", "nls_iso8859_1"] {
                 let _ = loader.load_module(nls, Some(logger));
             }
+            res = syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None);
+            if matches!(&res, Err(e) if e.raw_os_error() == Some(libc::EINVAL)) {
+                for nls in ["nls_ascii", "nls_utf8"] {
+                    let _ = loader.load_module(nls, Some(logger));
+                }
+                res = syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None);
+            }
         }
-        match syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None) {
+        match res {
             Ok(()) => {
                 mounted = true;
                 break;
-            }
-            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
-                let _ = loader.load_module(fs_cand, Some(logger));
-                loader.load_by_modalias(&format!("fs-{fs_cand}"), Some(logger));
-                match syscall::mount(Some(&dev_str), &mnt_str, Some(fs_cand), flags, None) {
-                    Ok(()) => {
-                        mounted = true;
-                        break;
-                    }
-                    Err(e2) => last_err = Some(e2),
-                }
             }
             Err(e) => last_err = Some(e),
         }
@@ -2028,6 +2037,28 @@ fn resolve_effective_network(
     Some(IpConfig::Dhcp {
         interface: config.network.interface.clone(),
     })
+}
+
+#[cfg(feature = "net")]
+fn bring_up_network_logged(
+    ip_cfg: &IpConfig,
+    net_timeout_secs: u64,
+    loader: &mut ModuleLoader<KernelBackend>,
+    listener: &UeventListener,
+    logger: &Logger,
+) -> Option<net::ConfiguredNetwork> {
+    let t_net = logger.timer_start();
+    let _ = listener.ensure_started_with_buses(loader.alias_bus_prefixes());
+    let net_timeout = Duration::from_secs(net_timeout_secs.max(1));
+    let net_res = match net::bring_up_network(ip_cfg, loader, listener, net_timeout, logger) {
+        Ok(net) => Some(net),
+        Err(e) => {
+            logger.warn(&format!("early network bring-up failed: {e}"));
+            None
+        }
+    };
+    logger.log_timing("init.network_bringup", t_net);
+    net_res
 }
 
 #[cfg(feature = "ssh")]
@@ -2806,6 +2837,27 @@ fn run() -> io::Result<()> {
 
     let listener = UeventListener::new_lazy();
 
+    #[cfg(feature = "ssh")]
+    if params.ssh_enabled.unwrap_or(config.ssh.enable) {
+        let has_device_ak = config
+            .ssh
+            .effective_authorized_keys_sources()
+            .iter()
+            .chain(params.ssh_authorized_keys.iter())
+            .any(|src| {
+                matches!(
+                    parse_ssh_authorized_keys_spec(src),
+                    Some(SshAuthorizedKeysSource::DeviceFile { .. })
+                )
+            });
+        if has_device_ak {
+            let _ = listener.ensure_started_with_buses(loader.alias_bus_prefixes());
+            loader.preload_module_async("vfat", Some(&logger));
+            loader.preload_module_async("nls_cp437", Some(&logger));
+            loader.preload_module_async("nls_iso8859_1", Some(&logger));
+        }
+    }
+
     if let Some(delay) = params.rootdelay
         && delay > 0
     {
@@ -2948,50 +3000,77 @@ fn run() -> io::Result<()> {
         );
     }
 
-    #[cfg(feature = "net")]
-    let mut configured_net = if let Some(ref ip_cfg) = net_cfg {
-        let t_net = logger.timer_start();
-        let _ = listener.ensure_started_with_buses(loader.alias_bus_prefixes());
-        let net_timeout = Duration::from_secs(config.network.timeout_secs.max(1));
-        let net_res =
-            match net::bring_up_network(ip_cfg, &mut loader, &listener, net_timeout, &logger) {
-                Ok(net) => Some(net),
-                Err(e) => {
-                    logger.warn(&format!("early network bring-up failed: {e}"));
-                    None
-                }
-            };
-        logger.log_timing("init.network_bringup", t_net);
-        net_res
-    } else {
-        None
-    };
+    #[cfg(all(feature = "net", feature = "ssh"))]
+    let (mut configured_net, mut ssh_server) = match (&net_cfg, &ssh_cfg) {
+        (Some(ip_cfg), Some((port, auth_keys_sources, host_key_path))) => {
+            let _ = listener.ensure_started_with_buses(loader.alias_bus_prefixes());
+            let mut ssh_loader = loader.clone_shared();
+            let ssh_listener = UeventListener::new_lazy();
+            let (net_res, mut srv_res) = thread::scope(|scope| {
+                let ssh_handle = scope.spawn(|| {
+                    let t_ssh = logger.timer_start();
+                    let srv = start_ssh_unlock_server(
+                        *port,
+                        auth_keys_sources,
+                        host_key_path.as_deref(),
+                        debug,
+                        probe_opts,
+                        &params,
+                        &config,
+                        &mut ssh_loader,
+                        &ssh_listener,
+                        timeout,
+                        &logger,
+                    );
+                    ssh_listener.stop();
+                    logger.log_timing("init.ssh_server_start", t_ssh);
+                    srv
+                });
 
-    #[cfg(feature = "ssh")]
-    let mut ssh_server = if configured_net.is_some() {
-        if let Some((port, ref auth_keys_sources, ref host_key_path)) = ssh_cfg {
-            let t_ssh = logger.timer_start();
-            let srv = start_ssh_unlock_server(
-                port,
-                auth_keys_sources,
-                host_key_path.as_deref(),
-                debug,
-                probe_opts,
-                &params,
-                &config,
+                let net_res = bring_up_network_logged(
+                    ip_cfg,
+                    config.network.timeout_secs,
+                    &mut loader,
+                    &listener,
+                    &logger,
+                );
+
+                let srv_res = ssh_handle.join().unwrap_or(None);
+                (net_res, srv_res)
+            });
+
+            if net_res.is_none() {
+                if let Some(ref mut srv) = srv_res {
+                    srv.finish_and_shutdown();
+                }
+                (None, None)
+            } else {
+                (net_res, srv_res)
+            }
+        }
+        (Some(ip_cfg), None) => (
+            bring_up_network_logged(
+                ip_cfg,
+                config.network.timeout_secs,
                 &mut loader,
                 &listener,
-                timeout,
                 &logger,
-            );
-            logger.log_timing("init.ssh_server_start", t_ssh);
-            srv
-        } else {
-            None
-        }
-    } else {
-        None
+            ),
+            None,
+        ),
+        (None, _) => (None, None),
     };
+
+    #[cfg(all(feature = "net", not(feature = "ssh")))]
+    let mut configured_net = net_cfg.as_ref().and_then(|ip_cfg| {
+        bring_up_network_logged(
+            ip_cfg,
+            config.network.timeout_secs,
+            &mut loader,
+            &listener,
+            &logger,
+        )
+    });
 
     let has_verity_boot =
         single_verity_hash.is_some() || has_gpt_auto_verity || config.verity.enable;

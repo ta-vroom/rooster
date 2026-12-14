@@ -23,11 +23,13 @@ sha2 = "0.11.3"
 hmac = "0.13.0"
 aes = "0.9.4"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+blake2 = { version = "0.11.0", default-features = false }
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "arithmetic"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "arithmetic"] }
-ed25519-dalek = { version = "2", default-features = false }
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "precomputed-tables"] }
 ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"] }
+rayon = "1.12.0"
 xts-mode = "0.6.0"
 base64 = "0.23.1"
 zeroize = "1"
@@ -67,6 +69,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.blake2]
+opt-level = 3
+
+[profile.release.package.rayon]
 opt-level = 3
 
 [profile.release.package.pbkdf2]
