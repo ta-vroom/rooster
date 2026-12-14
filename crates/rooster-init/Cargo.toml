@@ -13,7 +13,7 @@ default = ["luks2", "argon2-parallel", "tpm2", "fido2", "clevis", "net", "ssh", 
 luks2 = [
     "dep:serde",
     "dep:argon2",
-    "dep:blake2",
+    "dep:rooster-argon2",
     "dep:pbkdf2",
     "dep:sha2",
     "dep:hmac",
@@ -22,7 +22,7 @@ luks2 = [
     "dep:base64",
     "dep:zeroize",
 ]
-argon2-parallel = ["luks2", "argon2/parallel", "dep:rayon"]
+argon2-parallel = ["luks2", "argon2/parallel", "rooster-argon2/parallel"]
 tpm2 = ["luks2"]
 fido2 = ["luks2", "dep:p256"]
 clevis = ["net", "luks2", "dep:p256", "dep:aes-gcm"]
@@ -50,9 +50,8 @@ libc.workspace = true
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
 argon2 = { workspace = true, optional = true }
-blake2 = { workspace = true, optional = true }
+rooster-argon2 = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
-rayon = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }

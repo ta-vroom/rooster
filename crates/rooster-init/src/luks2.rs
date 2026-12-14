@@ -1322,24 +1322,14 @@ fn derive_kdf_key(
                 l.log_timing("luks2.argon2_alloc", t_alloc);
             }
             let t_compute = logger.and_then(Logger::timer_start);
-            #[cfg(target_arch = "x86_64")]
-            let res = if crate::argon2_simd::is_available() {
-                crate::argon2_simd::hash_password_into_with_memory(
+            let res = if rooster_argon2::is_available() {
+                rooster_argon2::hash_password_into_with_memory(
                     alg, &params, passphrase, &salt, &mut out, mem_slice,
                 )
                 .map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
                 })
             } else {
-                let argon = Argon2::new(alg, Version::V0x13, params);
-                argon
-                    .hash_password_into_with_memory(passphrase, &salt, &mut out, mem_slice)
-                    .map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
-                    })
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let res = {
                 let argon = Argon2::new(alg, Version::V0x13, params);
                 argon
                     .hash_password_into_with_memory(passphrase, &salt, &mut out, mem_slice)

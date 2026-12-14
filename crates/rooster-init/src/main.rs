@@ -1,5 +1,3 @@
-#[cfg(all(feature = "luks2", target_arch = "x86_64"))]
-mod argon2_simd;
 mod blkid;
 #[cfg(feature = "clevis")]
 mod clevis;
