@@ -27,7 +27,7 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 blake2 = { version = "0.11.0", default-features = false }
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "arithmetic"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "arithmetic"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "precomputed-tables"] }
 ml-kem = { version = "0.2", default-features = false, features = ["deterministic", "zeroize"] }
 rayon = "1.12.0"
