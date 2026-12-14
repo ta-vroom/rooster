@@ -172,3 +172,7 @@ GitHub Actions CI is configured in [`.github/workflows/ci.yml`](.github/workflow
 - **FIDO2 configuration**: Instead of a generator-side `enable_fido2` config option (or `crypttab` `fido2-device=` auto-bundling), FIDO2 support is compiled into `rooster-init` by default via the `fido2` Cargo feature ([`rooster(1)`](docs/rooster.1.md)) and toggled at boot with `rd.luks.fido2=0|1` ([`rooster.cmdline(7)`](docs/rooster.cmdline.7.md)).
 - **Image inspection CLI subcommands**: `rooster` uses `rooster inspect --list` (instead of `booster ls`), `rooster cat`, and `rooster extract` (instead of `booster unpack`).
 - **Token orchestration order**: Non-interactive unlock paths (keyfiles, non-PIN TPM2, Clevis Tang) and FIDO2 credential pre-checking run sequentially before concurrent Phase 3 prompts (SSH, touch-only FIDO2, and console/PIN prompts) rather than racing non-interactive tokens in the background.
+
+## License
+
+Rooster is licensed under the [Mozilla Public License 2.0](LICENSE) (`MPL-2.0`).
