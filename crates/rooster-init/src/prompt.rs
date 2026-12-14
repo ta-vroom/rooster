@@ -24,15 +24,15 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 #[cfg(feature = "clevis")]
 use std::io::{Seek, SeekFrom};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(feature = "luks2")]
 use std::path::Path;
 #[cfg(feature = "tpm2")]
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "luks2")]
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 #[cfg(any(feature = "luks2", test))]
 use std::thread;
 #[cfg(any(feature = "luks2", test))]
@@ -41,24 +41,63 @@ use std::time::Duration;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
+    wake_fd: Option<Arc<OwnedFd>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CancelToken {
     pub fn new() -> Self {
+        let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let wake_fd = if raw_efd >= 0 {
+            Some(Arc::new(unsafe { OwnedFd::from_raw_fd(raw_efd) }))
+        } else {
+            None
+        };
         Self {
             flag: Arc::new(AtomicBool::new(false)),
+            wake_fd,
         }
     }
 
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::Release);
+        if let Some(ref fd) = self.wake_fd {
+            let val: u64 = 1;
+            let _ = unsafe { libc::write(fd.as_raw_fd(), (&val as *const u64).cast(), 8) };
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Acquire)
+    }
+
+    fn wake_raw_fd(&self) -> Option<libc::c_int> {
+        self.wake_fd.as_ref().map(|fd| fd.as_raw_fd())
+    }
+
+    fn wait_cancelled(&self) {
+        if let Some(wfd) = self.wake_raw_fd() {
+            while !self.is_cancelled() {
+                let mut pfd = libc::pollfd {
+                    fd: wfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { libc::poll(&mut pfd, 1, 200) };
+            }
+        } else {
+            while !self.is_cancelled() {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 
     #[cfg(feature = "fido2")]
@@ -132,12 +171,30 @@ pub fn read_line_cancellable<F: Read + Write + AsRawFd>(
             return Ok(PromptInput::Cancelled);
         }
 
-        let mut pfd = libc::pollfd {
-            fd: stream.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+        let (rc, stream_revents) = if let Some(wfd) = cancel.wake_raw_fd() {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 200) };
+            (rc, pfds[0].revents)
+        } else {
+            let mut pfd = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            (rc, pfd.revents)
         };
-        let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -152,7 +209,7 @@ pub fn read_line_cancellable<F: Read + Write + AsRawFd>(
             return Ok(PromptInput::Cancelled);
         }
 
-        if rc == 0 || (pfd.revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
+        if rc == 0 || (stream_revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
             continue;
         }
 
@@ -376,6 +433,7 @@ pub fn coordinate_luks_unlock(
     #[cfg(feature = "ssh")] ssh_server: Option<&SshUnlockServer>,
     loader: &mut ModuleLoader<KernelBackend>,
     logger: &Logger,
+    wipe_handles: &mut Vec<thread::JoinHandle<()>>,
 ) -> io::Result<Option<luks2::UnlockedVolume>> {
     #[cfg(not(feature = "ssh"))]
     let _ = vol_idx;
@@ -643,6 +701,9 @@ pub fn coordinate_luks_unlock(
     #[cfg(not(feature = "fido2"))]
     let touch_fido2_active = false;
 
+    let shared_scratch = Arc::new(Mutex::new(luks2::Argon2Scratch::new()));
+    let prealloc_blocks = header.max_argon2_block_count();
+
     #[cfg_attr(not(any(feature = "ssh", feature = "fido2")), allow(unused_variables))]
     thread::scope(|s| {
         #[cfg(feature = "ssh")]
@@ -650,6 +711,7 @@ pub fn coordinate_luks_unlock(
             let cancel_ssh = cancel.clone();
             let tx_ssh = tx.clone();
             let prompt_ssh = prompt_str.clone();
+            let scratch_ssh = Arc::clone(&shared_scratch);
             s.spawn(move || {
                 srv.set_active_volume(vol_idx, prompt_ssh);
                 let mut hdr_file = match stdfs::File::open(header_path) {
@@ -675,12 +737,16 @@ pub fn coordinate_luks_unlock(
                     }
                     attempts += 1;
                     let t_kdf = logger.timer_start();
-                    let unlock_res = luks2::unlock_luks_logged(
-                        &mut hdr_file,
-                        header,
-                        attempt.passphrase.as_bytes(),
-                        Some(logger),
-                    );
+                    let unlock_res = {
+                        let mut scratch = scratch_ssh.lock().unwrap();
+                        luks2::unlock_luks_with_scratch(
+                            &mut hdr_file,
+                            header,
+                            attempt.passphrase.as_bytes(),
+                            &mut scratch,
+                            Some(logger),
+                        )
+                    };
                     logger.log_timing(&format!("luks.{}.ssh_unlock_kdf", mapping.name), t_kdf);
                     match unlock_res {
                         Ok(Some(vol)) => {
@@ -710,6 +776,20 @@ pub fn coordinate_luks_unlock(
                     }
                 }
                 srv.clear_active_volume();
+            });
+        }
+
+        if prealloc_blocks > 0 {
+            let scratch_pre = Arc::clone(&shared_scratch);
+            let cancel_pre = cancel.clone();
+            s.spawn(move || {
+                let mut guard = scratch_pre.lock().unwrap();
+                let t_pre = logger.timer_start();
+                let completed =
+                    guard.ensure_blocks_cancellable(prealloc_blocks, || cancel_pre.is_cancelled());
+                if completed {
+                    logger.log_timing("luks2.argon2_prealloc", t_pre);
+                }
             });
         }
 
@@ -954,9 +1034,7 @@ pub fn coordinate_luks_unlock(
                     }
                     Ok(PromptInput::Eof) => {
                         if ssh_active || touch_fido2_active {
-                            while !cancel.is_cancelled() {
-                                thread::sleep(Duration::from_millis(50));
-                            }
+                            cancel.wait_cancelled();
                         }
                         break;
                     }
@@ -972,12 +1050,17 @@ pub fn coordinate_luks_unlock(
                                 break;
                             }
                         };
-                        match luks2::unlock_luks_logged(
-                            &mut hdr_file,
-                            header,
-                            pass.as_bytes(),
-                            Some(logger),
-                        ) {
+                        let unlock_res = {
+                            let mut scratch = shared_scratch.lock().unwrap();
+                            luks2::unlock_luks_with_scratch(
+                                &mut hdr_file,
+                                header,
+                                pass.as_bytes(),
+                                &mut scratch,
+                                Some(logger),
+                            )
+                        };
+                        match unlock_res {
                             Ok(Some(vol)) => {
                                 cancel.cancel();
                                 let _ = tx.send(vol);
@@ -1000,9 +1083,7 @@ pub fn coordinate_luks_unlock(
                     Err(e) => {
                         logger.warn(&format!("console read error: {e}"));
                         if ssh_active || touch_fido2_active {
-                            while !cancel.is_cancelled() {
-                                thread::sleep(Duration::from_millis(50));
-                            }
+                            cancel.wait_cancelled();
                         }
                         break;
                     }
@@ -1014,13 +1095,19 @@ pub fn coordinate_luks_unlock(
     });
 
     logger.log_timing_mark(&format!("luks.{}.prompt_scope_exit", mapping.name));
+    let scratch = {
+        let mut guard = shared_scratch.lock().unwrap();
+        std::mem::replace(&mut *guard, luks2::Argon2Scratch::new())
+    };
+    if let Some(handle) = scratch.drop_async() {
+        wipe_handles.push(handle);
+    }
     Ok(rx.try_recv().ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::FromRawFd;
 
     struct PipeStream {
         reader: stdfs::File,
@@ -1090,14 +1177,20 @@ mod tests {
         let cancel = CancelToken::new();
         let cancel_bg = cancel.clone();
 
+        let started = std::time::Instant::now();
         let handle = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(80));
+            thread::sleep(Duration::from_millis(5));
             cancel_bg.cancel();
         });
 
         let res = read_line_cancellable(&mut stream, "Prompt: ", false, &cancel).unwrap();
+        let elapsed = started.elapsed();
         handle.join().unwrap();
         assert!(matches!(res, PromptInput::Cancelled));
+        assert!(
+            elapsed < Duration::from_millis(45),
+            "expected prompt cancel to wake immediately, took {elapsed:?}"
+        );
     }
 
     #[test]

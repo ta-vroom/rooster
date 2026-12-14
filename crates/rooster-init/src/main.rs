@@ -1728,6 +1728,89 @@ fn preload_luks_keyfiles(
 }
 
 #[cfg(feature = "luks2")]
+struct WipeHandleGuard(Vec<thread::JoinHandle<()>>);
+
+#[cfg(feature = "luks2")]
+impl WipeHandleGuard {
+    fn join_all(&mut self) {
+        for handle in self.0.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(feature = "luks2")]
+impl Drop for WipeHandleGuard {
+    fn drop(&mut self) {
+        self.join_all();
+    }
+}
+
+#[cfg(feature = "luks2")]
+fn probe_unlocked_luks_for_storage(
+    mappers: &[PathBuf],
+    params: &BootParams,
+    cache: &mut StorageScanCache,
+) {
+    #[cfg(not(any(feature = "lvm", feature = "mdraid")))]
+    let _ = (mappers, params, cache);
+
+    #[cfg(any(feature = "lvm", feature = "mdraid"))]
+    for path in mappers {
+        let Ok(mut file) = stdfs::File::open(path) else {
+            continue;
+        };
+        #[cfg(feature = "lvm")]
+        if params.lvm_enabled
+            && !cache.saw_lvm_member
+            && let Ok(Some(_)) = lvm::parse_pv_label(&mut file)
+        {
+            cache.saw_lvm_member = true;
+        }
+        #[cfg(feature = "mdraid")]
+        if params.md_enabled
+            && !cache.saw_md_member
+            && let Ok(dev_size) = file.seek(SeekFrom::End(0))
+            && let Ok(Some(_)) = mdraid::parse_md_superblock_1(&mut file, dev_size)
+        {
+            cache.saw_md_member = true;
+        }
+    }
+}
+
+fn preload_post_unlock_modules(
+    config: &InitConfig,
+    has_verity: bool,
+    has_luks: bool,
+    loader: &mut ModuleLoader<KernelBackend>,
+    logger: &Logger,
+) {
+    #[cfg(not(feature = "luks2"))]
+    let _ = has_luks;
+    #[cfg(not(feature = "verity"))]
+    let _ = has_verity;
+
+    for m in &config.mounts {
+        if let Some(ref fs) = m.fstype {
+            let fs = fs.trim();
+            if !fs.is_empty() && fs != "auto" {
+                loader.preload_module_async(fs, Some(logger));
+            }
+        }
+    }
+    #[cfg(feature = "luks2")]
+    if has_luks {
+        loader.preload_module_async("dm_mod", Some(logger));
+        loader.preload_module_async("dm_crypt", Some(logger));
+    }
+    #[cfg(feature = "verity")]
+    if has_verity {
+        loader.preload_module_async("dm_mod", Some(logger));
+        loader.preload_module_async("dm_verity", Some(logger));
+    }
+}
+
+#[cfg(feature = "luks2")]
 #[allow(clippy::too_many_arguments)]
 fn unlock_luks_mappings(
     mappings: &[LuksMapping],
@@ -1743,7 +1826,9 @@ fn unlock_luks_mappings(
     listener: &UeventListener,
     timeout: Duration,
     logger: &Logger,
-) -> io::Result<()> {
+    wipe_handles: &mut Vec<thread::JoinHandle<()>>,
+) -> io::Result<Vec<PathBuf>> {
+    let mut unlocked_mappers = Vec::with_capacity(mappings.len());
     for (vol_idx, mapping) in mappings.iter().enumerate() {
         logger.info(&format!(
             "waiting for encrypted device {:?} -> {}",
@@ -1838,6 +1923,7 @@ fn unlock_luks_mappings(
             ssh_server,
             loader,
             logger,
+            wipe_handles,
         );
         logger.log_timing(&format!("luks.{}.coordinate_unlock", mapping.name), t_coord);
         if let Some(ref tmp) = temp_header {
@@ -1878,8 +1964,9 @@ fn unlock_luks_mappings(
             probe.dev_path.display(),
             mapper_path.display()
         ));
+        unlocked_mappers.push(mapper_path);
     }
-    Ok(())
+    Ok(unlocked_mappers)
 }
 
 #[cfg(feature = "ssh")]
@@ -2906,13 +2993,26 @@ fn run() -> io::Result<()> {
         None
     };
 
+    let has_verity_boot =
+        single_verity_hash.is_some() || has_gpt_auto_verity || config.verity.enable;
+    preload_post_unlock_modules(
+        &config,
+        has_verity_boot,
+        has_luks_mappings,
+        &mut loader,
+        &logger,
+    );
+
+    #[cfg(feature = "luks2")]
+    let mut wipe_guard = WipeHandleGuard(Vec::new());
+
     #[cfg(all(feature = "luks2", feature = "net"))]
     let network_available = configured_net.is_some();
     #[cfg(all(feature = "luks2", not(feature = "net")))]
     let network_available = false;
 
     #[cfg(feature = "luks2")]
-    let unlock_res = {
+    let unlock_res: io::Result<Vec<PathBuf>> = {
         let t_luks = if effective_luks_mappings.is_empty() {
             None
         } else {
@@ -2933,18 +3033,19 @@ fn run() -> io::Result<()> {
             &listener,
             timeout,
             &logger,
+            &mut wipe_guard.0,
         );
         logger.log_timing("init.luks_unlock_all", t_luks);
         res
     };
     #[cfg(not(feature = "luks2"))]
-    let unlock_res: io::Result<()> = if has_luks_mappings {
+    let unlock_res: io::Result<Vec<PathBuf>> = if has_luks_mappings {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "LUKS2 unlock requested, but rooster-init was built without the 'luks2' feature",
         ))
     } else {
-        Ok(())
+        Ok(Vec::new())
     };
 
     #[cfg(feature = "ssh")]
@@ -2967,22 +3068,26 @@ fn run() -> io::Result<()> {
         }
     }
 
-    unlock_res?;
+    let unlocked_mappers = unlock_res?;
 
-    if has_luks_mappings {
+    #[cfg(feature = "luks2")]
+    if !unlocked_mappers.is_empty() {
         let t_asm = logger.timer_start();
         let mut storage_cache = StorageScanCache::default();
+        probe_unlocked_luks_for_storage(&unlocked_mappers, &params, &mut storage_cache);
         assemble_storage(
             &params,
             &config,
             None,
-            true,
+            false,
             &mut loader,
             &mut storage_cache,
             &logger,
         );
         logger.log_timing("init.post_luks_assemble_storage", t_asm);
     }
+    #[cfg(not(feature = "luks2"))]
+    let _ = unlocked_mappers;
 
     maybe_resume_from_hibernation(
         &params,
@@ -3121,6 +3226,13 @@ fn run() -> io::Result<()> {
         &logger,
     )?;
     logger.log_timing("init.pre_switch_root_hooks", t_hooks);
+
+    #[cfg(feature = "luks2")]
+    if !wipe_guard.0.is_empty() {
+        let t_wipe = logger.timer_start();
+        wipe_guard.join_all();
+        logger.log_timing("init.join_argon2_wipe", t_wipe);
+    }
 
     let init_args = vec![params.init.clone()];
     logger.log_timing_mark("init.pre_switch_root");

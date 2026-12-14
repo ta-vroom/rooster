@@ -988,6 +988,14 @@ pub(crate) fn is_zero_size_block_dev(dev_name: &str) -> bool {
     block_dev_size_bytes(dev_name) == Some(0)
 }
 
+#[cfg(any(feature = "lvm", feature = "mdraid"))]
+pub(crate) fn is_skippable_array_block_dev(dev_name: &str) -> bool {
+    dev_name.starts_with("sr")
+        || dev_name.starts_with("fd")
+        || dev_name.starts_with("ram")
+        || dev_name.starts_with("zram")
+}
+
 pub(crate) fn read_uevent_info(
     dev_name: &str,
 ) -> (Option<(u32, u32)>, Option<u32>, Option<String>) {
@@ -1928,5 +1936,18 @@ mod tests {
             major_minor: Some((254, 2)),
         };
         assert!(!matches_root_spec(&no_auto_esp, &RootSpec::GptAutoEsp));
+    }
+
+    #[cfg(any(feature = "lvm", feature = "mdraid"))]
+    #[test]
+    fn skippable_array_block_dev_filters_optical_floppy_and_ram() {
+        assert!(is_skippable_array_block_dev("sr0"));
+        assert!(is_skippable_array_block_dev("fd0"));
+        assert!(is_skippable_array_block_dev("ram0"));
+        assert!(is_skippable_array_block_dev("zram0"));
+        assert!(!is_skippable_array_block_dev("vda1"));
+        assert!(!is_skippable_array_block_dev("dm-0"));
+        assert!(!is_skippable_array_block_dev("nvme0n1p1"));
+        assert!(!is_skippable_array_block_dev("sda"));
     }
 }

@@ -353,6 +353,18 @@ fn read_modalias_openat(dir_fd: libc::c_int, rel_cpath: &[u8]) -> ModaliasRead {
     }
 }
 
+fn pci_coldplug_priority(modalias: &str) -> u8 {
+    if modalias.contains("bc02") {
+        0 // PCI network controllers first (unblocks early SSH/Clevis)
+    } else if modalias.contains(":v00001AF4") || modalias.contains("bc01sc08") {
+        1 // virtio & NVMe
+    } else if modalias.contains("bc01sc01") {
+        3 // legacy IDE/PATA probes (e.g. ata_piix) last
+    } else {
+        2
+    }
+}
+
 fn trigger_bus_devices(
     bus_dir: &Path,
     bus_name: &str,
@@ -366,6 +378,7 @@ fn trigger_bus_devices(
     let dir_file = File::open(&devices_dir).ok();
     let dir_fd = dir_file.as_ref().map(AsRawFd::as_raw_fd);
     let mut cpath_buf = [0u8; 280];
+    let mut pci_modaliases = Vec::new();
 
     for entry in entries.flatten() {
         if stop.load(Ordering::Relaxed) {
@@ -403,8 +416,12 @@ fn trigger_bus_devices(
                     .filter(|s| !s.is_empty())
             };
 
-            if let Some(modalias) = modalias_opt
-                && tx
+            if let Some(modalias) = modalias_opt {
+                if bus_name == "pci" {
+                    pci_modaliases.push(modalias);
+                    continue;
+                }
+                if tx
                     .send(Uevent {
                         action: "add".to_string(),
                         subsystem: bus_name.to_string(),
@@ -412,9 +429,10 @@ fn trigger_bus_devices(
                         ..Default::default()
                     })
                     .is_ok()
-            {
-                signal_eventfd_coalesced(wakeup_fd, wakeup_pending);
-                continue;
+                {
+                    signal_eventfd_coalesced(wakeup_fd, wakeup_pending);
+                    continue;
+                }
             }
         }
 
@@ -432,6 +450,28 @@ fn trigger_bus_devices(
             let uevent_path = entry.path().join("uevent");
             if uevent_path.is_file() {
                 let _ = fs::write(&uevent_path, b"add\n");
+            }
+        }
+    }
+
+    if let Some((tx, wakeup_fd, wakeup_pending)) = synthetic
+        && !pci_modaliases.is_empty()
+    {
+        pci_modaliases.sort_by_key(|m| pci_coldplug_priority(m));
+        for modalias in pci_modaliases {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if tx
+                .send(Uevent {
+                    action: "add".to_string(),
+                    subsystem: bus_name.to_string(),
+                    modalias: Some(modalias),
+                    ..Default::default()
+                })
+                .is_ok()
+            {
+                signal_eventfd_coalesced(wakeup_fd, wakeup_pending);
             }
         }
     }
@@ -620,5 +660,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pci_coldplug_priority_orders_network_before_storage_and_ide() {
+        let net = "pci:v00001AF4d00001000sv00001AF4sd00000001bc02sc00i00";
+        let nvme = "pci:v00001B36d00000010sv00001AF4sd00001100bc01sc08i02";
+        let virtio_blk = "pci:v00001AF4d00001001sv00001AF4sd00000002bc01sc00i00";
+        let other = "pci:v00001234d00001111sv00001AF4sd00001100bc03sc00i00";
+        let ide = "pci:v00008086d00007010sv00001AF4sd00001100bc01sc01i80";
+
+        assert_eq!(pci_coldplug_priority(net), 0);
+        assert_eq!(pci_coldplug_priority(nvme), 1);
+        assert_eq!(pci_coldplug_priority(virtio_blk), 1);
+        assert_eq!(pci_coldplug_priority(other), 2);
+        assert_eq!(pci_coldplug_priority(ide), 3);
     }
 }

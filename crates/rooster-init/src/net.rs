@@ -233,6 +233,20 @@ fn list_ethernet_interfaces() -> Vec<String> {
     ifaces
 }
 
+fn is_storage_only_pci_modalias(modalias: &str) -> bool {
+    modalias.starts_with("pci:") && modalias.contains("bc01")
+}
+
+fn flush_deferred_modaliases(
+    deferred: &mut Vec<String>,
+    loader: &mut ModuleLoader<KernelBackend>,
+    logger: &Logger,
+) {
+    for modalias in deferred.drain(..) {
+        loader.load_by_modalias_async(&modalias, Some(logger));
+    }
+}
+
 fn find_network_interface(
     requested: Option<&str>,
     loader: &mut ModuleLoader<KernelBackend>,
@@ -253,30 +267,58 @@ fn find_network_interface(
     }
 
     let deadline = Instant::now() + timeout;
+    let defer_until = Instant::now() + Duration::from_millis(100);
+    let mut deferred_storage: Vec<String> = Vec::new();
+    let mut found_iface: Option<String> = None;
+
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             break;
         }
-        let poll_ms = remaining.as_millis().min(200) as i32;
+        if !deferred_storage.is_empty() && now >= defer_until {
+            flush_deferred_modaliases(&mut deferred_storage, loader, logger);
+        }
+        let max_poll = if deferred_storage.is_empty() { 200 } else { 50 };
+        let poll_ms = remaining.as_millis().min(max_poll) as i32;
         match listener.poll_event(poll_ms) {
             Ok(Some(ev)) => {
                 if let Some(ref modalias) = ev.modalias {
-                    loader.load_by_modalias_async(modalias, Some(logger));
+                    let now = Instant::now();
+                    if is_storage_only_pci_modalias(modalias) && now < defer_until {
+                        deferred_storage.push(modalias.clone());
+                    } else {
+                        if !deferred_storage.is_empty() && now >= defer_until {
+                            flush_deferred_modaliases(&mut deferred_storage, loader, logger);
+                        }
+                        loader.load_by_modalias_async(modalias, Some(logger));
+                    }
                 }
                 if ev.subsystem == "net"
                     && let Some(found) = pick(&list_ethernet_interfaces())
                 {
-                    return Ok(found);
+                    found_iface = Some(found);
+                    break;
                 }
             }
             Ok(None) => {
+                if !deferred_storage.is_empty() && Instant::now() >= defer_until {
+                    flush_deferred_modaliases(&mut deferred_storage, loader, logger);
+                }
                 if let Some(found) = pick(&list_ethernet_interfaces()) {
-                    return Ok(found);
+                    found_iface = Some(found);
+                    break;
                 }
             }
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
+    }
+
+    flush_deferred_modaliases(&mut deferred_storage, loader, logger);
+
+    if let Some(found) = found_iface {
+        return Ok(found);
     }
 
     pick(&list_ethernet_interfaces()).ok_or_else(|| {
@@ -970,5 +1012,19 @@ mod tests {
         // Mismatched XID or MAC must be rejected
         assert!(parse_dhcp_ip_packet(&pkt, xid ^ 1, mac).is_none());
         assert!(parse_dhcp_ip_packet(&pkt, xid, [0; 6]).is_none());
+    }
+
+    #[test]
+    fn storage_only_pci_modalias_matches_mass_storage_only() {
+        assert!(is_storage_only_pci_modalias(
+            "pci:v00008086d00007010sv00001AF4sd00001100bc01sc01i80"
+        ));
+        assert!(is_storage_only_pci_modalias(
+            "pci:v00001AF4d00001001sv00001AF4sd00000002bc01sc00i00"
+        ));
+        assert!(!is_storage_only_pci_modalias(
+            "pci:v00001AF4d00001000sv00001AF4sd00000001bc02sc00i00"
+        ));
+        assert!(!is_storage_only_pci_modalias("virtio:d00000001v00001AF4"));
     }
 }

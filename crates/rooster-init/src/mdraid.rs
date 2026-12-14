@@ -1,4 +1,7 @@
-use crate::blkid::{ReadAt, block_dev_size_bytes, read_at, read_at_up_to, read_uevent_info};
+use crate::blkid::{
+    ReadAt, block_dev_size_bytes, is_skippable_array_block_dev, read_at, read_at_up_to,
+    read_uevent_info,
+};
 use crate::log::{Logger, debug_log};
 use crate::modules::{KernelBackend, ModuleLoader};
 use rooster_common::cmdline::BootParams;
@@ -390,7 +393,11 @@ pub fn assemble_mdraid(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with("md") || active_slaves.contains(&name) || non_md_cache.contains(&name) {
+        if name.starts_with("md")
+            || is_skippable_array_block_dev(&name)
+            || active_slaves.contains(&name)
+            || non_md_cache.contains(&name)
+        {
             continue;
         }
         let known_size = block_dev_size_bytes(&name);

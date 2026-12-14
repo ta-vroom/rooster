@@ -145,6 +145,31 @@ impl LuksHeader {
             LuksHeader::V2(h) => h.clevis_tokens(),
         }
     }
+
+    pub(crate) fn max_argon2_block_count(&self) -> usize {
+        let LuksHeader::V2(h2) = self else {
+            return 0;
+        };
+        let mut max_blocks = 0usize;
+        for (_, slot) in ordered_luks2_keyslots(h2, None) {
+            if slot.kind != "luks2" {
+                continue;
+            }
+            let (Some(area), Some(kdf)) = (&slot.area, &slot.kdf) else {
+                continue;
+            };
+            if kdf.kind != "argon2id" && kdf.kind != "argon2i" {
+                continue;
+            }
+            let (Some(memory), Some(time), Some(cpus)) = (kdf.memory, kdf.time, kdf.cpus) else {
+                continue;
+            };
+            if let Ok(params) = Params::new(memory, time, cpus, Some(area.key_size)) {
+                max_blocks = max_blocks.max(params.block_count());
+            }
+        }
+        max_blocks
+    }
 }
 
 fn parse_token_keyslots(val: &serde_json::Value) -> Vec<String> {
@@ -936,7 +961,40 @@ pub fn parse_luksmeta_clevis_tokens<R: Read + Seek>(
     Ok(out)
 }
 
-struct Argon2Scratch(Vec<Argon2Block>);
+pub(crate) struct Argon2Scratch(Vec<Argon2Block>);
+
+impl Argon2Scratch {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn ensure_blocks_cancellable(
+        &mut self,
+        block_count: usize,
+        is_cancelled: impl Fn() -> bool,
+    ) -> bool {
+        if self.0.len() >= block_count {
+            return true;
+        }
+        self.0.reserve(block_count - self.0.len());
+        const CHUNK_BLOCKS: usize = 65536;
+        while self.0.len() < block_count {
+            if is_cancelled() {
+                return false;
+            }
+            let next_len = (self.0.len() + CHUNK_BLOCKS).min(block_count);
+            self.0.resize(next_len, Argon2Block::new());
+        }
+        true
+    }
+
+    pub(crate) fn drop_async(self) -> Option<std::thread::JoinHandle<()>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        std::thread::Builder::new().spawn(move || drop(self)).ok()
+    }
+}
 
 impl Drop for Argon2Scratch {
     fn drop(&mut self) {
@@ -1472,6 +1530,21 @@ pub(crate) fn unlock_luks_logged<R: Read + Seek>(
     }
 }
 
+pub(crate) fn unlock_luks_with_scratch<R: Read + Seek>(
+    reader: &mut R,
+    header: &LuksHeader,
+    passphrase: &[u8],
+    argon2_mem: &mut Argon2Scratch,
+    logger: Option<&Logger>,
+) -> io::Result<Option<UnlockedVolume>> {
+    match header {
+        LuksHeader::V1(h) => unlock_luks1(reader, h, passphrase),
+        LuksHeader::V2(h) => {
+            unlock_luks2_with_keyslots_scratch(reader, h, passphrase, None, argon2_mem, logger)
+        }
+    }
+}
+
 #[cfg(any(feature = "tpm2", feature = "fido2", feature = "clevis"))]
 pub fn unlock_luks_with_keyslots<R: Read + Seek>(
     reader: &mut R,
@@ -1540,8 +1613,32 @@ fn unlock_luks2_with_keyslots_logged<R: Read + Seek>(
     allowed_keyslots: Option<&[String]>,
     logger: Option<&Logger>,
 ) -> io::Result<Option<UnlockedVolume>> {
+    let mut argon2_mem = Argon2Scratch::new();
+    let res = unlock_luks2_with_keyslots_scratch(
+        reader,
+        header,
+        passphrase,
+        allowed_keyslots,
+        &mut argon2_mem,
+        logger,
+    );
+    let t_drop = logger.and_then(Logger::timer_start);
+    drop(argon2_mem);
+    if let Some(l) = logger {
+        l.log_timing("luks2.argon2_drop_wipe", t_drop);
+    }
+    res
+}
+
+fn unlock_luks2_with_keyslots_scratch<R: Read + Seek>(
+    reader: &mut R,
+    header: &Luks2Header,
+    passphrase: &[u8],
+    allowed_keyslots: Option<&[String]>,
+    argon2_mem: &mut Argon2Scratch,
+    logger: Option<&Logger>,
+) -> io::Result<Option<UnlockedVolume>> {
     let mut last_err: Option<io::Error> = None;
-    let mut argon2_mem = Argon2Scratch(Vec::new());
 
     for (slot_id, slot) in ordered_luks2_keyslots(header, allowed_keyslots) {
         if slot.kind != "luks2" {
@@ -1579,8 +1676,7 @@ fn unlock_luks2_with_keyslots_logged<R: Read + Seek>(
             continue;
         }
 
-        let area_key = match derive_kdf_key(kdf, passphrase, area.key_size, &mut argon2_mem, logger)
-        {
+        let area_key = match derive_kdf_key(kdf, passphrase, area.key_size, argon2_mem, logger) {
             Ok(k) => k,
             Err(e) => {
                 last_err = Some(e);
@@ -1665,12 +1761,6 @@ fn unlock_luks2_with_keyslots_logged<R: Read + Seek>(
             .unwrap_or("0")
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid segment iv_tweak"))?;
-
-        let t_drop = logger.and_then(Logger::timer_start);
-        drop(argon2_mem);
-        if let Some(l) = logger {
-            l.log_timing("luks2.argon2_drop_wipe", t_drop);
-        }
 
         return Ok(Some(UnlockedVolume {
             luks_version: 2,
@@ -2486,5 +2576,20 @@ mod tests {
             .map(|(id, _)| id.as_str())
             .collect();
         assert_eq!(explicit_ordered, vec!["0"]);
+    }
+
+    #[test]
+    fn argon2_scratch_prealloc_cancel_and_async_drop() {
+        let mut scratch = Argon2Scratch::new();
+        assert!(!scratch.ensure_blocks_cancellable(200_000, || true));
+        assert!(scratch.0.is_empty());
+
+        assert!(scratch.ensure_blocks_cancellable(64, || false));
+        assert_eq!(scratch.0.len(), 64);
+
+        let handle = scratch.drop_async().expect("non-empty scratch spawns wipe");
+        handle.join().unwrap();
+
+        assert!(Argon2Scratch::new().drop_async().is_none());
     }
 }

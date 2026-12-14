@@ -648,8 +648,8 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
         let rx = Arc::new(Mutex::new(rx));
         let workers = thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 8);
+            .unwrap_or(4)
+            .clamp(4, 8);
         for _ in 0..workers {
             let rx_w = Arc::clone(&rx);
             let snap_w = Arc::clone(&snap);

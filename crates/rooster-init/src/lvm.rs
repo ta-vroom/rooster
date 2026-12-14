@@ -1,4 +1,7 @@
-use crate::blkid::{ReadAt, is_zero_size_block_dev, read_at, read_at_up_to, read_uevent_info};
+use crate::blkid::{
+    ReadAt, is_skippable_array_block_dev, is_zero_size_block_dev, read_at, read_at_up_to,
+    read_uevent_info,
+};
 use crate::dm::{self, DmTarget};
 use crate::log::{Logger, debug_log};
 use crate::modules::{KernelBackend, ModuleLoader};
@@ -638,7 +641,10 @@ pub fn assemble_lvm(
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if non_lvm_cache.contains(&name) || is_zero_size_block_dev(&name) {
+        if is_skippable_array_block_dev(&name)
+            || non_lvm_cache.contains(&name)
+            || is_zero_size_block_dev(&name)
+        {
             continue;
         }
         let (Some(maj_min), _, _) = read_uevent_info(&name) else {
