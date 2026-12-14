@@ -1173,6 +1173,69 @@ fn mmap_argon2_blocks(block_count: usize) -> io::Result<(*mut Argon2Block, usize
     }
 }
 
+fn zero_slice(chunk: &mut [u8]) {
+    // SAFETY: `chunk` is a valid exclusive mutable byte slice.
+    unsafe {
+        std::ptr::write_bytes(chunk.as_mut_ptr(), 0, chunk.len());
+    }
+    std::hint::black_box(chunk.as_mut_ptr());
+}
+
+fn zero_argon2_bytes(ptr: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+
+    const PARALLEL_WIPE_MIN_BYTES: usize = 16 * 1024 * 1024;
+    const MIN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_WIPE_WORKERS: usize = 8;
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(MAX_WIPE_WORKERS)
+        .min((len / MIN_CHUNK_BYTES).max(1));
+
+    // SAFETY: Caller guarantees `ptr` is valid for writes of `len` bytes.
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+    if len < PARALLEL_WIPE_MIN_BYTES || workers <= 1 {
+        zero_slice(slice);
+    } else {
+        let chunk_size = len.div_ceil(workers).next_multiple_of(4096);
+        #[derive(Clone, Copy)]
+        struct SendPtr(*mut u8);
+        // SAFETY: Each worker receives a disjoint byte range of `slice` for the duration of `scope`.
+        unsafe impl Send for SendPtr {}
+
+        std::thread::scope(|s| {
+            let mut chunks = slice.chunks_mut(chunk_size);
+            let first = chunks.next();
+            for chunk in chunks {
+                let chunk_ptr = SendPtr(chunk.as_mut_ptr());
+                let chunk_len = chunk.len();
+                if std::thread::Builder::new()
+                    .spawn_scoped(s, move || {
+                        let ptr = chunk_ptr;
+                        // SAFETY: Disjoint sub-slice of `slice` exclusively owned by this scoped task.
+                        let sub = unsafe { std::slice::from_raw_parts_mut(ptr.0, chunk_len) };
+                        zero_slice(sub);
+                    })
+                    .is_err()
+                {
+                    // SAFETY: Thread spawn failed, so no worker accesses this disjoint range.
+                    let sub = unsafe { std::slice::from_raw_parts_mut(chunk_ptr.0, chunk_len) };
+                    zero_slice(sub);
+                }
+            }
+            if let Some(first_chunk) = first {
+                zero_slice(first_chunk);
+            }
+        });
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    std::hint::black_box(ptr);
+}
+
 impl Argon2Scratch {
     pub(crate) fn new() -> Self {
         Self {
@@ -1191,11 +1254,7 @@ impl Argon2Scratch {
         let wipe_blocks = self.dirty_blocks.min(self.cap_blocks);
         if wipe_blocks > 0 {
             let wipe_bytes = wipe_blocks * std::mem::size_of::<Argon2Block>();
-            // SAFETY: `self.ptr` points to `self.mapped_bytes >= wipe_bytes` readable/writable bytes.
-            unsafe {
-                std::ptr::write_bytes(self.ptr.cast::<u8>(), 0, wipe_bytes);
-            }
-            std::hint::black_box(self.ptr);
+            zero_argon2_bytes(self.ptr.cast::<u8>(), wipe_bytes);
         }
         // SAFETY: `self.ptr` was returned by `mmap_argon2_blocks` with `self.mapped_bytes` size.
         unsafe {
@@ -2912,5 +2971,17 @@ mod tests {
         handle.join().unwrap();
 
         assert!(Argon2Scratch::new().drop_async().is_none());
+    }
+
+    #[test]
+    fn zero_argon2_bytes_wipes_small_and_parallel_buffers() {
+        let mut small = vec![0xAAu8; 8192];
+        zero_argon2_bytes(small.as_mut_ptr(), small.len());
+        assert!(small.iter().all(|&b| b == 0));
+
+        // Exercise the parallel wipe path (>= 16 MiB) including a non-page-aligned tail.
+        let mut large = vec![0xAAu8; 16 * 1024 * 1024 + 123];
+        zero_argon2_bytes(large.as_mut_ptr(), large.len());
+        assert!(large.iter().all(|&b| b == 0));
     }
 }
