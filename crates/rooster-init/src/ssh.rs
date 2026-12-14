@@ -1835,7 +1835,12 @@ fn send_channel_data(transport: &mut SshTransport, peer_chan: u32, data: &[u8]) 
     transport.send_packet(&pkt)
 }
 
-fn close_channel_cleanly(transport: &mut SshTransport, peer_chan: u32) -> io::Result<()> {
+fn close_channel_cleanly(
+    transport: &mut SshTransport,
+    peer_chan: u32,
+    logger: &Logger,
+) -> io::Result<()> {
+    let t_close = logger.timer_start();
     let mut exit_req = Vec::new();
     exit_req.push(SSH_MSG_CHANNEL_REQUEST);
     write_u32(&mut exit_req, peer_chan);
@@ -1871,6 +1876,7 @@ fn close_channel_cleanly(transport: &mut SshTransport, peer_chan: u32) -> io::Re
             Ok(ReadPacketResult::Eof) | Err(_) => break,
         }
     }
+    logger.log_timing("ssh.client_close_channel", t_close);
     Ok(())
 }
 
@@ -1890,6 +1896,7 @@ fn handle_ssh_client(
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
 
+    let t_kex = logger.timer_start();
     let banner_wire = format!("{SERVER_BANNER}\r\n");
     stream.write_all(banner_wire.as_bytes())?;
     stream.flush()?;
@@ -1897,6 +1904,7 @@ fn handle_ssh_client(
     let client_banner = read_banner(&mut stream)?;
     let mut transport = SshTransport::new(stream);
     let sec_info = perform_kex_and_auth(&mut transport, &client_banner, host_key, authorized_keys)?;
+    logger.log_timing("ssh.client_kex_and_auth", t_kex);
     logger.info(&format!("authenticated SSH unlock client from {peer}"));
     if sec_info.kex == KexKind::EcdhNistP256 {
         logger.warn(&format!(
@@ -1911,6 +1919,7 @@ fn handle_ssh_client(
     }
 
     // Wait for session channel open + shell/exec request.
+    let t_chan = logger.timer_start();
     let mut peer_chan: Option<u32> = None;
     let mut has_pty = false;
 
@@ -1999,6 +2008,7 @@ fn handle_ssh_client(
     }
 
     let peer_chan = peer_chan.ok_or_else(|| io::Error::other("missing channel"))?;
+    logger.log_timing("ssh.client_channel_open", t_chan);
     transport
         .stream
         .set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -2027,6 +2037,7 @@ fn handle_ssh_client(
     }
     let mut line_buf = Zeroizing::new(Vec::<u8>::new());
     let mut last_prompted_vol: Option<usize> = None;
+    let mut first_prompt_logged = false;
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -2035,10 +2046,15 @@ fn handle_ssh_client(
                 peer_chan,
                 format!("All encrypted volumes unlocked.{newline}").as_bytes(),
             )?;
-            let _ = close_channel_cleanly(&mut transport, peer_chan);
+            let _ = close_channel_cleanly(&mut transport, peer_chan, logger);
             return Ok(());
         }
 
+        let t_wait = if !first_prompt_logged {
+            logger.timer_start()
+        } else {
+            None
+        };
         let current_prompt = {
             let (lock, cv) = &**state;
             let mut guard = lock.lock().unwrap();
@@ -2053,6 +2069,10 @@ fn handle_ssh_client(
                 guard = g;
             }
         };
+        if !first_prompt_logged {
+            logger.log_timing("ssh.client_wait_first_prompt", t_wait);
+            first_prompt_logged = true;
+        }
 
         let Some((vol_idx, prompt_text)) = current_prompt else {
             send_channel_data(
@@ -2060,7 +2080,7 @@ fn handle_ssh_client(
                 peer_chan,
                 format!("All encrypted volumes unlocked.{newline}").as_bytes(),
             )?;
-            let _ = close_channel_cleanly(&mut transport, peer_chan);
+            let _ = close_channel_cleanly(&mut transport, peer_chan, logger);
             return Ok(());
         };
 
@@ -2123,11 +2143,11 @@ fn handle_ssh_client(
                                     peer_chan,
                                     format!("All encrypted volumes unlocked.{newline}").as_bytes(),
                                 )?;
-                                let _ = close_channel_cleanly(&mut transport, peer_chan);
+                                let _ = close_channel_cleanly(&mut transport, peer_chan, logger);
                                 return Ok(());
                             }
                             if std::time::Instant::now() >= wait_deadline {
-                                let _ = close_channel_cleanly(&mut transport, peer_chan);
+                                let _ = close_channel_cleanly(&mut transport, peer_chan, logger);
                                 return Ok(());
                             }
                             thread::sleep(Duration::from_millis(20));
@@ -2201,7 +2221,8 @@ fn handle_ssh_client(
                                     line_buf.pop();
                                 }
                                 0x03 | 0x04 => {
-                                    let _ = close_channel_cleanly(&mut transport, peer_chan);
+                                    let _ =
+                                        close_channel_cleanly(&mut transport, peer_chan, logger);
                                     return Ok(());
                                 }
                                 _ => {

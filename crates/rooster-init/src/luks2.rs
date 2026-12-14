@@ -1,3 +1,4 @@
+use crate::log::Logger;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256, Block};
 use argon2::{Algorithm, Argon2, Block as Argon2Block, Params, Version};
@@ -949,6 +950,7 @@ fn derive_kdf_key(
     passphrase: &[u8],
     key_len: usize,
     argon2_mem: &mut Argon2Scratch,
+    logger: Option<&Logger>,
 ) -> io::Result<Zeroizing<Vec<u8>>> {
     let salt = BASE64
         .decode(kdf.salt.as_bytes())
@@ -975,27 +977,39 @@ fn derive_kdf_key(
                 io::Error::new(io::ErrorKind::InvalidData, format!("argon2 params: {e}"))
             })?;
             let block_count = params.block_count();
+            let t_alloc = logger.and_then(Logger::timer_start);
             if argon2_mem.0.len() < block_count {
                 argon2_mem.0.resize(block_count, Argon2Block::new());
             }
+            if let Some(l) = logger {
+                l.log_timing("luks2.argon2_alloc", t_alloc);
+            }
             let argon = Argon2::new(alg, Version::V0x13, params);
-            argon
-                .hash_password_into_with_memory(
-                    passphrase,
-                    &salt,
-                    &mut out,
-                    &mut argon2_mem.0[..block_count],
-                )
-                .map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
-                })?;
+            let t_compute = logger.and_then(Logger::timer_start);
+            let res = argon.hash_password_into_with_memory(
+                passphrase,
+                &salt,
+                &mut out,
+                &mut argon2_mem.0[..block_count],
+            );
+            if let Some(l) = logger {
+                l.log_timing("luks2.argon2_compute", t_compute);
+            }
+            res.map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("argon2 derive: {e}"))
+            })?;
         }
         "pbkdf2" => {
             let hash = kdf.hash.as_deref().unwrap_or("sha256");
             let iterations = kdf.iterations.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing pbkdf2 iterations")
             })?;
-            derive_pbkdf2(hash, passphrase, &salt, iterations, &mut out)?;
+            let t_pbkdf2 = logger.and_then(Logger::timer_start);
+            let res = derive_pbkdf2(hash, passphrase, &salt, iterations, &mut out);
+            if let Some(l) = logger {
+                l.log_timing("luks2.pbkdf2_kdf", t_pbkdf2);
+            }
+            res?;
         }
         other => {
             return Err(io::Error::new(
@@ -1429,6 +1443,7 @@ pub fn unlock_luks1_with_keyslots<R: Read + Seek>(
     Ok(None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn unlock_luks2<R: Read + Seek>(
     reader: &mut R,
     header: &Luks2Header,
@@ -1442,9 +1457,18 @@ pub fn unlock_luks<R: Read + Seek>(
     header: &LuksHeader,
     passphrase: &[u8],
 ) -> io::Result<Option<UnlockedVolume>> {
+    unlock_luks_logged(reader, header, passphrase, None)
+}
+
+pub(crate) fn unlock_luks_logged<R: Read + Seek>(
+    reader: &mut R,
+    header: &LuksHeader,
+    passphrase: &[u8],
+    logger: Option<&Logger>,
+) -> io::Result<Option<UnlockedVolume>> {
     match header {
         LuksHeader::V1(h) => unlock_luks1(reader, h, passphrase),
-        LuksHeader::V2(h) => unlock_luks2(reader, h, passphrase),
+        LuksHeader::V2(h) => unlock_luks2_with_keyslots_logged(reader, h, passphrase, None, logger),
     }
 }
 
@@ -1499,11 +1523,22 @@ fn ordered_luks2_keyslots<'a>(
     non_token
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
     reader: &mut R,
     header: &Luks2Header,
     passphrase: &[u8],
     allowed_keyslots: Option<&[String]>,
+) -> io::Result<Option<UnlockedVolume>> {
+    unlock_luks2_with_keyslots_logged(reader, header, passphrase, allowed_keyslots, None)
+}
+
+fn unlock_luks2_with_keyslots_logged<R: Read + Seek>(
+    reader: &mut R,
+    header: &Luks2Header,
+    passphrase: &[u8],
+    allowed_keyslots: Option<&[String]>,
+    logger: Option<&Logger>,
 ) -> io::Result<Option<UnlockedVolume>> {
     let mut last_err: Option<io::Error> = None;
     let mut argon2_mem = Argon2Scratch(Vec::new());
@@ -1544,7 +1579,8 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
             continue;
         }
 
-        let area_key = match derive_kdf_key(kdf, passphrase, area.key_size, &mut argon2_mem) {
+        let area_key = match derive_kdf_key(kdf, passphrase, area.key_size, &mut argon2_mem, logger)
+        {
             Ok(k) => k,
             Err(e) => {
                 last_err = Some(e);
@@ -1552,6 +1588,7 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
             }
         };
 
+        let t_xts_af = logger.and_then(Logger::timer_start);
         let mut split_buf = Zeroizing::new(vec![0u8; split_key_size]);
         reader.seek(SeekFrom::Start(area_offset))?;
         reader.read_exact(&mut split_buf)?;
@@ -1569,7 +1606,11 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
             }
         };
         split_buf.zeroize();
+        if let Some(l) = logger {
+            l.log_timing("luks2.xts_and_af_merge", t_xts_af);
+        }
 
+        let t_digest = logger.and_then(Logger::timer_start);
         let matched = match verify_digest(digest_entry, &volume_key) {
             Ok(m) => m,
             Err(e) => {
@@ -1577,6 +1618,9 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
                 continue;
             }
         };
+        if let Some(l) = logger {
+            l.log_timing("luks2.verify_digest", t_digest);
+        }
 
         if !matched {
             continue;
@@ -1621,6 +1665,12 @@ pub fn unlock_luks2_with_keyslots<R: Read + Seek>(
             .unwrap_or("0")
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid segment iv_tweak"))?;
+
+        let t_drop = logger.and_then(Logger::timer_start);
+        drop(argon2_mem);
+        if let Some(l) = logger {
+            l.log_timing("luks2.argon2_drop_wipe", t_drop);
+        }
 
         return Ok(Some(UnlockedVolume {
             luks_version: 2,

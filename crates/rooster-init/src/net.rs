@@ -776,7 +776,9 @@ pub fn bring_up_network(
         ));
     }
 
+    let t_mods = logger.timer_start();
     load_network_modules(loader, logger);
+    logger.log_timing("net.load_modules", t_mods);
 
     let inet_sock = open_inet_dgram()?;
     // Bring up loopback best-effort.
@@ -787,12 +789,16 @@ pub fn bring_up_network(
         IpConfig::Off => unreachable!(),
     };
 
+    let t_iface = logger.timer_start();
     let iface = find_network_interface(requested_iface, loader, listener, timeout, logger)?;
+    logger.log_timing("net.find_iface", t_iface);
     logger.info(&format!("bringing up network interface {iface}"));
     set_iface_flags(&inet_sock, &iface, libc::IFF_UP as i16, 0)?;
 
     let carrier_wait = timeout.min(Duration::from_secs(5));
+    let t_carrier = logger.timer_start();
     wait_for_carrier(&inet_sock, &iface, carrier_wait, logger);
+    logger.log_timing("net.wait_carrier", t_carrier);
 
     let configured = match ip_cfg {
         IpConfig::Static {
@@ -803,6 +809,7 @@ pub fn bring_up_network(
             hostname,
             ..
         } => {
+            let t_static = logger.timer_start();
             set_iface_ipv4(&inet_sock, &iface, *address, *prefix_len)?;
             if let Some(gw) = gateway {
                 add_default_gateway(&inet_sock, &iface, *gw)?;
@@ -810,6 +817,7 @@ pub fn bring_up_network(
             if let Some(host) = hostname {
                 set_system_hostname(host, logger);
             }
+            logger.log_timing("net.static_ip", t_static);
             ConfiguredNetwork {
                 interface: iface.clone(),
                 address: *address,
@@ -818,7 +826,12 @@ pub fn bring_up_network(
                 dns: *dns,
             }
         }
-        IpConfig::Dhcp { .. } => run_dhcpv4(&inet_sock, &iface, timeout, logger)?,
+        IpConfig::Dhcp { .. } => {
+            let t_dhcp = logger.timer_start();
+            let cfg = run_dhcpv4(&inet_sock, &iface, timeout, logger)?;
+            logger.log_timing("net.dhcpv4", t_dhcp);
+            cfg
+        }
         IpConfig::Off => unreachable!(),
     };
 

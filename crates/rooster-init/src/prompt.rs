@@ -674,10 +674,22 @@ pub fn coordinate_luks_unlock(
                         continue;
                     }
                     attempts += 1;
-                    match luks2::unlock_luks(&mut hdr_file, header, attempt.passphrase.as_bytes()) {
+                    let t_kdf = logger.timer_start();
+                    let unlock_res = luks2::unlock_luks_logged(
+                        &mut hdr_file,
+                        header,
+                        attempt.passphrase.as_bytes(),
+                        Some(logger),
+                    );
+                    logger.log_timing(&format!("luks.{}.ssh_unlock_kdf", mapping.name), t_kdf);
+                    match unlock_res {
                         Ok(Some(vol)) => {
                             let _ = attempt.responder.send(UnlockOutcome::Unlocked);
                             cancel_ssh.cancel();
+                            logger.log_timing_mark(&format!(
+                                "luks.{}.ssh_unlock_signaled",
+                                mapping.name
+                            ));
                             let _ = tx_ssh.send(vol);
                             break;
                         }
@@ -960,7 +972,12 @@ pub fn coordinate_luks_unlock(
                                 break;
                             }
                         };
-                        match luks2::unlock_luks(&mut hdr_file, header, pass.as_bytes()) {
+                        match luks2::unlock_luks_logged(
+                            &mut hdr_file,
+                            header,
+                            pass.as_bytes(),
+                            Some(logger),
+                        ) {
                             Ok(Some(vol)) => {
                                 cancel.cancel();
                                 let _ = tx.send(vol);
@@ -996,6 +1013,7 @@ pub fn coordinate_luks_unlock(
         cancel.cancel();
     });
 
+    logger.log_timing_mark(&format!("luks.{}.prompt_scope_exit", mapping.name));
     Ok(rx.try_recv().ok())
 }
 

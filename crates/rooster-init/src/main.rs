@@ -704,6 +704,7 @@ fn mount_extra_mounts(
 ) -> io::Result<()> {
     let mounts = merge_extra_mounts(&config.mounts, &params.mounts);
     for m in mounts {
+        let t_mount = logger.timer_start();
         let res = (|| -> io::Result<()> {
             let target_path = resolve_newroot_target(Path::new("/newroot"), &m.target)?;
             let target_str = target_path.to_string_lossy().into_owned();
@@ -815,8 +816,11 @@ fn mount_extra_mounts(
         })();
 
         match res {
-            Ok(()) => {}
+            Ok(()) => {
+                logger.log_timing(&format!("mount.{}", m.target), t_mount);
+            }
             Err(e) if !m.required => {
+                logger.log_timing(&format!("mount.{} (failed-optional)", m.target), t_mount);
                 logger.warn(&format!(
                     "optional mount {} -> {} failed ({e}); continuing",
                     m.source, m.target
@@ -1330,6 +1334,7 @@ fn run_pre_switch_root_hooks(
     for (idx, hook) in hooks.iter().enumerate() {
         match hook {
             InitHook::Path(path) => {
+                let t_hook = logger.timer_start();
                 debug_log!(
                     logger,
                     "running pre-switch_root hook {} {}",
@@ -1355,12 +1360,14 @@ fn run_pre_switch_root_hooks(
                         "pre-switch_root hook '{path}' exited with {status}"
                     )));
                 }
+                logger.log_timing(&format!("hook.{path}"), t_hook);
             }
             InitHook::Structured(spec) => {
                 let hook_label = spec
                     .name
                     .as_deref()
                     .unwrap_or_else(|| spec.action.default_name());
+                let t_hook = logger.timer_start();
                 debug_log!(logger, "running built-in hook '{hook_label}'");
                 match &spec.action {
                     HookActionSpec::Tmpfiles(cfg) => {
@@ -1371,6 +1378,7 @@ fn run_pre_switch_root_hooks(
                     }
                     HookActionSpec::Exec(cfg) => run_exec_hook(cfg, newroot, init_path, logger)?,
                 }
+                logger.log_timing(&format!("hook.{hook_label}"), t_hook);
             }
         }
     }
@@ -1741,6 +1749,7 @@ fn unlock_luks_mappings(
             "waiting for encrypted device {:?} -> {}",
             mapping.device, mapping.name
         ));
+        let t_discover = logger.timer_start();
         let probe = discover_block_device(
             &mapping.device,
             probe_opts,
@@ -1757,6 +1766,10 @@ fn unlock_luks_mappings(
                 format!("timed out waiting for LUKS device ({:?})", mapping.device),
             )
         })?;
+        logger.log_timing(
+            &format!("luks.{}.discover_device", mapping.name),
+            t_discover,
+        );
 
         let maj_min = probe.major_minor.ok_or_else(|| {
             io::Error::new(
@@ -1768,6 +1781,7 @@ fn unlock_luks_mappings(
             )
         })?;
 
+        let t_hdr = logger.timer_start();
         let (header_path, temp_header) = resolve_luks_header_path(
             mapping,
             &probe.dev_path,
@@ -1794,6 +1808,7 @@ fn unlock_luks_mappings(
                 return Err(e);
             }
         };
+        logger.log_timing(&format!("luks.{}.parse_header", mapping.name), t_hdr);
         debug_log!(
             logger,
             "LUKS{} header on {}: uuid={} label={:?}",
@@ -1807,6 +1822,7 @@ fn unlock_luks_mappings(
             mapping, vol_idx, probe_opts, params, config, loader, listener, timeout, logger,
         );
 
+        let t_coord = logger.timer_start();
         let unlocked_res = prompt::coordinate_luks_unlock(
             &probe.dev_path,
             &header_path,
@@ -1823,6 +1839,7 @@ fn unlock_luks_mappings(
             loader,
             logger,
         );
+        logger.log_timing(&format!("luks.{}.coordinate_unlock", mapping.name), t_coord);
         if let Some(ref tmp) = temp_header {
             let _ = stdfs::remove_file(tmp);
         }
@@ -1839,10 +1856,22 @@ fn unlock_luks_mappings(
             )
         })?;
 
+        let t_dm_mods = logger.timer_start();
         load_dm_crypt_modules(&vol.cipher, loader, logger);
+        logger.log_timing(
+            &format!("luks.{}.load_dm_crypt_modules", mapping.name),
+            t_dm_mods,
+        );
+        let t_dm_ctrl = logger.timer_start();
         wait_for_dm_control()?;
+        logger.log_timing(&format!("luks.{}.wait_dm_control", mapping.name), t_dm_ctrl);
 
+        let t_dm_act = logger.timer_start();
         let mapper_path = dm::activate_crypt_device(mapping, &probe.dev_path, maj_min, &vol)?;
+        logger.log_timing(
+            &format!("luks.{}.activate_dm_crypt", mapping.name),
+            t_dm_act,
+        );
         logger.info(&format!(
             "unlocked LUKS{} volume {} -> {}",
             vol.luks_version,
@@ -1929,6 +1958,7 @@ fn start_ssh_unlock_server(
     timeout: Duration,
     logger: &Logger,
 ) -> Option<SshUnlockServer> {
+    let t_auth = logger.timer_start();
     let mut authorized_keys = Vec::new();
     for (idx, source_spec) in auth_keys_sources.iter().enumerate() {
         let Some(parsed_src) = parse_ssh_authorized_keys_spec(source_spec) else {
@@ -1992,11 +2022,13 @@ fn start_ssh_unlock_server(
         }
     }
 
+    logger.log_timing("ssh.load_authorized_keys", t_auth);
     if authorized_keys.is_empty() {
         logger.warn("SSH unlock enabled but no valid authorized_keys loaded from any source");
         return None;
     }
 
+    let t_hk = logger.timer_start();
     let host_key = if let Some(hk_path) = host_key_path {
         match stdfs::read_to_string(hk_path).and_then(|pem| parse_openssh_private_key(&pem)) {
             Ok(hk) => hk,
@@ -2010,9 +2042,16 @@ fn start_ssh_unlock_server(
     } else {
         HostKey::generate_ephemeral_ecdsa_p384().ok()?
     };
+    logger.log_timing("ssh.load_or_gen_host_key", t_hk);
 
+    let t_bind = logger.timer_start();
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
-    match SshUnlockServer::start(bind_addr, authorized_keys, host_key, Logger::new(debug)) {
+    let srv = match SshUnlockServer::start(
+        bind_addr,
+        authorized_keys,
+        host_key,
+        Logger::with_start(debug, logger.boot_start()),
+    ) {
         Ok(srv) => Some(srv),
         Err(e) => {
             logger.warn(&format!(
@@ -2020,7 +2059,9 @@ fn start_ssh_unlock_server(
             ));
             None
         }
-    }
+    };
+    logger.log_timing("ssh.bind_listen", t_bind);
+    srv
 }
 
 #[cfg(feature = "verity")]
@@ -2094,6 +2135,7 @@ fn activate_verity_and_mount(
     timeout: Duration,
     logger: &Logger,
 ) -> io::Result<(PathBuf, libc::c_ulong)> {
+    let t_vdev = logger.timer_start();
     let data_probe = discover_block_device(
         data_spec, probe_opts, params, config, loader, listener, timeout, logger,
     )
@@ -2135,6 +2177,7 @@ fn activate_verity_and_mount(
             ),
         )
     })?;
+    logger.log_timing("verity.discover_devices", t_vdev);
 
     let mut hash_file = stdfs::File::open(&hash_probe.dev_path)?;
     let sb = verity::parse_verity_superblock(&mut hash_file, hash_offset)?;
@@ -2152,9 +2195,12 @@ fn activate_verity_and_mount(
         hash_start_block
     );
 
+    let t_vmods = logger.timer_start();
     load_dm_verity_modules(&sb.algorithm, loader, logger);
     wait_for_dm_control()?;
+    logger.log_timing("verity.load_modules", t_vmods);
 
+    let t_vdm = logger.timer_start();
     let (key_desc, added_key_id) = if let Some(sig) = root_hash_sig {
         let (desc, key_id) = verity::load_verity_sig_key(verity_name, sig)?;
         debug_log!(
@@ -2182,6 +2228,7 @@ fn activate_verity_and_mount(
     }
 
     let (mapper_path, dm_node_name) = activate_res?;
+    logger.log_timing("verity.activate_dm", t_vdm);
 
     logger.info(&format!(
         "activated dm-verity device {} (data={}, hash={})",
@@ -2191,6 +2238,7 @@ fn activate_verity_and_mount(
     ));
 
     let mount_res = (|| -> io::Result<libc::c_ulong> {
+        let t_vmount = logger.timer_start();
         let mut verity_probe = probe_block_device(&dm_node_name).unwrap_or(DeviceProbe {
             dev_path: mapper_path.clone(),
             fs: None,
@@ -2203,7 +2251,11 @@ fn activate_verity_and_mount(
         verity_probe.dev_path = mapper_path.clone();
 
         let flags = mount_root(&verity_probe, params, true, loader, logger)?;
+        logger.log_timing("verity.probe_and_mount_root", t_vmount);
+
+        let t_vinit = logger.timer_start();
         verify_mounted_init(&params.init)?;
+        logger.log_timing("verity.verify_init", t_vinit);
         Ok(flags)
     })();
 
@@ -2618,6 +2670,7 @@ fn maybe_resume_from_hibernation(
 }
 
 fn run() -> io::Result<()> {
+    let boot_start = Instant::now();
     fs::mount_virtual_filesystems()?;
 
     let config = read_init_config();
@@ -2625,8 +2678,9 @@ fn run() -> io::Result<()> {
     let params = parse_cmdline(&cmdline_str);
 
     let debug = config.debug || params.debug;
-    let logger = Logger::new(debug);
+    let logger = Logger::with_start(debug, boot_start);
     logger.debug("rooster-init starting");
+    logger.log_timing("init.setup", Some(boot_start));
     let features_str = compiled_features_str();
     debug_log!(
         &logger,
@@ -2649,10 +2703,14 @@ fn run() -> io::Result<()> {
         KernelBackend,
     );
 
-    for m in &config.modules_force_load {
-        if let Err(e) = loader.load_module(m, Some(&logger)) {
-            logger.warn(&format!("force-load module '{m}' failed: {e}"));
+    if !config.modules_force_load.is_empty() {
+        let t_force = logger.timer_start();
+        for m in &config.modules_force_load {
+            if let Err(e) = loader.load_module(m, Some(&logger)) {
+                logger.warn(&format!("force-load module '{m}' failed: {e}"));
+            }
         }
+        logger.log_timing("init.force_load_modules", t_force);
     }
 
     if let Some(ref fstype) = params.rootfstype {
@@ -2687,6 +2745,7 @@ fn run() -> io::Result<()> {
 
     let gpt_auto_probe = if gpt_auto_needed {
         logger.info("probing GPT discoverable root partition");
+        let t_gpt = logger.timer_start();
         let probe = discover_block_device(
             &RootSpec::GptAuto,
             probe_opts,
@@ -2703,6 +2762,7 @@ fn run() -> io::Result<()> {
                 "timed out waiting for GPT autodiscovered root device (or pass root=)",
             )
         })?;
+        logger.log_timing("init.gpt_auto_discover", t_gpt);
         logger.info(&format!(
             "discovered GPT root partition {}",
             probe.dev_path.display()
@@ -2716,7 +2776,8 @@ fn run() -> io::Result<()> {
     let gpt_auto_verity = if params.verity.enabled != Some(false)
         && let Some(ref root_probe) = gpt_auto_probe
     {
-        discover_gpt_auto_verity(
+        let t_gv = logger.timer_start();
+        let res = discover_gpt_auto_verity(
             root_probe,
             probe_opts,
             &params,
@@ -2725,7 +2786,9 @@ fn run() -> io::Result<()> {
             &listener,
             timeout,
             &logger,
-        )?
+        )?;
+        logger.log_timing("init.gpt_auto_verity_discover", t_gv);
+        res
     } else {
         None
     };
@@ -2800,15 +2863,19 @@ fn run() -> io::Result<()> {
 
     #[cfg(feature = "net")]
     let mut configured_net = if let Some(ref ip_cfg) = net_cfg {
+        let t_net = logger.timer_start();
         let _ = listener.ensure_started_with_buses(loader.alias_bus_prefixes());
         let net_timeout = Duration::from_secs(config.network.timeout_secs.max(1));
-        match net::bring_up_network(ip_cfg, &mut loader, &listener, net_timeout, &logger) {
-            Ok(net) => Some(net),
-            Err(e) => {
-                logger.warn(&format!("early network bring-up failed: {e}"));
-                None
-            }
-        }
+        let net_res =
+            match net::bring_up_network(ip_cfg, &mut loader, &listener, net_timeout, &logger) {
+                Ok(net) => Some(net),
+                Err(e) => {
+                    logger.warn(&format!("early network bring-up failed: {e}"));
+                    None
+                }
+            };
+        logger.log_timing("init.network_bringup", t_net);
+        net_res
     } else {
         None
     };
@@ -2816,7 +2883,8 @@ fn run() -> io::Result<()> {
     #[cfg(feature = "ssh")]
     let mut ssh_server = if configured_net.is_some() {
         if let Some((port, ref auth_keys_sources, ref host_key_path)) = ssh_cfg {
-            start_ssh_unlock_server(
+            let t_ssh = logger.timer_start();
+            let srv = start_ssh_unlock_server(
                 port,
                 auth_keys_sources,
                 host_key_path.as_deref(),
@@ -2828,7 +2896,9 @@ fn run() -> io::Result<()> {
                 &listener,
                 timeout,
                 &logger,
-            )
+            );
+            logger.log_timing("init.ssh_server_start", t_ssh);
+            srv
         } else {
             None
         }
@@ -2842,22 +2912,31 @@ fn run() -> io::Result<()> {
     let network_available = false;
 
     #[cfg(feature = "luks2")]
-    let unlock_res = unlock_luks_mappings(
-        &effective_luks_mappings,
-        probe_opts,
-        &params,
-        &config,
-        params.luks_tpm2,
-        params.luks_fido2,
-        params.luks_clevis,
-        network_available,
-        #[cfg(feature = "ssh")]
-        ssh_server.as_ref(),
-        &mut loader,
-        &listener,
-        timeout,
-        &logger,
-    );
+    let unlock_res = {
+        let t_luks = if effective_luks_mappings.is_empty() {
+            None
+        } else {
+            logger.timer_start()
+        };
+        let res = unlock_luks_mappings(
+            &effective_luks_mappings,
+            probe_opts,
+            &params,
+            &config,
+            params.luks_tpm2,
+            params.luks_fido2,
+            params.luks_clevis,
+            network_available,
+            #[cfg(feature = "ssh")]
+            ssh_server.as_ref(),
+            &mut loader,
+            &listener,
+            timeout,
+            &logger,
+        );
+        logger.log_timing("init.luks_unlock_all", t_luks);
+        res
+    };
     #[cfg(not(feature = "luks2"))]
     let unlock_res: io::Result<()> = if has_luks_mappings {
         Err(io::Error::new(
@@ -2870,12 +2949,16 @@ fn run() -> io::Result<()> {
 
     #[cfg(feature = "ssh")]
     if let Some(mut srv) = ssh_server.take() {
+        let t_ssh_down = logger.timer_start();
         srv.finish_and_shutdown();
+        logger.log_timing("init.ssh_server_shutdown", t_ssh_down);
     }
     #[cfg(feature = "net")]
     if let Some(net) = configured_net.take() {
         if config.network.teardown {
+            let t_net_down = logger.timer_start();
             net::teardown_network(&net, &logger);
+            logger.log_timing("init.network_teardown", t_net_down);
         } else {
             logger.debug(&format!(
                 "keeping network interface {} up across switch_root (network.teardown = false)",
@@ -2887,6 +2970,7 @@ fn run() -> io::Result<()> {
     unlock_res?;
 
     if has_luks_mappings {
+        let t_asm = logger.timer_start();
         let mut storage_cache = StorageScanCache::default();
         assemble_storage(
             &params,
@@ -2897,6 +2981,7 @@ fn run() -> io::Result<()> {
             &mut storage_cache,
             &logger,
         );
+        logger.log_timing("init.post_luks_assemble_storage", t_asm);
     }
 
     maybe_resume_from_hibernation(
@@ -2909,6 +2994,7 @@ fn run() -> io::Result<()> {
         &logger,
     );
 
+    let t_root = logger.timer_start();
     let _root_mount_flags = if let Some(ref root_hash) = single_verity_hash {
         #[cfg(feature = "verity")]
         {
@@ -3012,7 +3098,9 @@ fn run() -> io::Result<()> {
             mount_root(&probe, &params, false, &mut loader, &logger)?
         }
     };
+    logger.log_timing("init.root_mount", t_root);
 
+    let t_extra = logger.timer_start();
     mount_extra_mounts(
         &params,
         &config,
@@ -3022,7 +3110,9 @@ fn run() -> io::Result<()> {
         timeout,
         &logger,
     )?;
+    logger.log_timing("init.extra_mounts", t_extra);
 
+    let t_hooks = logger.timer_start();
     run_pre_switch_root_hooks(
         &config.pre_switch_root_hooks,
         Path::new("/newroot"),
@@ -3030,8 +3120,10 @@ fn run() -> io::Result<()> {
         &mut loader,
         &logger,
     )?;
+    logger.log_timing("init.pre_switch_root_hooks", t_hooks);
 
     let init_args = vec![params.init.clone()];
+    logger.log_timing_mark("init.pre_switch_root");
     debug_log!(&logger, "switching root to {}", params.init);
     listener.stop();
     switch_root::switch_root("/newroot", &params.init, &init_args)
