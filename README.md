@@ -216,10 +216,64 @@ cargo test --workspace
 After building the release binaries (see [Building](#building)), run the end-to-end QEMU boot tests under [`tests/`](tests/) (requires `qemu-system-x86_64`, `e2fsprogs`, `sfdisk`, `cryptsetup`, `swtpm`/`tpm2-tools`, `openssh-client`, `lvm2`, `mdadm`, `busybox-static`, and a readable kernel image in `/boot/vmlinuz-*`):
 
 ```sh
-for t in tests/qemu-*.sh; do "./$t"; done
+for t in tests/qemu-*.sh; do
+    [[ "$t" == tests/qemu-uki.sh ]] || "./$t"
+done
 ```
 
 GitHub Actions CI is configured in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
+
+### Signed UKI boot tests
+
+Run the optional two-kernel test from the repository root after building
+the release generator and full static init. Supply two indexed x86-64 module
+directories with matching `vmlinuz` files. The NVMe fallback check needs
+kernels with modular NVMe support and a host profile that omits NVMe.
+
+```sh
+UKI_METRICS_JSON=target/uki.json UKI_LOG_DIR=target/uki-logs \
+    ./tests/qemu-uki.sh "/usr/lib/modules/$FIRST_VERSION" "/usr/lib/modules/$SECOND_VERSION"
+```
+
+The harness uses systemd-boot, systemd-stub and ukify with per-entry add-on
+support (tested with systemd 263), Secure Boot OVMF, virt-fw-vars, OpenSSL,
+sbsigntools, mtools, dosfstools, QEMU, cryptsetup, swtpm and tpm2-tools.
+Set `OVMF_CODE`, `OVMF_VARS` and `SYSTEMD_EFI` to override the Arch paths.
+It enrolls a disposable certificate in a private copy of the VM variable
+store. It never writes to the host ESP or host firmware.
+
+The test compares FAT allocation for four standalone UKIs with two UKIs
+sharing a common init and a small firmware fixture plus per-kernel fallback
+add-ons. Normal boots use VirtIO. Fallback boots require an NVMe root.
+A modified or missing common add-on must prevent the test root from booting.
+An independent UKI must boot while that file is missing. The test restores
+the file and boots the older kernel again. PCR 15 checks TPM auto-unlock
+only. It does not bind the key to a UKI or its add-ons. VM time includes
+firmware and shutdown. Init time stops immediately before switching root.
+
+### Testing shared archive storage
+
+With the release binaries built, Python 3.11+, Zstd and two distinct module
+trees indexed by `depmod`, run the offline experiment from the repository root.
+
+```sh
+cargo build --locked -p rooster-gen --example compare-layers
+python3 tests/bench-layers.py --output target/layer-storage.json \
+    "/lib/modules/$FIRST_VERSION" "/lib/modules/$SECOND_VERSION"
+```
+
+Set `FIRST_VERSION` and `SECOND_VERSION` to installed kernel releases before running. The report
+counts compressed archive bytes for normal and fallback entries, excluding
+kernels, manifests and filesystem allocation. The same small synthetic firmware
+file is included in each build. The composable comparison splits all standalone
+images by their common entries in memory. The layered comparison uses Rooster's
+normal build flags and stores identical compressed layers once by SHA-256.
+
+The Python harness models local manifests, reuse, ordered inspection and
+rollback cleanup inside a private temporary directory. It verifies file modes,
+types and content against standalone builds. It never modifies installed boot
+files. These operations are experimental and only exposed through the test.
+The benchmark workflow uploads the `layer-storage` report.
 
 ### Performance checks
 

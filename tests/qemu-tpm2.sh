@@ -7,7 +7,6 @@ LUKS_UUID="cccccccc-dddd-4eee-8fff-000000000001"
 LUKS_PARTUUID="22222222-3333-4444-5555-666666666666"
 INNER_UUID="dddddddd-eeee-4fff-8000-111111111111"
 FALLBACK_PASS="rooster-fallback-pass"
-DM_NAME="rooster_test_tpm2_$$"
 
 if [[ ! -x "$ROOSTER_BIN" ]]; then
     echo "error: ROOSTER_BIN not found or not executable: $ROOSTER_BIN" >&2
@@ -54,169 +53,11 @@ cleanup() {
         kill "$SWTPM_PID" >/dev/null 2>&1 || true
         wait "$SWTPM_PID" >/dev/null 2>&1 || true
     fi
-    if [[ -e "/dev/mapper/$DM_NAME" ]]; then
-        sudo cryptsetup close "$DM_NAME" >/dev/null 2>&1 || true
-    fi
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
 
-# 1. Build a minimal static Rust /sbin/init binary that verifies boot and powers off QEMU.
-cat > "$WORKDIR/test_init.rs" <<'EOF'
-use std::fs;
-use std::io::{self, Write};
-
-const RB_POWER_OFF: i32 = 0x4321_fedc;
-
-unsafe extern "C" {
-    fn sync();
-    fn reboot(cmd: i32) -> i32;
-}
-
-fn emit(s: &str) {
-    let mut out = io::stdout();
-    let _ = out.write_all(s.as_bytes());
-    let _ = out.flush();
-    let mut err = io::stderr();
-    let _ = err.write_all(s.as_bytes());
-    let _ = err.flush();
-}
-
-fn main() {
-    emit("\nROOSTER_BOOT_OK\n");
-
-    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
-        emit(&format!("CMDLINE: {cmdline}\n"));
-    }
-
-    unsafe {
-        sync();
-        reboot(RB_POWER_OFF);
-    }
-}
-EOF
-
-mkdir -p "$WORKDIR/rootfs/sbin" "$WORKDIR/rootfs/dev" "$WORKDIR/rootfs/proc" "$WORKDIR/rootfs/sys" "$WORKDIR/rootfs/run"
-
-rustc \
-    --edition 2024 \
-    --target x86_64-unknown-linux-musl \
-    -C opt-level=z \
-    -C panic=abort \
-    -C strip=symbols \
-    -C target-feature=+crt-static \
-    -o "$WORKDIR/rootfs/sbin/init" \
-    "$WORKDIR/test_init.rs"
-chmod 0755 "$WORKDIR/rootfs/sbin/init"
-
-# 2. Build inner ext4 rootfs image (30 MiB).
-truncate -s 30M "$WORKDIR/part.ext4"
-mkfs.ext4 -q -F -U "$INNER_UUID" -L rooster-inner -d "$WORKDIR/rootfs" "$WORKDIR/part.ext4"
-
-# 3. Format 48 MiB LUKS2 container with fallback passphrase (slot 0) and TPM2 key (slot 1).
-head -c 32 /dev/urandom > "$WORKDIR/raw_secret.bin"
-B64_SECRET="$(base64 -w0 "$WORKDIR/raw_secret.bin")"
-printf '%s' "$FALLBACK_PASS" > "$WORKDIR/pw_file"
-printf '%s' "$B64_SECRET" > "$WORKDIR/tpm_pw_file"
-
-truncate -s 48M "$WORKDIR/luks.img"
-cryptsetup luksFormat \
-    --type luks2 \
-    --batch-mode \
-    --uuid "$LUKS_UUID" \
-    --label "rooster-tpm2" \
-    --pbkdf argon2id \
-    --pbkdf-memory 32768 \
-    --pbkdf-parallel 1 \
-    --pbkdf-force-iterations 4 \
-    --key-file "$WORKDIR/pw_file" \
-    "$WORKDIR/luks.img"
-
-cryptsetup luksAddKey \
-    --type luks2 \
-    --batch-mode \
-    --key-slot 1 \
-    --pbkdf argon2id \
-    --pbkdf-memory 32768 \
-    --pbkdf-parallel 1 \
-    --pbkdf-force-iterations 4 \
-    --key-file "$WORKDIR/pw_file" \
-    "$WORKDIR/luks.img" \
-    "$WORKDIR/tpm_pw_file"
-
-sudo cryptsetup open --type luks2 --key-file "$WORKDIR/pw_file" "$WORKDIR/luks.img" "$DM_NAME"
-sudo dd if="$WORKDIR/part.ext4" of="/dev/mapper/$DM_NAME" bs=1M conv=fsync status=none
-sudo cryptsetup close "$DM_NAME"
-
-# 4. Seal raw_secret.bin against PCR 15 using swtpm and import systemd-tpm2 token.
-# (PCR 15 is untouched by SeaBIOS POST, unlike PCRs 0-7 which receive EV_SEPARATOR.)
-mkdir -p "$WORKDIR/tpmstate"
-swtpm socket \
-    --tpm2 \
-    --tpmstate "dir=$WORKDIR/tpmstate" \
-    --server type=tcp,port=2321 \
-    --ctrl type=tcp,port=2322 \
-    --flags not-need-init,startup-clear \
-    >"$WORKDIR/swtpm-seal.log" 2>&1 &
-SWTPM_PID=$!
-
-for _ in $(seq 1 30); do
-    if python3 -c "import socket; s=socket.socket(); s.connect(('127.0.0.1', 2321)); s.close()" 2>/dev/null; then
-        break
-    fi
-    sleep 0.1
-done
-
-export TPM2TOOLS_TCTI="swtpm:host=127.0.0.1,port=2321"
-tpm2_createprimary \
-    -C o \
-    -g sha256 \
-    -G ecc \
-    -a 'fixedtpm|fixedparent|sensitivedataorigin|userwithauth|noda|restricted|decrypt' \
-    -c "$WORKDIR/primary.ctx"
-tpm2_startauthsession --policy-session -S "$WORKDIR/session.ctx"
-tpm2_policypcr -S "$WORKDIR/session.ctx" -l sha256:15 -L "$WORKDIR/policy.digest"
-tpm2_create \
-    -C "$WORKDIR/primary.ctx" \
-    -a 'fixedtpm|fixedparent|adminwithpolicy|noda' \
-    -L "$WORKDIR/policy.digest" \
-    -i "$WORKDIR/raw_secret.bin" \
-    -u "$WORKDIR/seal.pub" \
-    -r "$WORKDIR/seal.priv"
-tpm2_flushcontext "$WORKDIR/session.ctx"
-
-kill "$SWTPM_PID"
-wait "$SWTPM_PID" >/dev/null 2>&1 || true
-SWTPM_PID=""
-
-cat "$WORKDIR/seal.priv" "$WORKDIR/seal.pub" > "$WORKDIR/tpm2_blob.bin"
-
-python3 - "$WORKDIR/tpm2_blob.bin" "$WORKDIR/policy.digest" "$WORKDIR/token.json" <<'PYEOF'
-import base64
-import json
-import sys
-
-blob_path, policy_path, out_path = sys.argv[1:4]
-with open(blob_path, "rb") as f:
-    blob = f.read()
-with open(policy_path, "rb") as f:
-    policy = f.read()
-
-token = {
-    "type": "systemd-tpm2",
-    "keyslots": ["1"],
-    "tpm2-blob": base64.b64encode(blob).decode("ascii"),
-    "tpm2-pcrs": [15],
-    "tpm2-pcr-bank": "sha256",
-    "tpm2-primary-alg": "ecc",
-    "tpm2-policy-hash": policy.hex(),
-    "tpm2-pin": False,
-}
-with open(out_path, "w", encoding="utf-8") as f:
-    json.dump(token, f)
-PYEOF
-
-cryptsetup token import "$WORKDIR/luks.img" < "$WORKDIR/token.json"
+source "$(dirname "$0")/fixtures/tpm-root.sh"
 
 # 5. Embed LUKS2 container into a 50 MiB GPT disk image.
 truncate -s 50M "$WORKDIR/disk.img"
@@ -227,8 +68,12 @@ EOF
 dd if="$WORKDIR/luks.img" of="$WORKDIR/disk.img" bs=512 seek=2048 conv=notrunc status=none
 
 # 6. Build universal initramfs with rooster.
+module_args=()
+if [[ -n "${MODULES_DIR:-}" ]]; then
+    module_args=(--modules-dir "$MODULES_DIR")
+fi
 "$ROOSTER_BIN" build \
-    --universal \
+    --universal "${module_args[@]}" \
     --kernel "$KVER" \
     --init-bin "$ROOSTER_INIT_BIN" \
     --output "$WORKDIR/initramfs.img" \
