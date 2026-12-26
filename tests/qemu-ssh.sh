@@ -7,7 +7,6 @@ LUKS_UUID="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 LUKS_PARTUUID="11111111-2222-3333-4444-555555555555"
 INNER_UUID="bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
 PASSPHRASE="rooster-ssh-test-pass"
-DM_NAME="rooster_test_ssh_luks_$$"
 
 if [[ ! -x "$ROOSTER_BIN" ]]; then
     echo "error: ROOSTER_BIN not found or not executable: $ROOSTER_BIN" >&2
@@ -49,9 +48,6 @@ echo "Using kernel=$KIMAGE (version=$KVER)"
 
 WORKDIR="$(mktemp -d)"
 cleanup() {
-    if [[ -e "/dev/mapper/$DM_NAME" ]]; then
-        sudo cryptsetup close "$DM_NAME" >/dev/null 2>&1 || true
-    fi
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
@@ -108,9 +104,11 @@ chmod 0755 "$WORKDIR/rootfs/sbin/init"
 truncate -s 30M "$WORKDIR/part.ext4"
 mkfs.ext4 -q -F -U "$INNER_UUID" -L rooster-inner -d "$WORKDIR/rootfs" "$WORKDIR/part.ext4"
 
-# 3. Format 48 MiB LUKS2 container and write the ext4 payload inside it.
+# 3. Encrypt the private temporary file offline, without a host device mapper.
+# Only this process accesses it, so no system-wide reencryption lock is needed.
+mv "$WORKDIR/part.ext4" "$WORKDIR/luks.img"
 truncate -s 48M "$WORKDIR/luks.img"
-printf '%s' "$PASSPHRASE" | cryptsetup luksFormat \
+printf '%s' "$PASSPHRASE" | cryptsetup reencrypt --encrypt --disable-locks --reduce-device-size 16M \
     --type luks2 \
     --batch-mode \
     --uuid "$LUKS_UUID" \
@@ -121,10 +119,6 @@ printf '%s' "$PASSPHRASE" | cryptsetup luksFormat \
     --pbkdf-force-iterations 4 \
     --key-file - \
     "$WORKDIR/luks.img"
-
-printf '%s' "$PASSPHRASE" | sudo cryptsetup open --type luks2 --key-file - "$WORKDIR/luks.img" "$DM_NAME"
-sudo dd if="$WORKDIR/part.ext4" of="/dev/mapper/$DM_NAME" bs=1M conv=fsync status=none
-sudo cryptsetup close "$DM_NAME"
 
 # 4. Embed LUKS2 container into a 50 MiB GPT disk image.
 truncate -s 50M "$WORKDIR/disk.img"
@@ -141,8 +135,16 @@ ssh-keygen -q -t ecdsa -b 256 -N "" -f "$WORKDIR/client_ecdsa"
 cat "$WORKDIR/client_ed25519.pub" "$WORKDIR/client_ecdsa.pub" > "$WORKDIR/authorized_keys"
 
 # 6. Build universal initramfs with network and SSH unlock enabled.
+module_args=()
+if [[ -n "${MODULES_DIR:-}" ]]; then
+    module_args=(--modules-dir "$MODULES_DIR")
+fi
+cat > "$WORKDIR/ssh.pkl" <<'EOF'
+amends "rooster:default"
+network { timeout_secs = 4 }
+EOF
 "$ROOSTER_BIN" build \
-    --universal \
+    --universal "${module_args[@]}" --config "$WORKDIR/ssh.pkl" \
     --kernel "$KVER" \
     --init-bin "$ROOSTER_INIT_BIN" \
     --output "$WORKDIR/initramfs.img" \
@@ -152,136 +154,5 @@ cat "$WORKDIR/client_ed25519.pub" "$WORKDIR/client_ecdsa.pub" > "$WORKDIR/author
     --ssh-host-key "$WORKDIR/ssh_host_ed25519_key" \
     --debug
 
-KVM_ARGS=""
-if [[ -r /dev/kvm && -w /dev/kvm ]]; then
-    KVM_ARGS="-enable-kvm"
-fi
-
-run_qemu_ssh_case() {
-    local label="$1"
-    local append_cmdline="$2"
-    local guest_port="$3"
-    local client_key="$4"
-    local log_file="$WORKDIR/qemu-${label}.log"
-
-    echo "=== Running QEMU SSH unlock test: $label ==="
-    echo "cmdline: $append_cmdline"
-
-    python3 - "$KIMAGE" "$WORKDIR/initramfs.img" "$WORKDIR/disk.img" "$append_cmdline" "$guest_port" "$client_key" "$PASSPHRASE" "$log_file" "$KVM_ARGS" <<'PYEOF'
-import os
-import select
-import socket
-import subprocess
-import sys
-import time
-
-kimage, initrd, disk, cmdline, guest_port, client_key, passphrase, log_file, kvm_arg = sys.argv[1:10]
-
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.bind(("127.0.0.1", 0))
-host_port = sock.getsockname()[1]
-sock.close()
-
-cmd = ["qemu-system-x86_64"]
-if kvm_arg:
-    cmd.append(kvm_arg)
-cmd.extend([
-    "-cpu", "max",
-    "-m", "1024M",
-    "-kernel", kimage,
-    "-initrd", initrd,
-    "-drive", f"file={disk},format=raw,if=virtio",
-    "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{host_port}-:{guest_port}",
-    "-device", "virtio-net-pci,netdev=net0",
-    "-append", cmdline,
-    "-nographic",
-    "-no-reboot",
-])
-
-proc = subprocess.Popen(
-    cmd,
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-)
-
-deadline = time.monotonic() + 120.0
-buf = bytearray()
-ssh_attempted = False
-fd = proc.stdout.fileno()
-
-def try_ssh_unlock():
-    ssh_cmd = [
-        "ssh",
-        "-F", "/dev/null",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "BatchMode=yes",
-        "-o", "IdentitiesOnly=yes",
-        "-o", "ConnectTimeout=5",
-        "-p", str(host_port),
-        "-i", client_key,
-        "-T",
-        "root@127.0.0.1",
-    ]
-    for _ in range(5):
-        res = subprocess.run(
-            ssh_cmd,
-            input=(passphrase + "\n").encode("utf-8"),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=20,
-        )
-        if res.returncode == 0 and b"Volume unlocked." in res.stdout:
-            return
-        time.sleep(0.5)
-    raise RuntimeError(f"SSH unlock failed: rc={res.returncode}, stdout={res.stdout!r}, stderr={res.stderr!r}")
-
-try:
-    while time.monotonic() < deadline:
-        remaining = max(0.1, deadline - time.monotonic())
-        rlist, _, _ = select.select([fd], [], [], min(1.0, remaining))
-        if rlist:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if not ssh_attempted and b"SSH unlock server listening" in buf:
-                ssh_attempted = True
-                try_ssh_unlock()
-            if b"ROOSTER_BOOT_OK" in buf:
-                break
-        elif proc.poll() is not None:
-            break
-finally:
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-
-with open(log_file, "wb") as f:
-    f.write(buf)
-
-if b"ROOSTER_BOOT_OK" not in buf:
-    sys.stderr.write("error: QEMU SSH unlock boot test failed. Serial log:\n")
-    sys.stderr.write(buf.decode("utf-8", errors="replace"))
-    sys.exit(1)
-PYEOF
-
-    echo "=== Passed QEMU SSH unlock test: $label ==="
-}
-
-run_qemu_ssh_case \
-    "ssh-dhcp-ed25519" \
-    "console=ttyS0 ip=dhcp rd.luks.name=$LUKS_UUID=ssh-var-luks root=/dev/mapper/ssh-var-luks rw rooster.debug panic=1" \
-    "22" \
-    "$WORKDIR/client_ed25519"
-
-run_qemu_ssh_case \
-    "ssh-static-ecdsa" \
-    "console=ttyS0 ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off rd.ssh.port=2222 rd.luks.name=$LUKS_UUID=ssh-var-luks root=/dev/mapper/ssh-var-luks ro rooster.debug panic=1" \
-    "2222" \
-    "$WORKDIR/client_ecdsa"
-
-echo "All QEMU network & SSH unlock boot tests passed."
+TMPDIR="$WORKDIR" python3 "$(dirname "$0")/qemu-ssh.py" \
+    "$WORKDIR" "$KIMAGE" "$LUKS_UUID" "$PASSPHRASE"

@@ -251,7 +251,7 @@ fn find_network_interface(
     requested: Option<&str>,
     loader: &mut ModuleLoader<KernelBackend>,
     listener: &UeventListener,
-    timeout: Duration,
+    deadline: Instant,
     logger: &Logger,
 ) -> io::Result<String> {
     let pick = |ifaces: &[String]| -> Option<String> {
@@ -266,7 +266,6 @@ fn find_network_interface(
         return Ok(found);
     }
 
-    let deadline = Instant::now() + timeout;
     let defer_until = Instant::now() + Duration::from_millis(100);
     let mut deferred_storage: Vec<String> = Vec::new();
     let mut found_iface: Option<String> = None;
@@ -311,7 +310,9 @@ fn find_network_interface(
                     break;
                 }
             }
-            Err(_) => thread::sleep(Duration::from_millis(50)),
+            Err(_) => thread::sleep(
+                Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            ),
         }
     }
 
@@ -332,9 +333,8 @@ fn find_network_interface(
     })
 }
 
-fn wait_for_carrier(sock: &OwnedFd, iface: &str, timeout: Duration, logger: &Logger) {
+fn wait_for_carrier(sock: &OwnedFd, iface: &str, deadline: Instant, logger: &Logger) {
     let carrier_path = Path::new("/sys/class/net").join(iface).join("carrier");
-    let deadline = Instant::now() + timeout;
     let mut backoff_ms = 2u64;
     loop {
         if let Ok(val) = fs::read_to_string(&carrier_path)
@@ -357,8 +357,7 @@ fn wait_for_carrier(sock: &OwnedFd, iface: &str, timeout: Duration, logger: &Log
         backoff_ms = (backoff_ms * 2).min(50);
     }
     logger.warn(&format!(
-        "interface {iface} did not report carrier within {}s; continuing anyway",
-        timeout.as_secs()
+        "interface {iface} did not report carrier before the link deadline"
     ));
 }
 
@@ -591,7 +590,7 @@ fn open_packet_socket(ifindex: i32) -> io::Result<OwnedFd> {
     let fd = unsafe {
         libc::socket(
             libc::AF_PACKET,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
             proto,
         )
     };
@@ -705,7 +704,7 @@ fn random_xid() -> u32 {
 fn run_dhcpv4(
     inet_sock: &OwnedFd,
     iface: &str,
-    timeout: Duration,
+    deadline: Instant,
     logger: &Logger,
 ) -> io::Result<ConfiguredNetwork> {
     let ifindex = get_iface_index(inet_sock, iface)?;
@@ -713,7 +712,6 @@ fn run_dhcpv4(
     let pkt_fd = open_packet_socket(ifindex)?;
 
     let xid = random_xid();
-    let deadline = Instant::now() + timeout;
     let discover_pkt = build_dhcp_packet(DHCP_MSG_DISCOVER, xid, mac, None, None);
 
     let mut offer = None;
@@ -818,6 +816,8 @@ pub fn bring_up_network(
         ));
     }
 
+    // Driver discovery, carrier and both DHCP exchanges share one budget.
+    let deadline = Instant::now() + timeout;
     let t_mods = logger.timer_start();
     load_network_modules(loader, logger);
     logger.log_timing("net.load_modules", t_mods);
@@ -832,16 +832,22 @@ pub fn bring_up_network(
     };
 
     let t_iface = logger.timer_start();
-    let iface = find_network_interface(requested_iface, loader, listener, timeout, logger)?;
+    let iface = find_network_interface(requested_iface, loader, listener, deadline, logger)?;
     logger.log_timing("net.find_iface", t_iface);
     logger.info(&format!("bringing up network interface {iface}"));
     set_iface_flags(&inet_sock, &iface, libc::IFF_UP as i16, 0)?;
 
-    let carrier_wait = timeout.min(Duration::from_secs(5));
+    let carrier_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
     let t_carrier = logger.timer_start();
-    wait_for_carrier(&inet_sock, &iface, carrier_wait, logger);
+    wait_for_carrier(&inet_sock, &iface, carrier_deadline, logger);
     logger.log_timing("net.wait_carrier", t_carrier);
 
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "network setup deadline expired",
+        ));
+    }
     let configured = match ip_cfg {
         IpConfig::Static {
             address,
@@ -870,7 +876,7 @@ pub fn bring_up_network(
         }
         IpConfig::Dhcp { .. } => {
             let t_dhcp = logger.timer_start();
-            let cfg = run_dhcpv4(&inet_sock, &iface, timeout, logger)?;
+            let cfg = run_dhcpv4(&inet_sock, &iface, deadline, logger)?;
             logger.log_timing("net.dhcpv4", t_dhcp);
             cfg
         }

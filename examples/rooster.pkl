@@ -1,0 +1,9 @@
+amends "rooster:default"
+
+compression_level = 5
+modules = List("nvme", "btrfs")
+bundle_firmware = true
+
+features {
+  lvm = true
+}

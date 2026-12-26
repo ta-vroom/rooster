@@ -14,7 +14,7 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_INPUTS = [
     REPO_ROOT / "docs" / "rooster.1.md",
-    REPO_ROOT / "docs" / "rooster.toml.5.md",
+    REPO_ROOT / "docs" / "rooster.pkl.5.md",
     REPO_ROOT / "docs" / "rooster.cmdline.7.md",
 ]
 SECTION_MANUALS = {

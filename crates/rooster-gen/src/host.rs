@@ -86,6 +86,21 @@ fn collect_sysfs_modaliases(sys_devices: &Path) -> Vec<String> {
     out
 }
 
+fn scan_buses(buses: &mut [(std::path::PathBuf, Vec<String>)]) {
+    for (dir, aliases) in buses {
+        let Ok(devices) = fs::read_dir(dir) else {
+            continue;
+        };
+        for dev in devices.flatten() {
+            if let Ok(content) = fs::read_to_string(dev.path().join("modalias"))
+                && !content.trim().is_empty()
+            {
+                aliases.push(content.trim().to_owned());
+            }
+        }
+    }
+}
+
 fn collect_modaliases_from_sys_root(sys_root: &Path) -> Vec<String> {
     let bus_dir = sys_root.join("bus");
     if !bus_dir.is_dir() {
@@ -95,21 +110,37 @@ fn collect_modaliases_from_sys_root(sys_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Ok(buses) = fs::read_dir(&bus_dir) {
-        for bus_entry in buses.flatten() {
-            if let Some(name) = bus_entry.file_name().to_str()
-                && SKIP_BUSES.contains(&name)
-            {
-                continue;
-            }
-            let devs_dir = bus_entry.path().join("devices");
-            let Ok(devs) = fs::read_dir(&devs_dir) else {
-                continue;
-            };
-            for dev in devs.flatten() {
-                push_modalias_file(&dev.path().join("modalias"), &mut seen, &mut out);
-            }
+    let mut buses: Vec<_> = fs::read_dir(bus_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|bus| {
+            !bus.file_name()
+                .to_str()
+                .is_some_and(|name| SKIP_BUSES.contains(&name))
+        })
+        .map(|bus| (bus.path().join("devices"), Vec::new()))
+        .collect();
+
+    // Keep bus order when merging so scheduling cannot affect module selection.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let chunk_size = buses.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        let mut chunks = buses.chunks_mut(chunk_size);
+        let first = chunks.next();
+        for chunk in chunks {
+            scope.spawn(|| scan_buses(chunk));
         }
+        if let Some(chunk) = first {
+            scan_buses(chunk);
+        }
+    });
+    for (_, aliases) in buses {
+        out.extend(
+            aliases
+                .into_iter()
+                .filter(|alias| seen.insert(alias.clone())),
+        );
     }
 
     push_modalias_file(
@@ -214,8 +245,15 @@ mod tests {
         )
         .unwrap();
 
+        for bus in ["spi", "i2c", "usb", "platform", "virtio"] {
+            let dir = sys.join("bus").join(bus).join("devices/0");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("modalias"), "shared:device").unwrap();
+        }
+
         let aliases = collect_modaliases_from_sys_root(&sys);
-        assert_eq!(aliases.len(), 3);
+        assert_eq!(aliases.len(), 4);
+        assert!(aliases.contains(&"shared:device".to_string()));
         assert!(aliases.contains(&"pci:v00008086d00001234".to_string()));
         assert!(aliases.contains(&"cpu:type:x86,ven0002fam0017mod0071:feature:,0000".to_string()));
         assert!(aliases.contains(&"dmi:bvnTest:svnTest:".to_string()));

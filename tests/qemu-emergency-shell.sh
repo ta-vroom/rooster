@@ -135,7 +135,8 @@ truncate -s 30M "$WORKDIR/part.ext4"
 mkfs.ext4 -q -F -U "$FIXED_UUID" -L rooster-root -d "$WORKDIR/rootfs" "$WORKDIR/part.ext4"
 dd if="$WORKDIR/part.ext4" of="$WORKDIR/disk.img" bs=512 seek=2048 conv=notrunc status=none
 
-cat > "$WORKDIR/rooster.toml" <<'EOF'
+cat > "$WORKDIR/rooster.pkl" <<'EOF'
+amends "rooster:default"
 mount_timeout_secs = 2
 EOF
 
@@ -143,7 +144,7 @@ EOF
     --universal \
     --kernel "$KVER" \
     --init-bin "$ROOSTER_INIT_BIN" \
-    --config "$WORKDIR/rooster.toml" \
+    --config "$WORKDIR/rooster.pkl" \
     --force-load ext4 \
     --enable-emergency-shell \
     --busybox "$BUSYBOX_PATH" \

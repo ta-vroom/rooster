@@ -9,6 +9,8 @@ rooster - fast, udev-less Linux initramfs generator and image utility
 
 ```text
 rooster build -o PATH [OPTIONS]
+rooster config {validate|show|sources} [-c PATH | --profile NAME]
+rooster config init
 rooster inspect IMAGE [--list]
 rooster cat IMAGE PATH
 rooster extract IMAGE [-o DIR] [--force] [-v] [PATH...]
@@ -22,13 +24,33 @@ When building an image, **rooster** detects the target kernel version, resolves 
 
 ## SUBCOMMANDS
 
+### config
+
+**validate** checks Pkl evaluation, deserialization and hook selection without building an image. It does not check host files or kernel modules. **show** prints the settings before build flags as JSON (compact with **--json**). **sources** lists loaded modules. **init** creates */etc/rooster/rooster.pkl* without overwriting an existing file.
+
 ### build
+
+- **`--profile`** *NAME*
+
+  Use a named profile instead of discovery. Mutually exclusive with **--config**. See [rooster.pkl(5)](rooster.pkl.5.md).
 
 Build a compressed initramfs image.
 
 - **`-o`**, **`--output`** *PATH*
 
-  Output initramfs image path (required).
+  Output initramfs image path (required). Rooster stages each image in the destination directory and renames it into place after finishing compression. A failed build leaves an existing image intact. Use a regular file as the destination. Rooster rejects symlinks and creates the replacement with owner-only permissions on Unix filesystems.
+
+- **`--fallback-output`** *PATH*
+
+  Write a supplemental archive containing the additional modules and firmware for universal boot and any changed module indexes. Load it last, only for fallback. Requires host-specific selection, including in the Pkl configuration.
+
+- **`--common-output`** *PATH*
+
+  Move */init*, configuration, bundled tools, hooks and bundled credentials to a shared archive. Load it first. Kernel module indexes, modules and **--extra-file** payloads stay in **--output**.
+
+- **`--firmware-output`** *PATH*
+
+  Move normal boot firmware to a shared archive. Select firmware with **--bundle-firmware**, **--add-firmware** or Pkl. With no selected firmware the archive is empty. Fallback-only firmware stays in **--fallback-output**.
 
 - **`--kernel`** *VERSION*
 
@@ -40,11 +62,11 @@ Build a compressed initramfs image.
 
 - **`--init-bin`** *PATH*
 
-  Path to the **rooster-init** binary to embed as */init*. Resolution order: **`--init-bin`**, then *init_bin* from the TOML configuration file, then a sibling **rooster-init** next to the **rooster** executable, then */usr/lib/rooster/rooster-init*, and finally **rooster-init** in **PATH**.
+  Path to the **rooster-init** binary to embed as */init*. Resolution order: **`--init-bin`**, then *init_bin* from the Pkl configuration file, then a sibling **rooster-init** next to the **rooster** executable, then */usr/lib/rooster/rooster-init*, and finally **rooster-init** in **PATH**.
 
 - **`-c`**, **`--config`** *PATH*
 
-  Path to a TOML configuration file (see [rooster.toml(5)](rooster.toml.5.md)). Command-line flags override or extend settings loaded from the configuration file.
+  Path to a Pkl configuration file (see [rooster.pkl(5)](rooster.pkl.5.md)). Command-line flags override or extend settings loaded from the configuration file.
 
 - **`--compression`** *ALGO*
 
@@ -60,11 +82,11 @@ Build a compressed initramfs image.
 
 - **`--force-load`** *MOD*
 
-  Force-load a module unconditionally early during **rooster-init** startup (repeatable).
+  Force-load a module unconditionally early during **rooster-init** startup (repeatable). Independent modules may load concurrently. Rooster waits for all forced loads before continuing.
 
 - **`--extra-file`** *SPEC*
 
-  Include an extra file in the archive (repeatable). *SPEC* may be *<path>* (preserving its path relative to root) or *<host_path>:<archive_path>*.
+  Include an extra file in the archive (repeatable). *SPEC* may be *<path>* (preserving its path relative to root) or *<host_path>:<archive_path>*. Rooster streams the file into the archive. The first mapping for a destination wins. Each file must fit the newc size limit of 4 GiB minus one byte.
 
 - **`--debug`**
 
@@ -136,7 +158,7 @@ Build a compressed initramfs image.
 
 - **`--pre-switch-root-hook`** *SPEC*
 
-  Add a hook to run after mounting */* and configured extra mounts, right before **switch_root** (repeatable). *SPEC* may be *<host_path>*, *<host_path>:<archive_path>*, *initramfs:<path>*, or *builtin:<name>* (such as *builtin:etc-overlay*). See [rooster.toml(5)](rooster.toml.5.md) for structured hook definitions.
+  Add a hook to run after mounting */* and configured extra mounts, right before **switch_root** (repeatable). *SPEC* may be *<host_path>*, *<host_path>:<archive_path>*, *initramfs:<path>*, or *builtin:<name>* (such as *builtin:etc-overlay*). See [rooster.pkl(5)](rooster.pkl.5.md) for structured hook definitions.
 
 - **`--override-hook`** *NAME=SPEC*
 
@@ -185,6 +207,30 @@ Unpack an initramfs image into a directory.
 - **`-v`**, **`--verbose`**
 
   Print each extracted entry path.
+
+## LAYERED IMAGES
+
+Each output is a complete CPIO archive using the selected compression. Inspect each file separately. Use distinct output paths. Omit any optional output to keep its normal boot contents in **--output**.
+
+```sh
+rooster build --kernel "$KVER" -o "modules-$KVER.img" \
+  --common-output common.img --bundle-firmware \
+  --firmware-output firmware.img --fallback-output "fallback-$KVER.img"
+```
+
+For a Boot Loader Specification Type 1 entry, list the archives in this order, substituting the installed kernel version for VERSION. Use the last line only in the fallback entry.
+
+```text
+linux /vmlinuz-VERSION
+initrd /common.img
+initrd /modules-VERSION.img
+initrd /firmware.img
+initrd /fallback-VERSION.img
+```
+
+Build normal and fallback together for each kernel. The fallback depends on the corresponding normal files. It cannot recover from missing or damaged normal files. Use new versioned paths for updates and switch boot entries after the complete set is ready. Publication is atomic per file only.
+
+Reuse the common or firmware path across kernels when the generated archive is byte-identical. If the bytes differ, including after a compression change, the build fails to protect existing entries. Choose a new path for the changed archive. Protect shared images like the original initramfs, since they can include SSH host keys and other sensitive files.
 
 ## ROOSTER-INIT FEATURES
 
@@ -242,10 +288,10 @@ rooster build \
   --init-bin /usr/lib/rooster/rooster-init
 ```
 
-Build an image from a TOML configuration file:
+Build an image from a Pkl configuration file:
 
 ```sh
-rooster build --output /boot/initramfs-rooster.img --config /etc/rooster.toml
+rooster build --output /boot/initramfs-rooster.img --config /etc/rooster/rooster.pkl
 ```
 
 Inspect an image and read its embedded init configuration:
@@ -277,4 +323,4 @@ rooster extract /boot/initramfs-rooster.img -o /tmp/unpacked etc/rooster.init.js
 
 ## SEE ALSO
 
-[rooster.toml(5)](rooster.toml.5.md), [rooster.cmdline(7)](rooster.cmdline.7.md)
+[rooster.pkl(5)](rooster.pkl.5.md), [rooster.cmdline(7)](rooster.cmdline.7.md)

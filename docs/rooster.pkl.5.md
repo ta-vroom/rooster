@@ -1,27 +1,43 @@
-# rooster.toml(5)
+# rooster.pkl(5)
 <!-- man: manual="File Formats" -->
 
 ## NAME
 
-rooster.toml - configuration file for the rooster initramfs generator
+rooster.pkl - configuration file for the rooster initramfs generator
 
 ## SYNOPSIS
 
 ```sh
-rooster build -o /boot/initramfs-rooster.img -c rooster.toml
+rooster build -o /boot/initramfs-rooster.img -c rooster.pkl
 ```
 
 ## DESCRIPTION
 
-**rooster.toml** is an optional TOML configuration file passed to **`rooster build --config`**. It controls archive compression, host-only vs. universal module selection, firmware bundling, early networking, SSH remote LUKS unlocking, *dm-verity*, LVM2, software RAID, Clevis NBDE, emergency shell recovery, extra mounts, and pre-**switch_root** hooks.
+**rooster.pkl** is a Pkl configuration file passed to **`rooster build --config`**. It controls archive compression, host-only vs. universal module selection, firmware bundling, early networking, SSH remote LUKS unlocking, *dm-verity*, LVM2, software RAID, Clevis NBDE, emergency shell recovery, extra mounts, and pre-**switch_root** hooks.
 
-Every field is optional and defaults to the value shown below. Command-line flags passed to **`rooster build`** override scalar options or append to list options from the file.
+## DISCOVERY AND INHERITANCE
+
+**--config FILE** or **--profile NAME** selects one entry module. Otherwise Rooster uses */etc/rooster/rooster.pkl* if present, then **rooster:default**. Invalid or unreadable files stop the build. Build flags override scalar values or append to lists.
+
+- **rooster:schema** loads */usr/share/rooster/Rooster.pkl*, which declares the settings and baseline values.
+- **rooster:default** loads */usr/share/rooster/default.pkl*, which amends the schema and can set distribution policy.
+- **rooster:profiles/NAME** looks in */etc/rooster/profiles/* and then */usr/share/rooster/profiles/* for *NAME.pkl*. Names may contain ASCII letters, digits, underscores and hyphens.
+
+Each missing packaged module falls back to its embedded copy. Built-in profiles include **minimal** (schema defaults), **universal** (portable drivers) and **rescue** (universal with debug logging, a longer timeout and a BusyBox emergency shell).
+
+Use **amends "rooster:default"** to inherit distribution settings explicitly. A standalone file without a parent uses baseline Rust defaults for omitted fields. A relative reference such as **amends "base.pkl"** in a local file resolves beside that file. Local modules must be *.pkl* files under the entry directory or either configuration directory. Remote modules and resource reads are disabled. Use only trusted configurations because build settings can include host files in the image.
+
+Run **rooster config sources** to inspect inheritance and **rooster config show** to inspect the resulting values. The defaults below describe the baseline schema.
 
 ## TOP-LEVEL OPTIONS
 
 - **`compression`** *= "zstd"*
 
   CPIO archive compression algorithm: **"zstd"**, **"gzip"**, or **"none"**.
+
+- **`compression_level`** *= null*
+
+  Optional compression level (1–19 for zstd, 0–9 for gzip).
 
 - **`universal`** *= false*
 
@@ -31,45 +47,45 @@ Every field is optional and defaults to the value shown below. Command-line flag
 
   Optional path to the **rooster-init** binary to embed as */init*. Overridden by **`--init-bin`**.
 
-- **`modules`** *= []*
+- **`modules`** *= List()*
 
-  Array of additional module names to include. Prefix a module name with **`-`** (for example **"-nouveau"**) to exclude it.
+  List of additional module names to include. Prefix a module name with **`-`** (for example **"-nouveau"**) to exclude it.
 
-- **`modules_force_load`** *= []*
+- **`modules_force_load`** *= List()*
 
-  Array of module names loaded unconditionally early during **rooster-init** startup.
+  List of module names loaded unconditionally early during **rooster-init** startup. Independent modules may load concurrently. Rooster waits for all forced loads before continuing.
 
 - **`mount_timeout_secs`** *= 10*
 
   Timeout in seconds when waiting for root and configured block devices.
 
-- **`extra_files`** *= []*
+- **`extra_files`** *= List()*
 
-  Array of extra files to embed into the archive, each formatted as *"<path>"* or *"<host_path>:<archive_path>"*.
+  List of extra files to embed into the archive, each formatted as *"<path>"* or *"<host_path>:<archive_path>"*.
 
 - **`bundle_firmware`** *= false*
 
   When **true**, automatically bundle firmware blobs referenced in included modules' *.modinfo* sections.
 
-- **`firmware`** *= []*
+- **`firmware`** *= List()*
 
-  Array of firmware paths or glob patterns relative to the firmware directory (for example *"rtl_nic/rtl8168h-2.fw"*). Prefix an entry with **`-`** (for example *"-amdgpu/\*"*) to exclude matching blobs.
+  List of firmware paths or glob patterns relative to the firmware directory (for example *"rtl_nic/rtl8168h-2.fw"*). Prefix an entry with **`-`** (for example *"-amdgpu/\*"*) to exclude matching blobs.
 
 - **`debug`** *= false*
 
   Enable verbose debug logging inside **rooster-init** to */dev/kmsg*.
 
-- **`override_hooks`** *= []*
+- **`override_hooks`** *= List()*
 
-  Array of hook overrides formatted as *"<name>=<hook_spec>"*, replacing a matching named hook in *pre_switch_root_hooks* in place.
+  List of hook overrides formatted as *"<name>=<hook_spec>"*, replacing a matching named hook in *pre_switch_root_hooks* in place.
 
-- **`disable_hooks`** *= []*
+- **`disable_hooks`** *= List()*
 
-  Array of hook names to remove from *pre_switch_root_hooks*.
+  List of hook names to remove from *pre_switch_root_hooks*.
 
-## EXTRA MOUNTS (`[[mounts]]`)
+## EXTRA MOUNTS (`mounts`)
 
-Each **[[mounts]]** table defines an additional filesystem mounted under */newroot* after mounting the root filesystem and before running *pre_switch_root_hooks*.
+Each object in **mounts** defines an additional filesystem mounted under */newroot* after mounting the root filesystem and before running *pre_switch_root_hooks*.
 
 - **`source`**
 
@@ -83,9 +99,9 @@ Each **[[mounts]]** table defines an additional filesystem mounted under */newro
 
   Optional filesystem type override (for example *"xfs"*).
 
-- **`options`** *= []*
+- **`options`** *= List()*
 
-  Array of mount options (for example *["noatime"]*).
+  List of mount options (for example *List("noatime")*).
 
 - **`required`** *= true*
 
@@ -93,7 +109,7 @@ Each **[[mounts]]** table defines an additional filesystem mounted under */newro
 
 ## PRE-SWITCH-ROOT HOOKS (`pre_switch_root_hooks`)
 
-*pre_switch_root_hooks* runs in exact declared order after mounting */* and all **[[mounts]]** entries, immediately before **switch_root**. Entries may be string shorthands, inline tables (**{ ... }**) when mixing strings and structured actions in the same array, or **[[pre_switch_root_hooks]]** tables.
+*pre_switch_root_hooks* runs in exact declared order after mounting */* and all **mounts** entries, immediately before **switch_root**. Use a **List** containing string shorthands, **new Dynamic** objects, or both.
 
 ### Shorthand Hook Strings
 
@@ -127,7 +143,7 @@ Every structured hook supports an optional **name** field used by *override_hook
 
   - **`entries`**
 
-    Array of strings formatted as *<type> <path> [mode] [uid] [gid] [age] [arg]*. Supported types are **d** (directory), **f** (non-clobbering file creation when missing or empty), **L** (symlink; requires non-empty *arg*), and **z** (adjust mode/ownership). UID and GID accept **`-`**, **root**, or numeric IDs; *age* must be **`-`** or omitted. File contents in *arg* expand **%random_uuid_hex** and **%random_uuid** tokens.
+    List of strings formatted as *<type> <path> [mode] [uid] [gid] [age] [arg]*. Supported types are **d** (directory), **f** (non-clobbering file creation when missing or empty), **L** (symlink; requires non-empty *arg*), and **z** (adjust mode/ownership). UID and GID accept **`-`**, **root**, or numeric IDs; *age* must be **`-`** or omitted. File contents in *arg* expand **%random_uuid_hex** and **%random_uuid** tokens.
 
 - **`action = "mount"`**
 
@@ -173,9 +189,9 @@ Every structured hook supports an optional **name** field used by *override_hook
 
     Executable path.
 
-  - **`args`** *= []*
+  - **`args`** *= List()*
 
-    Array of command-line arguments passed to *program*.
+    List of command-line arguments passed to *program*.
 
   - **`chroot`** *= false*
 
@@ -185,9 +201,9 @@ Every structured hook supports an optional **name** field used by *override_hook
 
     Optional mount point required before running this hook.
 
-  - **`require_files`** *= []*
+  - **`require_files`** *= List()*
 
-    Array of paths that must exist before execution.
+    List of paths that must exist before execution.
 
   - **`skip_if_missing`** *= false*
 
@@ -203,7 +219,7 @@ Every structured hook supports an optional **name** field used by *override_hook
 
 ## SUBSYSTEM SECTIONS
 
-### `[features]`
+### `features`
 
 - **`lvm`** *= false*
 
@@ -217,19 +233,19 @@ Every structured hook supports an optional **name** field used by *override_hook
 
   Enable Clevis Tang (NBDE) automatic LUKS1/LUKS2 unlocking over HTTP/1.1.
 
-### `[emergency_shell]`
+### `emergency_shell`
 
 Presence of this section enables bundling **busybox** and dropping into a recovery shell on boot failure.
 
 - **`enable`** *= true*
 
-  Defaults to **true** when **`[emergency_shell]`** is present; set to **false** to disable without removing the section.
+  Defaults to **true** when **`emergency_shell`** is present; set to **false** to disable without removing the section.
 
 - **`busybox`**
 
   Optional host path to the **busybox** binary.
 
-### `[network]`
+### `network`
 
 - **`enable`** *= false*
 
@@ -253,13 +269,13 @@ Presence of this section enables bundling **busybox** and dropping into a recove
 
 - **`timeout_secs`** *= 15*
 
-  Timeout in seconds for link-up and DHCPv4 configuration.
+  Shared timeout in seconds for driver loading, interface discovery, link carrier and DHCPv4 configuration. Carrier detection uses up to five seconds of the remaining time.
 
 - **`teardown`** *= true*
 
   Tear down the early-boot network interface (flush IPv4 and clear `IFF_UP`) before `switch_root`. Set to `false` to leave the interface up and configured for real-root network managers such as `systemd-networkd`.
 
-### `[ssh]`
+### `ssh`
 
 - **`enable`** *= false*
 
@@ -273,7 +289,7 @@ Presence of this section enables bundling **busybox** and dropping into a recove
 
   Primary *authorized_keys* source: host path, *initramfs:<path>*, or external device file such as *"gpt-auto:esp:/unlock/authorized_keys"* or *"PARTLABEL=esp:/unlock/authorized_keys"*.
 
-- **`authorized_keys_files`** *= []*
+- **`authorized_keys_files`** *= List()*
 
   Additional *authorized_keys* sources.
 
@@ -281,7 +297,7 @@ Presence of this section enables bundling **busybox** and dropping into a recove
 
   Path to an OpenSSH private host key file. **ecdsa-sha2-nistp384** keys (**ssh-keygen -t ecdsa -b 384**) are recommended.
 
-### `[verity]`
+### `verity`
 
 - **`enable`** *= false*
 
@@ -311,86 +327,57 @@ Presence of this section enables bundling **busybox** and dropping into a recove
 
   Byte offset of the *dm-verity* superblock/hash tree on *hash_device*.
 
-- **`options`** *= []*
+- **`options`** *= List()*
 
-  Array of *dm-verity* options (for example *["ignore_corruption"]*).
+  List of *dm-verity* options (for example *List("ignore_corruption")*).
 
 ## EXAMPLES
 
-Full configuration example:
+Local configuration with an extra filesystem and pre-**switch_root** hooks:
 
-```toml
+```pkl
+amends "rooster:default"
+
 compression = "zstd"
-universal = false
-# init_bin = "/usr/local/lib/rooster/rooster-init-minimal"
-modules = ["nvme", "ext4", "-nouveau"]
-modules_force_load = ["ahci"]
-mount_timeout_secs = 10
-extra_files = ["/etc/modprobe.d/custom.conf:etc/modprobe.d/custom.conf"]
-bundle_firmware = false
-firmware = ["rtl_nic/rtl8168h-2.fw", "-amdgpu/*"]
-debug = false
+modules = List("nvme", "ext4", "-nouveau")
+bundle_firmware = true
 
-[[mounts]]
-source = "gpt-auto:var"
-target = "/var"
-fstype = "xfs"
-options = ["noatime"]
-required = true
+features {
+  lvm = true
+}
 
-[features]
-lvm = false
-mdraid = false
-clevis = false
+mounts = List(new Dynamic {
+  source = "gpt-auto:var"
+  target = "/var"
+  fstype = "xfs"
+  options = List("noatime")
+  required = true
+})
 
-# [emergency_shell]
-# enable = false
-# busybox = "/usr/bin/busybox"
-
-[network]
-enable = true
-dhcp = true
-# interface = "eth0"
-# static_ip = "192.168.1.50/24"
-# gateway = "192.168.1.1"
-timeout_secs = 15
-teardown = true
-
-[ssh]
-enable = true
-port = 22
-authorized_keys = "/root/.ssh/authorized_keys"
-host_key = "/etc/ssh/ssh_host_ecdsa_key"
-
-[verity]
-enable = true
-name = "root"
-# data_device = "PARTLABEL=root"
-# hash_device = "PARTLABEL=verity"
-# root_hash = "<hex>"
-# root_hash_sig = "/etc/rooster/root.p7s"
-# hash_offset = 0
-options = ["ignore_corruption"]
+pre_switch_root_hooks = List(
+  new Dynamic {
+    name = "var-tmpfiles"
+    action = "tmpfiles"
+    when_mounted = "/var"
+    entries = List("d /var/lib/ssh 0700 - - -")
+  },
+  "builtin:etc-overlay"
+)
 ```
 
-Pre-**switch_root** hooks mixing structured tables and built-in shorthands:
+A local file can also customize a shipped profile:
 
-```toml
-pre_switch_root_hooks = [
-  { name = "var-tmpfiles", action = "tmpfiles", when_mounted = "/var", entries = [
-    "d /var/lib/ssh 0700 - - -",
-    "f /var/lib/iota/machine-id 0444 - - - %random_uuid_hex",
-  ] },
-  { name = "relabel-var", action = "exec", chroot = true, when_mounted = "/var",
-    program = "/usr/sbin/setfiles",
-    args = ["-m", "-F", "/etc/selinux/targeted/contexts/files/file_contexts", "/var"],
-    require_files = ["/etc/selinux/targeted/contexts/files/file_contexts"],
-    skip_if_missing = true, marker_file = "/var/.selinux-labeled" },
-  "builtin:etc-overlay",
-  { name = "bind-machine-id", action = "mount",
-    what = "/var/lib/iota/machine-id", where = "/etc/machine-id",
-    type = "bind", options = "bind", when_mounted = "/var", only_if_nonempty = true },
-]
+```pkl
+amends "rooster:profiles/rescue"
+
+network {
+  enable = true
+  timeout_secs = 20
+}
+ssh {
+  enable = true
+  authorized_keys = "/root/.ssh/authorized_keys"
+}
 ```
 
 ## SEE ALSO

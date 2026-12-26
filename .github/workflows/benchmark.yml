@@ -8,6 +8,11 @@ on:
         required: false
         default: "7"
         type: string
+      root_mode:
+        description: Root discovery mode for timed boots
+        type: choice
+        default: uuid
+        options: [uuid, partuuid, path]
       booster_ref:
         description: Booster git tag/branch or "latest" for the latest GitHub release
         required: false
@@ -38,6 +43,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  layer-storage:
+    name: Compare multi-kernel initramfs storage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare two indexed module trees
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends linux-image-virtual linux-image-azure kmod zstd musl-tools
+      - name: Test shared layers and rollback cleanup
+        run: |
+          cargo build --locked --release -p rooster-gen
+          cargo build --locked --release -p rooster-init --target x86_64-unknown-linux-musl
+          cargo build --locked -p rooster-gen --example compare-layers
+          generic=$(ls -d /lib/modules/*-generic | sort -V | tail -1)
+          azure=$(ls -d /lib/modules/*-azure | sort -V | tail -1)
+          for tree in "$generic" "$azure"; do
+            sudo depmod "${tree##*/}"
+          done
+          python3 tests/bench-layers.py --output layer-storage.json "$generic" "$azure"
+          jq -r '"Archive bytes for two kernels including fallback", "Monolithic \(.monolithic), layered \(.layered), composable \(.composable)"' layer-storage.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: layer-storage
+          path: layer-storage.json
+          if-no-files-found: error
+
   benchmark:
     name: Benchmark Size & Boot Speed vs Booster
     runs-on: ubuntu-latest
@@ -90,6 +126,29 @@ jobs:
 
           cargo build --release --target x86_64-unknown-linux-musl -p rooster-init --no-default-features
           cp target/x86_64-unknown-linux-musl/release/rooster-init bench-bins/rooster-init-minimal
+
+      - name: Measure Rooster CPU scaling, large files and extraction
+        env:
+          ITERATIONS: ${{ github.event.inputs.iterations || '7' }}
+        run: |
+          kernel="$(ls -1t /boot/vmlinuz-* | head -n1)"
+          python3 tests/bench-rooster.py \
+            --modules-dir "/lib/modules/${kernel##*/vmlinuz-}" \
+            --rooster bench-bins/rooster --init-bin bench-bins/rooster-init-full \
+            --iterations "$ITERATIONS" --large-files --output rooster-performance.json
+          {
+            echo '### Rooster Zstd level 3'
+            echo '| Workload | CPUs | Median (ms) | p95 (ms) | CPU (ms) | Peak RSS (KiB) | Image (bytes) |'
+            echo '|---|---:|---:|---:|---:|---:|---:|'
+            jq -r '.runs[] | [.case, .cpus, .median_ms, .p95_ms, .median_cpu_ms, .peak_rss_kib, (.image_bytes // "-")] | "| " + join(" | ") + " |"' rooster-performance.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Rooster performance samples
+        uses: actions/upload-artifact@v7
+        with:
+          name: rooster-performance
+          path: rooster-performance.json
+          if-no-files-found: error
 
       - name: Resolve and build latest anatol/booster
         id: build-booster
@@ -164,6 +223,7 @@ jobs:
           BOOSTER_INIT_BIN: ${{ github.workspace }}/bench-bins/booster-init
           ITERATIONS: ${{ github.event.inputs.iterations || '7' }}
           COMPRESSION: ${{ github.event.inputs.compression || 'zstd' }}
+          ROOT_MODE: ${{ github.event.inputs.root_mode || 'uuid' }}
           OUTPUT_MD: benchmark-report.md
           OUTPUT_JSON: benchmark-results.json
         run: ./tests/bench-vs-booster.sh

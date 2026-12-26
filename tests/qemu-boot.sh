@@ -110,8 +110,12 @@ mkfs.ext4 -q -F -U "$FIXED_UUID" -L rooster-root -d "$WORKDIR/rootfs" "$WORKDIR/
 dd if="$WORKDIR/part.ext4" of="$WORKDIR/disk.img" bs=512 seek=2048 conv=notrunc status=none
 
 # 3. Build & inspect initramfs with rooster.
+module_args=()
+if [[ -n "${MODULES_DIR:-}" ]]; then
+    module_args=(--modules-dir "$MODULES_DIR")
+fi
 "$ROOSTER_BIN" build \
-    --universal \
+    --universal "${module_args[@]}" \
     --kernel "$KVER" \
     --init-bin "$ROOSTER_INIT_BIN" \
     --output "$WORKDIR/initramfs.img" \
@@ -120,44 +124,14 @@ dd if="$WORKDIR/part.ext4" of="$WORKDIR/disk.img" bs=512 seek=2048 conv=notrunc 
 
 "$ROOSTER_BIN" inspect "$WORKDIR/initramfs.img"
 
-# 4. Boot QEMU for both UUID= and PARTUUID= root specifications.
-KVM_ARGS=()
-if [[ -r /dev/kvm && -w /dev/kvm ]]; then
-    KVM_ARGS=(-enable-kvm)
-fi
+# 4. Include a non-root partition before the target to exercise UUID misses.
+truncate -s 32M "$WORKDIR/other.img"
+sfdisk --quiet "$WORKDIR/other.img" <<EOF
+label: gpt
+start=2048, size=61440, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="other"
+EOF
+mkfs.ext4 -q -F -U bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee -L other "$WORKDIR/part.ext4"
+dd if="$WORKDIR/part.ext4" of="$WORKDIR/other.img" bs=512 seek=2048 conv=notrunc status=none
 
-run_qemu_case() {
-    local label="$1"
-    local append_cmdline="$2"
-    local log_file="$WORKDIR/qemu-${label}.log"
-
-    echo "=== Running QEMU boot test: $label ==="
-    echo "cmdline: $append_cmdline"
-
-    set +e
-    timeout 90s qemu-system-x86_64 \
-        "${KVM_ARGS[@]}" \
-        -cpu max \
-        -m 1024M \
-        -kernel "$KIMAGE" \
-        -initrd "$WORKDIR/initramfs.img" \
-        -drive "file=$WORKDIR/disk.img,format=raw,if=virtio" \
-        -append "$append_cmdline" \
-        -nographic \
-        -no-reboot \
-        >"$log_file" 2>&1
-    local rc=$?
-    set -e
-
-    if ! grep -q "ROOSTER_BOOT_OK" "$log_file"; then
-        echo "error: QEMU boot test '$label' failed (exit=$rc). Serial log:" >&2
-        cat "$log_file" >&2
-        exit 1
-    fi
-    echo "=== Passed QEMU boot test: $label ==="
-}
-
-run_qemu_case "uuid-rw" "console=ttyS0 root=UUID=$FIXED_UUID rw rooster.debug panic=1"
-run_qemu_case "partuuid-ro" "console=ttyS0 root=PARTUUID=$FIXED_PARTUUID ro rooster.debug panic=1"
-
-echo "All QEMU boot tests passed."
+# 5. Exercise an existing disk, UUID misses, and a disk attached after PID 1 starts.
+TMPDIR="$WORKDIR" python3 "$(dirname "$0")/qemu-root.py" "$WORKDIR" "$KIMAGE" "$KVER" "$FIXED_UUID" "$FIXED_PARTUUID"

@@ -15,6 +15,12 @@ OUTPUT_MD="${OUTPUT_MD:-}"
 
 FIXED_UUID="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 FIXED_PARTUUID="11111111-2222-3333-4444-555555555555"
+case "${ROOT_MODE:-uuid}" in
+    uuid) ROOT_SPEC="UUID=$FIXED_UUID" ;;
+    partuuid) ROOT_SPEC="PARTUUID=$FIXED_PARTUUID" ;;
+    path) ROOT_SPEC="/dev/vda1" ;;
+    *) echo "ROOT_MODE must be uuid, partuuid or path" >&2; exit 1 ;;
+esac
 
 resolve_executable() {
     local bin="$1"
@@ -217,14 +223,9 @@ measure_build() {
     local img="$3"
     shift 3
 
-    local start_ns end_ns build_ms img_bytes
-    start_ns="$(date +%s%N)"
-    "$@"
-    end_ns="$(date +%s%N)"
-    build_ms="$(awk -v s="$start_ns" -v e="$end_ns" 'BEGIN { printf "%.3f", (e - s) / 1000000.0 }')"
-    img_bytes="$(stat -c%s "$img")"
-
-    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$label" "$img" "$img_bytes" "$build_ms" >> "$IMAGES_TSV"
+    local metrics
+    metrics="$(python3 "$(dirname "$0")/bench-command.py" --iterations "$ITERATIONS" "$@")"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$label" "$img" "$(stat -c%s "$img")" "$metrics" >> "$IMAGES_TSV"
 }
 
 # Warm page cache before timing initramfs builds.
@@ -305,7 +306,7 @@ run_single_boot() {
     local phase="$3"
     local iter="$4"
     local log_file="$WORKDIR/qemu-${id}-${phase}-${iter}.log"
-    local cmdline="console=ttyS0 root=UUID=$FIXED_UUID rw panic=1 printk.time=1"
+    local cmdline="console=ttyS0 root=$ROOT_SPEC rw panic=1 printk.time=1"
 
     local tsv_line
     tsv_line="$(
@@ -431,8 +432,9 @@ python3 - \
     "$BOOSTER_VERSION" \
     "$GIT_SHA" \
     "$OUTPUT_MD" \
-    "$OUTPUT_JSON" <<'PYEOF'
+    "$OUTPUT_JSON" "$ROOT_SPEC" <<'PYEOF'
 import json
+import math
 import statistics
 import sys
 
@@ -449,7 +451,8 @@ import sys
     git_sha,
     output_md,
     output_json,
-) = sys.argv[1:13]
+    root_spec,
+) = sys.argv[1:]
 
 kvm_enabled = kvm_enabled_str == "true"
 iterations = int(iterations_str)
@@ -477,12 +480,18 @@ with open(images_path, "r", encoding="utf-8") as f:
         line = line.strip()
         if not line:
             continue
-        cid, label, img_path, img_b, build_ms = line.split("\t")
+        cid, label, img_path, img_b, metrics = line.split("\t")
+        stats = json.loads(metrics)
         images[cid] = {
             "id": cid,
             "label": label,
             "image_bytes": int(img_b),
-            "build_ms": float(build_ms),
+            "build_ms": stats["median_ms"],
+            "build_p95_ms": stats["p95_ms"],
+            "build_runs_ms": stats["runs_ms"],
+            "peak_rss_kib": stats["peak_rss_kib"],
+            "build_cpu_ms": stats["cpu_ms"],
+            "build_rss_kib": stats["rss_kib"],
         }
 
 raw_runs = {cid: [] for cid in candidate_order}
@@ -508,6 +517,7 @@ def calc_stats(values):
     return {
         "median": round(statistics.median(values), 3),
         "mean": round(statistics.fmean(values), 3),
+        "p95": sorted(values)[math.ceil(0.95 * len(values)) - 1],
         "min": round(min(values), 3),
         "max": round(max(values), 3),
     }
@@ -573,6 +583,7 @@ lines = [
     "",
     f"- **Rooster commit:** `{git_sha}`",
     f"- **Booster version:** `{booster_version}`",
+    f"- **Root:** `{root_spec}`",
     f"- **Kernel:** `{kver}`",
     f"- **Compression:** `{compression}`",
     f"- **QEMU KVM:** `{str(kvm_enabled).lower()}`",
@@ -596,8 +607,8 @@ lines.extend([
     "",
     "### 2. Initramfs Image Size & Generation Time",
     "",
-    "| Generator | Image Size | vs Booster (Size) | Generation Time | vs Booster (Time) |",
-    "| --- | ---: | ---: | ---: | ---: |",
+    "| Generator | Image Size | vs Booster (Size) | Build median | vs Booster (Time) | Build p95 | Peak RSS |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
 ])
 
 base_build_ms = images["booster"]["build_ms"]
@@ -606,7 +617,7 @@ for cid in candidate_order:
     vs_sz = "baseline" if cid == "booster" else fmt_vs_size(row["image_bytes"], base_img_bytes)
     vs_tm = "baseline" if cid == "booster" else fmt_vs_time(row["build_ms"], base_build_ms)
     lines.append(
-        f"| {row['label']} | {fmt_bytes(row['image_bytes'])} | {vs_sz} | {row['build_ms']:.1f} ms | {vs_tm} |"
+        f"| {row['label']} | {fmt_bytes(row['image_bytes'])} | {vs_sz} | {row['build_ms']:.1f} ms | {vs_tm} | {row['build_p95_ms']:.1f} ms | {row['peak_rss_kib']/1024:.1f} MiB |"
     )
 
 lines.extend([
@@ -652,6 +663,7 @@ if output_json:
             "rooster_commit": git_sha,
             "booster_version": booster_version,
             "kernel_version": kver,
+            "root": root_spec,
             "compression": compression,
             "kvm_enabled": kvm_enabled,
             "iterations": iterations,

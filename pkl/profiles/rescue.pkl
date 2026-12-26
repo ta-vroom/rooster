@@ -1,0 +1,5 @@
+amends "rooster:profiles/universal"
+
+debug = true
+mount_timeout_secs = 60
+emergency_shell = new EmergencyShell {}

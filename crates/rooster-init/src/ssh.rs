@@ -21,12 +21,12 @@ use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::{Digest, Sha256, Sha384};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 const SERVER_BANNER: &str = "SSH-2.0-rooster_0.1";
@@ -736,8 +736,24 @@ fn ct_eq_32(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
+
+struct ClientConnection {
+    socket: TcpStream,
+    deadline: Instant,
+    session_open: AtomicBool,
+}
+
+impl ClientConnection {
+    fn cancel(&self) {
+        // Interrupt even a partial packet, blocked banner read or stalled write.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
 struct SshTransport {
-    stream: TcpStream,
+    client: Arc<ClientConnection>,
+    shutdown: Arc<AtomicBool>,
     seq_in: u32,
     seq_out: u32,
     recv_crypto: Option<TransportCrypto>,
@@ -751,9 +767,10 @@ enum ReadPacketResult {
 }
 
 impl SshTransport {
-    fn new(stream: TcpStream) -> Self {
+    fn new(client: Arc<ClientConnection>, shutdown: Arc<AtomicBool>) -> Self {
         Self {
-            stream,
+            client,
+            shutdown,
             seq_in: 0,
             seq_out: 0,
             recv_crypto: None,
@@ -764,7 +781,7 @@ impl SshTransport {
     fn read_exact_checking_first_timeout(&mut self, buf: &mut [u8]) -> io::Result<Option<bool>> {
         let mut read = 0;
         while read < buf.len() {
-            match self.stream.read(&mut buf[read..]) {
+            match (&self.client.socket).read(&mut buf[read..]) {
                 Ok(0) => {
                     if read == 0 {
                         return Ok(Some(false)); // clean EOF
@@ -782,7 +799,9 @@ impl SshTransport {
                     if read == 0 {
                         return Ok(None); // timed out before any byte of packet arrived
                     }
-                    // Continue waiting for rest of partially received packet.
+                    if self.shutdown.load(Ordering::Acquire) {
+                        return Err(e);
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
@@ -794,7 +813,7 @@ impl SshTransport {
     fn read_exact_blocking(&mut self, buf: &mut [u8]) -> io::Result<()> {
         let mut read = 0;
         while read < buf.len() {
-            match self.stream.read(&mut buf[read..]) {
+            match (&self.client.socket).read(&mut buf[read..]) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -803,9 +822,11 @@ impl SshTransport {
                 }
                 Ok(n) => read += n,
                 Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut
-                        || e.kind() == io::ErrorKind::Interrupted =>
+                    if e.kind() == io::ErrorKind::Interrupted
+                        || (matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) && !self.shutdown.load(Ordering::Acquire)) =>
                 {
                     continue;
                 }
@@ -920,6 +941,9 @@ impl SshTransport {
 
     fn read_next_packet_blocking(&mut self) -> io::Result<Vec<u8>> {
         loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+            }
             match self.read_packet()? {
                 ReadPacketResult::Timeout => continue,
                 ReadPacketResult::Eof => {
@@ -993,7 +1017,7 @@ impl SshTransport {
     fn send_packet(&mut self, payload: &[u8]) -> io::Result<()> {
         let mut wire = Vec::with_capacity(payload.len() + 64);
         self.encode_packet(payload, &mut wire);
-        self.stream.write_all(&wire)
+        (&self.client.socket).write_all(&wire)
     }
 
     fn send_packets(&mut self, payloads: &[&[u8]]) -> io::Result<()> {
@@ -1002,11 +1026,11 @@ impl SshTransport {
         for payload in payloads {
             self.encode_packet(payload, &mut wire);
         }
-        self.stream.write_all(&wire)
+        (&self.client.socket).write_all(&wire)
     }
 }
 
-fn read_banner(stream: &mut TcpStream) -> io::Result<String> {
+fn read_banner(mut stream: &TcpStream) -> io::Result<String> {
     let mut line = Vec::with_capacity(128);
     let mut peek_buf = [0u8; 256];
     let mut consume_buf = [0u8; 256];
@@ -1342,6 +1366,49 @@ struct UnlockPromptState {
     finished: bool,
 }
 
+struct ClientWorker {
+    connection: std::sync::Weak<ClientConnection>,
+    handle: JoinHandle<()>,
+}
+
+impl ClientWorker {
+    fn handshake_deadline(&self) -> Option<Instant> {
+        let client = self.connection.upgrade()?;
+        if client.session_open.load(Ordering::Acquire) {
+            return None;
+        }
+        if Instant::now() >= client.deadline {
+            client.cancel();
+            return None;
+        }
+        Some(client.deadline)
+    }
+}
+
+fn stop_clients(workers: Vec<ClientWorker>) {
+    for worker in &workers {
+        if let Some(client) = worker.connection.upgrade()
+            && !client.session_open.load(Ordering::Acquire)
+        {
+            client.cancel();
+        }
+    }
+    // One shared grace period for authenticated clients to receive exit-status
+    // and acknowledge CHANNEL_CLOSE. A slow peer cannot extend it for others.
+    let grace = Instant::now() + Duration::from_millis(650);
+    while workers.iter().any(|w| !w.handle.is_finished()) && Instant::now() < grace {
+        thread::sleep(Duration::from_millis(5));
+    }
+    for worker in &workers {
+        if let Some(client) = worker.connection.upgrade() {
+            client.cancel();
+        }
+    }
+    for worker in workers {
+        let _ = worker.handle.join();
+    }
+}
+
 pub struct SshUnlockServer {
     #[cfg_attr(not(test), allow(dead_code))]
     local_addr: SocketAddr,
@@ -1406,7 +1473,7 @@ impl SshUnlockServer {
         let wakeup_bg = Arc::clone(&wakeup_fd);
 
         let accept_thread = thread::spawn(move || {
-            let mut client_handles: Vec<JoinHandle<()>> = Vec::new();
+            let mut workers: Vec<ClientWorker> = Vec::new();
             let mut pfds = [
                 libc::pollfd {
                     fd: listener.as_raw_fd(),
@@ -1419,8 +1486,10 @@ impl SshUnlockServer {
                     revents: 0,
                 },
             ];
-            while !shutdown_bg.load(Ordering::Relaxed) {
-                loop {
+            while !shutdown_bg.load(Ordering::Acquire) {
+                workers.retain(|worker| !worker.handle.is_finished());
+                // Recheck cancellation and timers even under continuous accepts.
+                for _ in 0..16 {
                     match listener.accept() {
                         Ok((stream, peer)) => {
                             let ak = Arc::clone(&auth_keys);
@@ -1429,13 +1498,20 @@ impl SshUnlockServer {
                             let sd = Arc::clone(&shutdown_bg);
                             let tx = attempt_tx.clone();
                             let log = Arc::clone(&logger);
-                            client_handles.push(thread::spawn(move || {
+                            let client = Arc::new(ClientConnection {
+                                socket: stream,
+                                deadline: Instant::now() + HANDSHAKE_LIMIT,
+                                session_open: AtomicBool::new(false),
+                            });
+                            let connection = Arc::downgrade(&client);
+                            let handle = thread::spawn(move || {
                                 if let Err(e) =
-                                    handle_ssh_client(stream, peer, &ak, &hk, &st, &sd, &tx, &log)
+                                    handle_ssh_client(client, peer, &ak, &hk, &st, &sd, &tx, &log)
                                 {
                                     log.debug(&format!("SSH client {peer} ended: {e}"));
                                 }
-                            }));
+                            });
+                            workers.push(ClientWorker { connection, handle });
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
@@ -1450,7 +1526,18 @@ impl SshUnlockServer {
                 }
                 pfds[0].revents = 0;
                 pfds[1].revents = 0;
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                // A socket timeout alone restarts on every byte. Enforce an
+                // absolute limit through banner, authentication and channel open.
+                let timeout = workers
+                    .iter()
+                    .filter_map(ClientWorker::handshake_deadline)
+                    .min()
+                    .map_or(-1, |at| {
+                        at.saturating_duration_since(Instant::now())
+                            .as_nanos()
+                            .div_ceil(1_000_000) as i32
+                    });
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
                 if rc < 0 {
                     let err = io::Error::last_os_error();
                     if err.kind() == io::ErrorKind::Interrupted {
@@ -1463,9 +1550,8 @@ impl SshUnlockServer {
                     break;
                 }
             }
-            for h in client_handles {
-                let _ = h.join();
-            }
+            shutdown_bg.store(true, Ordering::Release);
+            stop_clients(workers);
         });
 
         Ok(Self {
@@ -1871,7 +1957,8 @@ fn close_channel_cleanly(
     // Wait briefly for the peer's CHANNEL_CLOSE so the client exits cleanly with exit-status 0.
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
     let _ = transport
-        .stream
+        .client
+        .socket
         .set_read_timeout(Some(Duration::from_millis(50)));
     while std::time::Instant::now() < deadline {
         match transport.read_packet() {
@@ -1893,7 +1980,7 @@ fn close_channel_cleanly(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_ssh_client(
-    stream: TcpStream,
+    client: Arc<ClientConnection>,
     peer: SocketAddr,
     authorized_keys: &[AuthorizedKey],
     host_key: &HostKey,
@@ -1902,22 +1989,23 @@ fn handle_ssh_client(
     attempt_tx: &mpsc::Sender<PassphraseAttempt>,
     logger: &Logger,
 ) -> io::Result<()> {
+    let stream = &client.socket;
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+    stream.set_read_timeout(Some(HANDSHAKE_LIMIT))?;
+    stream.set_write_timeout(Some(HANDSHAKE_LIMIT))?;
 
     let t_kex = logger.timer_start();
     let server_kexinit = build_server_kexinit(host_key.algorithm_name())?;
-    let mut transport = SshTransport::new(stream);
+    let mut transport = SshTransport::new(client, Arc::clone(shutdown));
     let mut init_wire = Vec::with_capacity(SERVER_BANNER.len() + 2 + server_kexinit.len() + 32);
     init_wire.extend_from_slice(SERVER_BANNER.as_bytes());
     init_wire.extend_from_slice(b"\r\n");
     transport.encode_packet(&server_kexinit, &mut init_wire);
-    transport.stream.write_all(&init_wire)?;
-    transport.stream.flush()?;
+    (&transport.client.socket).write_all(&init_wire)?;
+    (&transport.client.socket).flush()?;
 
-    let client_banner = read_banner(&mut transport.stream)?;
+    let client_banner = read_banner(&transport.client.socket)?;
     let sec_info = perform_kex_and_auth(
         &mut transport,
         &client_banner,
@@ -2029,9 +2117,11 @@ fn handle_ssh_client(
     }
 
     let peer_chan = peer_chan.ok_or_else(|| io::Error::other("missing channel"))?;
+    transport.client.session_open.store(true, Ordering::Release);
     logger.log_timing("ssh.client_channel_open", t_chan);
     transport
-        .stream
+        .client
+        .socket
         .set_read_timeout(Some(Duration::from_millis(100)))?;
 
     let newline = if has_pty { "\r\n" } else { "\n" };
@@ -2192,6 +2282,11 @@ fn handle_ssh_client(
                         for &b in data {
                             match b {
                                 b'\r' | b'\n' => {
+                                    // Several complete lines can arrive in a single packet.
+                                    // Do not queue another attempt after the final unlock.
+                                    if shutdown.load(Ordering::Acquire) {
+                                        break;
+                                    }
                                     // Avoid submitting duplicate empty line when client sends "\r\n"
                                     if b == b'\n' && line_buf.is_empty() && has_pty {
                                         continue;
@@ -2281,7 +2376,18 @@ fn submit_passphrase_and_reply(
         return Ok(true);
     }
 
-    match resp_rx.recv_timeout(Duration::from_secs(30)) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let response = loop {
+        match resp_rx.recv_timeout(Duration::from_millis(100)) {
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if Instant::now() < deadline && !transport.shutdown.load(Ordering::Acquire) =>
+            {
+                continue;
+            }
+            result => break result,
+        }
+    };
+    match response {
         Ok(UnlockOutcome::Unlocked) => {
             send_channel_data(
                 transport,
@@ -2307,6 +2413,32 @@ fn submit_passphrase_and_reply(
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn handshake_deadline_only_closes_pending_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let client = Arc::new(ClientConnection {
+            socket: listener.accept().unwrap().0,
+            deadline: Instant::now(),
+            session_open: AtomicBool::new(true),
+        });
+        let worker = ClientWorker {
+            connection: Arc::downgrade(&client),
+            handle: thread::spawn(|| {}),
+        };
+        assert!(worker.handshake_deadline().is_none());
+        (&client.socket).write_all(b"x").unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+
+        client.session_open.store(false, Ordering::Release);
+        assert!(worker.handshake_deadline().is_none());
+        assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        worker.handle.join().unwrap();
+    }
 
     #[test]
     fn mpint_encoding_cases() {
@@ -2429,6 +2561,17 @@ mod tests {
             SshUnlockServer::start("127.0.0.1:0".parse().unwrap(), authorized, host_key, logger)
                 .unwrap();
         let addr = server.local_addr();
+        // Leave peers stalled before the banner and inside the packet length.
+        let mut stalled = Vec::new();
+        for bytes in [&b""[..], b"SSH-2.0-test\r\n\x00\x00"] {
+            let mut peer = TcpStream::connect(addr).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut prefix = [0; 4];
+            peer.read_exact(&mut prefix).unwrap();
+            assert_eq!(&prefix, b"SSH-");
+            peer.write_all(bytes).unwrap();
+            stalled.push(peer);
+        }
         server.set_active_volume(
             0,
             "Enter passphrase for ssh-var-luks (/dev/vda2): ".to_string(),
@@ -2440,7 +2583,9 @@ mod tests {
                 if let Some(attempt) = server.recv_attempt_timeout(Duration::from_millis(50)) {
                     if *attempt.passphrase == expected_pass {
                         let _ = attempt.responder.send(UnlockOutcome::Unlocked);
+                        let started = Instant::now();
                         server.finish_and_shutdown();
+                        assert!(started.elapsed() < Duration::from_secs(2));
                         return true;
                     } else {
                         let _ = attempt.responder.send(UnlockOutcome::Incorrect);
@@ -2507,9 +2652,12 @@ mod tests {
                 stdin.flush().unwrap();
                 thread::sleep(Duration::from_millis(150));
             }
-            stdin
-                .write_all(format!("{expected_pass}\n").as_bytes())
-                .unwrap();
+            let mut input = format!("{expected_pass}\n");
+            if reject_unauth {
+                // Extra buffered lines must not each wait for a reply on shutdown.
+                input.push_str(&"\n".repeat(32));
+            }
+            stdin.write_all(input.as_bytes()).unwrap();
             stdin.flush().unwrap();
         }
 

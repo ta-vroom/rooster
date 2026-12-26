@@ -1,3 +1,4 @@
+mod layers;
 use crate::firmware::{default_firmware_dirs, extract_modinfo_firmware, resolve_firmware_files};
 use crate::host::{detect_host_info, detect_kernel_version};
 use crate::modules::{
@@ -5,16 +6,16 @@ use crate::modules::{
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+pub use layers::Layers;
+use layers::Output;
 use rooster_common::cmdline::is_external_ssh_authorized_keys_spec;
 use rooster_common::config::{
     Compression, GeneratorConfig, HookActionSpec, InitConfig, InitHook, PreSwitchRootHookSpec,
     StructuredHookSpec, expand_builtin_hook_shorthand, parse_octal_mode, parse_tmpfiles_entry,
 };
-use rooster_common::cpio::{
-    CpioEntry, CpioWriter, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, visit_cpio_entries,
-};
+use rooster_common::cpio::{CpioWriter, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, visit_cpio_entries};
 use rooster_common::features::parse_init_features_from_binary;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
@@ -22,7 +23,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -50,7 +51,11 @@ pub struct InspectReport {
     pub compression: Compression,
     pub file_bytes: u64,
     pub cpio_bytes: usize,
-    pub entries: Vec<CpioEntry>,
+    pub entry_count: usize,
+    pub module_count: usize,
+    pub firmware_count: usize,
+    pub entries: Vec<EntryMetadata>,
+    pub builtin_count: Option<usize>,
     pub init_config: Option<InitConfig>,
     pub init_features: Option<Vec<String>>,
 }
@@ -72,11 +77,20 @@ pub struct ExtractStats {
     pub skipped: usize,
 }
 
-struct DecodedImage {
-    compression: Compression,
-    file_bytes: u64,
-    cpio_bytes: usize,
-    entries: Vec<CpioEntry>,
+#[derive(Debug, Clone)]
+pub struct EntryMetadata {
+    pub name: String,
+    pub mode: u32,
+    pub size: usize,
+}
+
+impl EntryMetadata {
+    pub fn is_dir(&self) -> bool {
+        self.mode & S_IFMT == S_IFDIR
+    }
+    pub fn is_symlink(&self) -> bool {
+        self.mode & S_IFMT == S_IFLNK
+    }
 }
 
 fn validate_init_features(
@@ -142,13 +156,14 @@ fn ensure_cpio_parent_dirs<W: Write>(
     rel_file_path: &str,
 ) -> io::Result<()> {
     let trimmed = rel_file_path.trim_start_matches('/');
-    let mut parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() <= 1 {
+    let Some((parent, _)) = trimmed.rsplit_once('/') else {
+        return Ok(());
+    };
+    if created_dirs.contains(parent) {
         return Ok(());
     }
-    parts.pop(); // drop filename
-    let mut accum = String::new();
-    for part in parts {
+    let mut accum = String::with_capacity(parent.len());
+    for part in parent.split('/') {
         if part.is_empty() {
             continue;
         }
@@ -169,7 +184,6 @@ fn bundle_verity_sig<W: Write>(
     writer: &mut CpioWriter<W>,
     created_dirs: &mut HashSet<String>,
     added_files: &mut HashSet<String>,
-    entry_count: &mut usize,
 ) -> io::Result<()> {
     let Some(spec_mut) = sig_spec else {
         return Ok(());
@@ -184,16 +198,14 @@ fn bundle_verity_sig<W: Write>(
             format!("failed to read dm-verity root_hash_sig {trimmed}: {e}"),
         )
     })?;
-    if add_file_dedup(
+    add_file_dedup(
         writer,
         created_dirs,
         added_files,
         archive_path,
         0o644,
         &data,
-    )? {
-        *entry_count += 1;
-    }
+    )?;
     *spec_mut = format!("/{archive_path}");
     Ok(())
 }
@@ -234,14 +246,13 @@ fn add_symlink_dedup<W: Write>(
     added_files: &mut HashSet<String>,
     archive_path: &str,
     target: &str,
-) -> io::Result<bool> {
+) -> io::Result<()> {
     let trimmed = archive_path.trim_start_matches('/');
     if !added_files.insert(trimmed.to_string()) {
-        return Ok(false);
+        return Ok(());
     }
     ensure_cpio_parent_dirs(writer, created_dirs, trimmed)?;
-    writer.add_symlink(trimmed, target)?;
-    Ok(true)
+    writer.add_symlink(trimmed, target)
 }
 
 fn parse_ldd_library_paths(ldd_stdout: &str) -> Vec<PathBuf> {
@@ -272,19 +283,16 @@ fn bundle_host_binary_with_libs<W: Write>(
     added_files: &mut HashSet<String>,
     host_bin: &Path,
     archive_bin_path: &str,
-) -> io::Result<usize> {
-    let mut added = 0usize;
+) -> io::Result<()> {
     let bin_data = fs::read(host_bin)?;
-    if add_file_dedup(
+    add_file_dedup(
         writer,
         created_dirs,
         added_files,
         archive_bin_path,
         0o755,
         &bin_data,
-    )? {
-        added += 1;
-    }
+    )?;
 
     if let Ok(output) = Command::new("ldd").arg(host_bin).output()
         && output.status.success()
@@ -301,15 +309,13 @@ fn bundle_host_binary_with_libs<W: Write>(
                 && let Ok(target) = fs::read_link(&lib_path)
             {
                 let target_str = target.to_string_lossy().into_owned();
-                if add_symlink_dedup(
+                add_symlink_dedup(
                     writer,
                     created_dirs,
                     added_files,
                     lib_archive_rel,
                     &target_str,
-                )? {
-                    added += 1;
-                }
+                )?;
                 if let Ok(canon) = fs::canonicalize(&lib_path)
                     && canon.is_file()
                 {
@@ -317,35 +323,24 @@ fn bundle_host_binary_with_libs<W: Write>(
                     let canon_rel = canon_str.trim_start_matches('/');
                     if !added_files.contains(canon_rel) {
                         let data = fs::read(&canon)?;
-                        if add_file_dedup(
-                            writer,
-                            created_dirs,
-                            added_files,
-                            canon_rel,
-                            0o755,
-                            &data,
-                        )? {
-                            added += 1;
-                        }
+                        add_file_dedup(writer, created_dirs, added_files, canon_rel, 0o755, &data)?;
                     }
                 }
             } else if lib_path.is_file() && !added_files.contains(lib_archive_rel) {
                 let data = fs::read(&lib_path)?;
-                if add_file_dedup(
+                add_file_dedup(
                     writer,
                     created_dirs,
                     added_files,
                     lib_archive_rel,
                     0o755,
                     &data,
-                )? {
-                    added += 1;
-                }
+                )?;
             }
         }
     }
 
-    Ok(added)
+    Ok(())
 }
 
 fn find_busybox_binary(configured: Option<&str>) -> io::Result<PathBuf> {
@@ -451,7 +446,12 @@ impl CompressedSink {
                 let level = compression_level.unwrap_or(3).clamp(1, 19) as i32;
                 let mut enc = zstd::stream::Encoder::new(buffered, level)?;
                 if zstd_workers > 1 {
-                    let _ = enc.multithread(zstd_workers);
+                    let threaded = enc.multithread(zstd_workers).is_ok();
+                    if threaded && level == 3 {
+                        // Start compression earlier on modest initramfs images.
+                        let job = zstd::zstd_safe::CParameter::JobSize(1024 * 1024);
+                        let _ = enc.set_parameter(job);
+                    }
                 }
                 Ok(Self::Zstd(enc))
             }
@@ -485,6 +485,105 @@ impl Write for CompressedSink {
     }
 }
 
+// Budget the two worker pools together. The writer waits for decoded
+// entries and runs decoding itself when only one slot remains.
+fn worker_counts(
+    cpus: usize,
+    compression: Compression,
+    modules: usize,
+    init_bytes: usize,
+) -> (u32, usize) {
+    let zstd = if compression == Compression::Zstd
+        && cpus > 1
+        && (modules >= 8 || init_bytes >= 4 * 1024 * 1024)
+    {
+        (modules / 8).clamp(2, 16).min(cpus.div_ceil(2).max(2))
+    } else {
+        0
+    };
+    let decode = cpus.saturating_sub(zstd).clamp(1, 16);
+    (zstd as u32, decode)
+}
+
+// Submit one new job per committed entry. This bounds both queued payloads and
+// out-of-order results even when the first file is much slower than its peers.
+fn ordered_decode<T: Send>(
+    count: usize,
+    worker_limit: usize,
+    decode: impl Fn(usize, &mut DecompressCtx) -> io::Result<T> + Sync,
+    mut write: impl FnMut(usize, T) -> io::Result<()>,
+) -> io::Result<()> {
+    let workers = worker_limit.min(count);
+    if count <= 2 || workers == 1 {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut ctx = DecompressCtx::new()?;
+        for i in 0..count {
+            write(i, decode(i, &mut ctx)?)?;
+        }
+        return Ok(());
+    }
+    let window = workers * 2;
+    let (jobs, queue) = mpsc::channel();
+    let queue = Mutex::new(queue);
+    let (results, ready) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // Drop the channels before joining workers on every exit, including I/O errors.
+        let (jobs, ready) = (jobs, ready);
+        for _ in 0..workers {
+            let (queue, results, decode) = (&queue, results.clone(), &decode);
+            scope.spawn(move || {
+                let mut ctx = match DecompressCtx::new() {
+                    Ok(ctx) => ctx,
+                    Err(err) => {
+                        let _ = results.send(Err(err));
+                        return;
+                    }
+                };
+                loop {
+                    let job = queue.lock().unwrap().recv();
+                    let Ok(i) = job else { break };
+                    if results
+                        .send(decode(i, &mut ctx).map(|data| (i, data)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(results);
+        let submit = |i| {
+            jobs.send(i)
+                .map_err(|_| io::Error::other("decoder stopped"))
+        };
+        for i in 0..count.min(window) {
+            submit(i)?;
+        }
+        let mut pending = BTreeMap::new();
+        for next in 0..count {
+            let data = loop {
+                if let Some(data) = pending.remove(&next) {
+                    break data;
+                }
+                let (i, data) = ready
+                    .recv()
+                    .map_err(|_| io::Error::other("decoder stopped"))??;
+                if i == next {
+                    break data;
+                }
+                pending.insert(i, data);
+            };
+            write(next, data)?;
+            if next + window < count {
+                submit(next + window)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn write_modules_parallel<W: Write>(
     writer: &mut CpioWriter<W>,
     created_dirs: &mut HashSet<String>,
@@ -492,123 +591,32 @@ fn write_modules_parallel<W: Write>(
     modules_dir: &Path,
     modules: &[SelectedModule],
     bundle_firmware: bool,
-    entry_count: &mut usize,
-) -> io::Result<Vec<String>> {
-    if modules.len() <= 2 {
-        let mut ctx = DecompressCtx::new()?;
-        let mut modinfo_fw_requests = Vec::new();
-        for m in modules {
-            let src = modules_dir.join(&m.src_rel_path);
-            let data = read_decompressed_file(&src, &mut ctx)?;
-            if bundle_firmware {
-                modinfo_fw_requests.extend(extract_modinfo_firmware(&data));
-            }
-            let dst = format!("usr/lib/modules/{}", m.dst_rel_path);
+    decode_workers: usize,
+) -> io::Result<(Vec<String>, usize)> {
+    let mut requests = Vec::new();
+    let mut written = 0;
+    ordered_decode(
+        modules.len(),
+        decode_workers,
+        |i, ctx| {
+            let data = read_decompressed_file(&modules_dir.join(&modules[i].src_rel_path), ctx)?;
+            let fw = if bundle_firmware {
+                extract_modinfo_firmware(&data)
+            } else {
+                Vec::new()
+            };
+            Ok((data, fw))
+        },
+        |i, (data, fw)| {
+            requests.extend(fw);
+            let dst = format!("usr/lib/modules/{}", modules[i].dst_rel_path);
             if add_file_dedup(writer, created_dirs, added_files, &dst, 0o644, &data)? {
-                *entry_count += 1;
+                written += 1;
             }
-        }
-        return Ok(modinfo_fw_requests);
-    }
-
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 16)
-        .min(modules.len());
-    let next_work = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, io::Result<(Vec<u8>, Vec<String>)>)>(
-        worker_count * 2,
-    );
-
-    let mut modinfo_fw_requests = Vec::new();
-    let mut first_err: Option<io::Error> = None;
-
-    std::thread::scope(|s| {
-        for _ in 0..worker_count {
-            let tx_w = tx.clone();
-            let next_work_ref = &next_work;
-            let failed_ref = &failed;
-            s.spawn(move || {
-                let mut ctx = match DecompressCtx::new() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        failed_ref.store(true, Ordering::Relaxed);
-                        let _ = tx_w.send((0, Err(e)));
-                        return;
-                    }
-                };
-                loop {
-                    if failed_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next_work_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= modules.len() {
-                        break;
-                    }
-                    let src = modules_dir.join(&modules[idx].src_rel_path);
-                    let res = read_decompressed_file(&src, &mut ctx).map(|data| {
-                        let fw = if bundle_firmware {
-                            extract_modinfo_firmware(&data)
-                        } else {
-                            Vec::new()
-                        };
-                        (data, fw)
-                    });
-                    let is_err = res.is_err();
-                    if is_err {
-                        failed_ref.store(true, Ordering::Relaxed);
-                    }
-                    if tx_w.send((idx, res)).is_err() || is_err {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(tx);
-
-        let mut next_write = 0usize;
-        let mut pending: BTreeMap<usize, (Vec<u8>, Vec<String>)> = BTreeMap::new();
-        while let Ok((idx, res)) = rx.recv() {
-            match res {
-                Ok(item) => {
-                    pending.insert(idx, item);
-                    while let Some((data, fw_reqs)) = pending.remove(&next_write) {
-                        if bundle_firmware {
-                            modinfo_fw_requests.extend(fw_reqs);
-                        }
-                        let dst = format!("usr/lib/modules/{}", modules[next_write].dst_rel_path);
-                        match add_file_dedup(writer, created_dirs, added_files, &dst, 0o644, &data)
-                        {
-                            Ok(true) => *entry_count += 1,
-                            Ok(false) => {}
-                            Err(e) => {
-                                failed.store(true, Ordering::Relaxed);
-                                first_err = Some(e);
-                                break;
-                            }
-                        }
-                        next_write += 1;
-                    }
-                    if first_err.is_some() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    failed.store(true, Ordering::Relaxed);
-                    first_err = Some(e);
-                    break;
-                }
-            }
-        }
-        drop(rx);
-    });
-
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    Ok(modinfo_fw_requests)
+            Ok(())
+        },
+    )?;
+    Ok((requests, written))
 }
 
 fn validate_newroot_hook_path(path: &str, field: &str) -> io::Result<()> {
@@ -630,7 +638,9 @@ fn validate_newroot_hook_path(path: &str, field: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn resolve_configured_hooks(config: &GeneratorConfig) -> io::Result<Vec<PreSwitchRootHookSpec>> {
+pub(crate) fn resolve_configured_hooks(
+    config: &GeneratorConfig,
+) -> io::Result<Vec<PreSwitchRootHookSpec>> {
     let mut hooks = config.pre_switch_root_hooks.clone();
 
     for spec in &config.override_hooks {
@@ -719,7 +729,7 @@ fn bundle_hook_executable<W: Write>(
     added_files: &mut HashSet<String>,
     idx: usize,
     hook_spec: &str,
-) -> io::Result<(String, usize)> {
+) -> io::Result<String> {
     let trimmed = hook_spec.trim();
     if trimmed.is_empty() {
         return Err(io::Error::new(
@@ -740,7 +750,7 @@ fn bundle_hook_executable<W: Write>(
         } else {
             format!("/{in_image}")
         };
-        return Ok((normalized, 0));
+        return Ok(normalized);
     }
 
     let (host_path, archive_path) = if let Some((src, dst)) = trimmed.split_once(':') {
@@ -773,9 +783,8 @@ fn bundle_hook_executable<W: Write>(
         (host_path, rel)
     };
 
-    let entries_added =
-        bundle_host_binary_with_libs(writer, created_dirs, added_files, host_path, &archive_path)
-            .map_err(|e| {
+    bundle_host_binary_with_libs(writer, created_dirs, added_files, host_path, &archive_path)
+        .map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!(
@@ -784,10 +793,16 @@ fn bundle_hook_executable<W: Write>(
                 ),
             )
         })?;
-    Ok((format!("/{archive_path}"), entries_added))
+    Ok(format!("/{archive_path}"))
 }
 
-pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
+#[cfg(test)]
+fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
+    Ok(build_images(opts, &Layers::default())?.remove(0))
+}
+
+pub fn build_images(opts: &BuildOptions, layers: &Layers) -> io::Result<Vec<BuildStats>> {
+    layers.validate(opts)?;
     let modules_dir = match &opts.modules_dir {
         Some(dir) => dir.clone(),
         None => {
@@ -866,45 +881,39 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             configured_modules.push(m.to_string());
         }
     }
-    let selection = select_modules(
-        &modules_dir,
-        opts.config.universal,
-        network_enabled,
-        verity_enabled,
-        lvm_enabled,
-        mdraid_enabled,
-        &configured_modules,
-        &opts.config.modules_force_load,
-        &host,
-    )?;
-
-    if let Some(parent) = opts.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    let select = |universal| {
+        select_modules(
+            &modules_dir,
+            universal,
+            network_enabled,
+            verity_enabled,
+            lvm_enabled,
+            mdraid_enabled,
+            &configured_modules,
+            &opts.config.modules_force_load,
+            &host,
+        )
+    };
+    let selection = select(opts.config.universal)?;
 
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let zstd_workers = if selection.modules.len() >= 8 || init_data.len() >= 4 * 1024 * 1024 {
-        (selection.modules.len() / 8).max(2).min(avail.min(16)) as u32
-    } else {
-        1
-    };
-
-    let out_file = File::create(&opts.output)?;
-    let sink = CompressedSink::new(
-        out_file,
+    let (zstd_workers, mut decode_workers) = worker_counts(
+        avail,
         opts.config.compression,
-        opts.config.compression_level,
+        selection.modules.len(),
+        init_data.len(),
+    );
+
+    let mut outputs = Vec::new();
+    let (mut output, mut writer) = Output::start(
+        opts,
+        layers.common_output.as_ref().unwrap_or(&opts.output),
+        layers.common_output.is_some(),
         zstd_workers,
     )?;
-
-    let mut entry_count = 0usize;
-    let mut firmware_count = 0usize;
-    let write_res: io::Result<usize> = (|| {
-        let mut writer = CpioWriter::new(sink);
+    {
         let mut created_dirs = HashSet::new();
         let mut added_files = HashSet::new();
 
@@ -920,19 +929,16 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             ("usr/lib/modules", 0o755),
         ] {
             add_dir_once(&mut writer, &mut created_dirs, dir, mode)?;
-            entry_count += 1;
         }
 
-        if add_file_dedup(
+        add_file_dedup(
             &mut writer,
             &mut created_dirs,
             &mut added_files,
             "init",
             0o755,
             &init_data,
-        )? {
-            entry_count += 1;
-        }
+        )?;
 
         let mut init_network = opts.config.network.clone();
         init_network.enable = network_enabled;
@@ -977,16 +983,14 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
                 format!("etc/rooster/authorized_keys.{bundled_auth_idx}")
             };
             bundled_auth_idx += 1;
-            if add_file_dedup(
+            add_file_dedup(
                 &mut writer,
                 &mut created_dirs,
                 &mut added_files,
                 &archive_path,
                 0o600,
                 &data,
-            )? {
-                entry_count += 1;
-            }
+            )?;
             resolved_auth_sources.push(format!("/{archive_path}"));
         }
         init_ssh.authorized_keys = resolved_auth_sources.first().cloned();
@@ -1002,9 +1006,14 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
                 eprintln!("warning: {host_key_path}: {msg}");
             }
             let archive_path = "etc/rooster/ssh_host_key";
-            ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, archive_path)?;
-            writer.add_file(archive_path, 0o600, &data)?;
-            entry_count += 1;
+            add_file_dedup(
+                &mut writer,
+                &mut created_dirs,
+                &mut added_files,
+                archive_path,
+                0o600,
+                &data,
+            )?;
             init_ssh.host_key = Some(format!("/{archive_path}"));
         }
 
@@ -1015,39 +1024,34 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             &mut writer,
             &mut created_dirs,
             &mut added_files,
-            &mut entry_count,
         )?;
 
         let init_emergency_shell =
             if let Some(es) = opts.config.emergency_shell.as_ref().filter(|e| e.enable) {
                 let busybox_bin = find_busybox_binary(es.busybox.as_deref())?;
-                entry_count += bundle_host_binary_with_libs(
+                bundle_host_binary_with_libs(
                     &mut writer,
                     &mut created_dirs,
                     &mut added_files,
                     &busybox_bin,
                     "bin/busybox",
                 )?;
-                if add_symlink_dedup(
+                add_symlink_dedup(
                     &mut writer,
                     &mut created_dirs,
                     &mut added_files,
                     "bin/sh",
                     "busybox",
-                )? {
-                    entry_count += 1;
-                }
+                )?;
                 for applet in discover_busybox_applets(&busybox_bin) {
                     let link_path = format!("bin/{applet}");
-                    if add_symlink_dedup(
+                    add_symlink_dedup(
                         &mut writer,
                         &mut created_dirs,
                         &mut added_files,
                         &link_path,
                         "busybox",
-                    )? {
-                        entry_count += 1;
-                    }
+                    )?;
                 }
                 Some(rooster_common::config::EmergencyShellConfig {
                     enable: true,
@@ -1061,14 +1065,13 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         for (idx, hook_spec) in resolved_hook_specs.iter().enumerate() {
             match hook_spec {
                 PreSwitchRootHookSpec::Shorthand(raw) => {
-                    let (resolved_path, added) = bundle_hook_executable(
+                    let resolved_path = bundle_hook_executable(
                         &mut writer,
                         &mut created_dirs,
                         &mut added_files,
                         idx,
                         raw,
                     )?;
-                    entry_count += added;
                     resolved_hooks.push(InitHook::Path(resolved_path));
                 }
                 PreSwitchRootHookSpec::Structured(spec) => {
@@ -1133,14 +1136,13 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
                             if next.chroot {
                                 validate_newroot_hook_path(&next.program, "program")?;
                             } else {
-                                let (resolved_program, added) = bundle_hook_executable(
+                                let resolved_program = bundle_hook_executable(
                                     &mut writer,
                                     &mut created_dirs,
                                     &mut added_files,
                                     idx,
                                     &next.program,
                                 )?;
-                                entry_count += added;
                                 next.program = resolved_program;
                             }
                             StructuredHookSpec {
@@ -1177,134 +1179,160 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             0o644,
             &init_cfg_json,
         )?;
-        entry_count += 1;
 
-        add_file_dedup(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            "usr/lib/modules/modules.dep",
-            0o644,
-            selection.modules_dep.as_bytes(),
-        )?;
-        add_file_dedup(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            "usr/lib/modules/modules.alias",
-            0o644,
-            selection.modules_alias.as_bytes(),
-        )?;
-        add_file_dedup(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            "usr/lib/modules/modules.softdep",
-            0o644,
-            selection.modules_softdep.as_bytes(),
-        )?;
-        let builtins_txt = if selection.builtin_modules.is_empty() {
-            String::new()
-        } else {
-            selection.builtin_modules.join("\n") + "\n"
-        };
-        add_file_dedup(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            "usr/lib/modules/modules.builtin",
-            0o644,
-            builtins_txt.as_bytes(),
-        )?;
-        entry_count += 4;
+        if layers.common_output.is_some() {
+            outputs.push(output.finish(writer)?);
+            (output, writer) = Output::start(opts, &opts.output, false, zstd_workers)?;
+            created_dirs.clear();
+        }
 
-        let modinfo_fw_requests = write_modules_parallel(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            &modules_dir,
-            &selection.modules,
-            opts.config.bundle_firmware,
-            &mut entry_count,
-        )?;
-
-        if opts.config.bundle_firmware || !opts.config.firmware.is_empty() {
-            let fw_dirs = match &opts.firmware_dir {
-                Some(d) => vec![d.clone()],
-                None => default_firmware_dirs(),
-            };
-            let fw_requests = if opts.config.bundle_firmware {
-                modinfo_fw_requests.as_slice()
-            } else {
-                &[]
-            };
-            let fw_files = resolve_firmware_files(fw_requests, &opts.config.firmware, &fw_dirs)?;
-            if !fw_files.is_empty() {
-                add_dir_once(&mut writer, &mut created_dirs, "lib", 0o755)?;
-                add_dir_once(&mut writer, &mut created_dirs, "lib/firmware", 0o755)?;
-                entry_count += 2;
-            }
-            for (rel_path, data) in fw_files {
-                let dst = format!("lib/firmware/{rel_path}");
-                if add_file_dedup(
+        let mut fallback = None;
+        loop {
+            let is_fallback = fallback.is_some();
+            let current = fallback.as_ref().unwrap_or(&selection);
+            for (name, data, original) in [
+                ("modules.dep", &current.modules_dep, &selection.modules_dep),
+                (
+                    "modules.alias",
+                    &current.modules_alias,
+                    &selection.modules_alias,
+                ),
+                (
+                    "modules.softdep",
+                    &current.modules_softdep,
+                    &selection.modules_softdep,
+                ),
+            ] {
+                if is_fallback && data == original {
+                    continue;
+                }
+                let path = format!("usr/lib/modules/{name}");
+                // Later CPIO archives replace the complete index, including
+                // dependencies on drivers supplied by the normal archive.
+                if is_fallback {
+                    added_files.remove(&path);
+                }
+                add_file_dedup(
                     &mut writer,
                     &mut created_dirs,
                     &mut added_files,
-                    &dst,
+                    &path,
                     0o644,
-                    &data,
-                )? {
-                    entry_count += 1;
-                    firmware_count += 1;
-                }
+                    data.as_bytes(),
+                )?;
             }
-        }
+            if !is_fallback {
+                let mut builtins = selection.builtin_modules.join("\n");
+                if !builtins.is_empty() {
+                    builtins.push('\n');
+                }
+                add_file_dedup(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    "usr/lib/modules/modules.builtin",
+                    0o644,
+                    builtins.as_bytes(),
+                )?;
+            }
 
-        for extra in &opts.config.extra_files {
-            let (host_path, archive_path) = if let Some((src, dst)) = extra.split_once(':') {
-                (Path::new(src), dst.trim_start_matches('/'))
-            } else {
-                (Path::new(extra), extra.trim_start_matches('/'))
-            };
-            let meta = fs::metadata(host_path)?;
-            let mode = meta.permissions().mode() & 0o7777;
-            let data = fs::read(host_path)?;
-            if add_file_dedup(
+            let (requests, written) = write_modules_parallel(
                 &mut writer,
                 &mut created_dirs,
                 &mut added_files,
-                archive_path,
-                mode,
-                &data,
-            )? {
-                entry_count += 1;
+                &modules_dir,
+                &current.modules,
+                opts.config.bundle_firmware,
+                decode_workers,
+            )?;
+            output.stats.module_count = written;
+
+            let mut firmware = if !is_fallback && let Some(path) = &layers.firmware_output {
+                Some(Output::start(opts, path, true, 0)?)
+            } else {
+                None
+            };
+            if opts.config.bundle_firmware || !opts.config.firmware.is_empty() {
+                let fw_dirs = match &opts.firmware_dir {
+                    Some(d) => vec![d.clone()],
+                    None => default_firmware_dirs(),
+                };
+                let mut files = resolve_firmware_files(&requests, &opts.config.firmware, &fw_dirs)?;
+                files.retain(|(rel, _)| !added_files.contains(&format!("lib/firmware/{rel}")));
+                let mut fw_dirs = HashSet::new();
+                let (sink, dirs) = if let Some((_, fw)) = &mut firmware {
+                    files.sort_unstable();
+                    (fw, &mut fw_dirs)
+                } else {
+                    (&mut writer, &mut created_dirs)
+                };
+                ordered_decode(
+                    files.len(),
+                    decode_workers,
+                    |i, ctx| read_decompressed_file(&files[i].1, ctx),
+                    |i, data| {
+                        let dst = format!("lib/firmware/{}", files[i].0);
+                        add_file_dedup(sink, dirs, &mut added_files, &dst, 0o644, &data)?;
+                        Ok(())
+                    },
+                )?;
+                if let Some((fw, _)) = &mut firmware {
+                    fw.stats.firmware_count = files.len();
+                } else {
+                    output.stats.firmware_count = files.len();
+                }
             }
+
+            if !is_fallback {
+                for extra in &opts.config.extra_files {
+                    let (host_path, archive_path) = if let Some((src, dst)) = extra.split_once(':')
+                    {
+                        (Path::new(src), dst.trim_start_matches('/'))
+                    } else {
+                        (Path::new(extra), extra.trim_start_matches('/'))
+                    };
+                    let archive_path = archive_path.trim_end_matches('/');
+                    if !added_files.insert(archive_path.to_owned()) {
+                        continue;
+                    }
+                    let mut file = File::open(host_path)?;
+                    let meta = file.metadata()?;
+                    let mode = meta.permissions().mode() & 0o7777;
+                    ensure_cpio_parent_dirs(&mut writer, &mut created_dirs, archive_path)?;
+                    writer.add_file_from_reader(archive_path, mode, meta.len(), &mut file)?;
+                    if file.read(&mut [0])? != 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{} grew during generation", host_path.display()),
+                        ));
+                    }
+                }
+            }
+            outputs.push(output.finish(writer)?);
+            if let Some((fw, sink)) = firmware {
+                outputs.push(fw.finish(sink)?);
+            }
+
+            let Some(path) = &layers.fallback_output else {
+                break;
+            };
+            if is_fallback {
+                break;
+            }
+            let mut universal = select(true)?;
+            // Keep the full indexes but only read and compress additional payloads.
+            universal
+                .modules
+                .retain(|m| !added_files.contains(&format!("usr/lib/modules/{}", m.dst_rel_path)));
+            let (workers, decoders) =
+                worker_counts(avail, opts.config.compression, universal.modules.len(), 0);
+            (output, writer) = Output::start(opts, path, false, workers)?;
+            decode_workers = decoders;
+            created_dirs.clear();
+            fallback = Some(universal);
         }
-
-        let (finished_sink, total) = writer.finish()?;
-        finished_sink.finish()?;
-        Ok(total)
-    })();
-
-    let cpio_bytes = match write_res {
-        Ok(total) => total,
-        Err(e) => {
-            let _ = fs::remove_file(&opts.output);
-            return Err(e);
-        }
-    };
-
-    let output_bytes = fs::metadata(&opts.output)?.len();
-
-    Ok(BuildStats {
-        output: opts.output.clone(),
-        compression: opts.config.compression,
-        module_count: selection.modules.len(),
-        firmware_count,
-        entry_count,
-        cpio_bytes,
-        output_bytes,
-    })
+    }
+    outputs.into_iter().map(Output::publish).collect()
 }
 
 fn open_image_stream(path: &Path) -> io::Result<(Compression, u64, Box<dyn Read>)> {
@@ -1331,51 +1359,65 @@ fn open_image_stream(path: &Path) -> io::Result<(Compression, u64, Box<dyn Read>
     }
 }
 
-fn decode_image(path: &Path) -> io::Result<DecodedImage> {
+pub fn inspect_image(path: &Path, list: bool) -> io::Result<InspectReport> {
     let (compression, file_bytes, mut stream) = open_image_stream(path)?;
+    let (mut entry_count, mut module_count, mut firmware_count) = (0, 0, 0);
     let mut entries = Vec::new();
-    let consumed = visit_cpio_entries(&mut stream, |name, mode, filesize, payload| {
-        let mut data = Vec::with_capacity(filesize);
-        if filesize > 0 {
-            payload.read_to_end(&mut data)?;
+    let mut init_config = None;
+    let mut init_features = None;
+    let mut builtin_count = None;
+    let mut seen_init = false;
+    let mut seen_config = false;
+    let consumed = visit_cpio_entries(&mut stream, |name, mode, size, payload| {
+        entry_count += 1;
+        module_count += usize::from(name.ends_with(".ko"));
+        firmware_count +=
+            usize::from(name.starts_with("lib/firmware/") && mode & S_IFMT != S_IFDIR);
+        if list {
+            entries.push(EntryMetadata {
+                name: name.to_owned(),
+                mode,
+                size,
+            });
         }
-        entries.push(CpioEntry {
-            name: name.to_string(),
-            mode,
-            data,
-        });
+        // Preserve first-entry semantics even for malformed metadata.
+        let mut data = Vec::new();
+        match name {
+            "init" if !seen_init => {
+                seen_init = true;
+                payload.read_to_end(&mut data)?;
+                init_features = parse_init_features_from_binary(&data);
+            }
+            "etc/rooster.init.json" if !seen_config => {
+                seen_config = true;
+                payload.read_to_end(&mut data)?;
+                init_config = serde_json::from_slice(&data).ok();
+            }
+            "usr/lib/modules/modules.builtin" if builtin_count.is_none() => {
+                payload.read_to_end(&mut data)?;
+                builtin_count = Some(
+                    String::from_utf8_lossy(&data)
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .count(),
+                );
+            }
+            _ => {}
+        }
         Ok(true)
     })?;
     let trailing = io::copy(&mut stream, &mut io::sink())? as usize;
-
-    Ok(DecodedImage {
+    Ok(InspectReport {
         compression,
         file_bytes,
         cpio_bytes: consumed + trailing,
+        entry_count,
+        module_count,
+        firmware_count,
         entries,
-    })
-}
-
-pub fn inspect_image(path: &Path) -> io::Result<InspectReport> {
-    let decoded = decode_image(path)?;
-    let init_config = decoded
-        .entries
-        .iter()
-        .find(|e| e.name == "etc/rooster.init.json")
-        .and_then(|e| serde_json::from_slice::<InitConfig>(&e.data).ok());
-    let init_features = decoded
-        .entries
-        .iter()
-        .find(|e| e.name == "init")
-        .and_then(|e| parse_init_features_from_binary(&e.data));
-
-    Ok(InspectReport {
-        compression: decoded.compression,
-        file_bytes: decoded.file_bytes,
-        cpio_bytes: decoded.cpio_bytes,
-        entries: decoded.entries,
         init_config,
         init_features,
+        builtin_count,
     })
 }
 
@@ -1457,17 +1499,35 @@ pub fn read_image_file(image: &Path, archive_path: &str) -> io::Result<Vec<u8>> 
 
     let mut current = normalize_archive_path(archive_path)?;
 
-    for _ in 0..MAX_SYMLINK_HOPS {
+    // Index symlinks on the first pass. A later regular entry supersedes a link.
+    let mut links = HashMap::<String, String>::new();
+    for hop in 0..MAX_SYMLINK_HOPS {
+        if let Some(target) = links.get(&current) {
+            current = resolve_symlink_target(&current, target)?;
+            continue;
+        }
         let (_, _, stream) = open_image_stream(image)?;
         let mut matched: Option<(u32, Vec<u8>)> = None;
         visit_cpio_entries(stream, |name, mode, filesize, payload| {
-            if sanitize_archive_entry_path(name).ok().flatten().as_deref() == Some(current.as_str())
-            {
-                let mut data = Vec::with_capacity(filesize);
-                if filesize > 0 {
-                    payload.read_to_end(&mut data)?;
+            let Some(path) = sanitize_archive_entry_path(name).ok().flatten() else {
+                return Ok(true);
+            };
+            let link = mode & S_IFMT == S_IFLNK;
+            let cache_link =
+                hop == 0 && link && filesize <= 4096 && path.len() <= 4096 && links.len() < 4096;
+            if hop == 0 && !cache_link {
+                links.remove(&path);
+            }
+            if path == current || cache_link {
+                let mut data = Vec::with_capacity(filesize.min(65536));
+                payload.read_to_end(&mut data)?;
+                if path == current {
+                    matched = Some((mode, data));
+                } else if let Ok(target) = String::from_utf8(data) {
+                    links.insert(path, target);
+                } else {
+                    links.remove(&path);
                 }
-                matched = Some((mode, data));
             }
             Ok(true)
         })?;
@@ -1592,7 +1652,7 @@ fn remove_existing_for_overwrite(path: &Path, force: bool) -> io::Result<()> {
 }
 
 pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractStats> {
-    let (_, _, stream) = open_image_stream(image)?;
+    let (_, _, mut stream) = open_image_stream(image)?;
     let filters: Vec<String> = opts
         .paths
         .iter()
@@ -1607,7 +1667,7 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
     let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
     let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
 
-    visit_cpio_entries(stream, |name, mode, filesize, payload| {
+    visit_cpio_entries(&mut stream, |name, mode, filesize, payload| {
         let Some(rel_path) = sanitize_archive_entry_path(name)? else {
             return Ok(true);
         };
@@ -1663,12 +1723,22 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
         } else if kind == S_IFREG {
             ensure_safe_parent(&canon_dest, &rel_path, &mut verified_dirs)?;
             remove_existing_for_overwrite(&target_path, opts.force)?;
-            let mut data = Vec::with_capacity(filesize);
-            if filesize > 0 {
-                payload.read_to_end(&mut data)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&target_path)?;
+            let result = io::copy(payload, &mut file).and_then(|written| {
+                if written != filesize as u64 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+            });
+            if let Err(err) = result {
+                let _ = fs::remove_file(&target_path);
+                return Err(err);
             }
-            fs::write(&target_path, &data)?;
-            fs::set_permissions(&target_path, fs::Permissions::from_mode(mode & 0o777))?;
             stats.files += 1;
             stats.entries += 1;
         } else if kind == S_IFLNK {
@@ -1691,6 +1761,9 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
         }
         Ok(true)
     })?;
+
+    // Read through compression footers so truncated frames also fail extraction.
+    io::copy(&mut stream, &mut io::sink())?;
 
     if !filters.is_empty() {
         let missing: Vec<&str> = filters
@@ -1890,6 +1963,11 @@ pub fn check_ssh_host_key_warning(data: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use flate2::write::GzEncoder;
+    use rooster_common::cpio::{CpioEntry, read_cpio_entries};
+
+    fn archive_entries(path: &Path) -> Vec<CpioEntry> {
+        read_cpio_entries(open_image_stream(path).unwrap().2).unwrap()
+    }
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let d =
@@ -1897,6 +1975,174 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn compression_and_decoding_share_cpu_budget() {
+        for cpus in 1..=64 {
+            for compression in [Compression::None, Compression::Gzip, Compression::Zstd] {
+                let (zstd, decode) = worker_counts(cpus, compression, 256, 0);
+                assert!((1..=16).contains(&decode));
+                assert!(zstd <= 16);
+                assert!(zstd as usize + if decode == 1 { 0 } else { decode } <= cpus);
+                if compression != Compression::Zstd || cpus == 1 {
+                    assert_eq!(zstd, 0);
+                }
+            }
+        }
+        assert_eq!(worker_counts(16, Compression::Zstd, 93, 0), (8, 8));
+        assert_eq!(worker_counts(4, Compression::Zstd, 1, 0).0, 0);
+    }
+
+    #[test]
+    fn ordered_decode_bounds_work_and_propagates_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let started = AtomicUsize::new(0);
+        let mut written = 0;
+        ordered_decode(
+            97,
+            4,
+            |i, _| {
+                started.fetch_add(1, Ordering::Relaxed);
+                Ok(i)
+            },
+            |i, item| {
+                assert!(started.load(Ordering::Relaxed) <= written + 8);
+                assert_eq!((i, item), (written, written));
+                written += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(written, 97);
+        let err = ordered_decode(
+            64,
+            4,
+            |_, _| Err::<(), _>(io::Error::other("read")),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "read");
+        let err = ordered_decode(64, 4, |_, _| Ok(()), |_, _| Err(io::Error::other("write")))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "write");
+    }
+
+    #[test]
+    fn layered_images_match_standalone_builds() {
+        use crate::firmware::tests::build_synthetic_elf64_with_modinfo as module;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mods = dir.join("kernel/drivers/block");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(dir.join("init"), b"init").unwrap();
+        fs::write(dir.join("common.bin"), b"shared firmware").unwrap();
+        fs::write(dir.join("extra.bin"), b"fallback firmware").unwrap();
+        fs::write(mods.join("normal.ko"), module(&["firmware=common.bin"])).unwrap();
+        fs::write(
+            mods.join("rescue.ko"),
+            module(&["firmware=common.bin", "firmware=extra.bin"]),
+        )
+        .unwrap();
+        fs::write(dir.join("modules.dep"), "kernel/drivers/block/normal.ko:\nkernel/drivers/block/rescue.ko: kernel/drivers/block/normal.ko\n").unwrap();
+        fs::write(dir.join("modules.alias"), "alias pci:v0000DEAD* rescue\n").unwrap();
+        fs::write(dir.join("modules.softdep"), "softdep rescue pre: normal\n").unwrap();
+        fs::write(dir.join("modules.builtin"), "kernel/example.ko\n").unwrap();
+
+        let contents = |paths: &[&Path]| {
+            paths
+                .iter()
+                .flat_map(|path| archive_entries(path))
+                .map(|e| (e.name, (e.mode, e.data)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        for compression in [Compression::None, Compression::Gzip, Compression::Zstd] {
+            let out = dir.join(compression.to_string());
+            let mut opts = BuildOptions {
+                output: out.join("normal.img"),
+                init_bin: dir.join("init"),
+                kernel: None,
+                modules_dir: Some(dir.to_owned()),
+                firmware_dir: Some(dir.to_owned()),
+                config: GeneratorConfig {
+                    compression,
+                    modules: vec!["normal".into()],
+                    bundle_firmware: true,
+                    extra_files: vec![format!("{}:etc/extra", dir.join("init").display())],
+                    ..GeneratorConfig::default()
+                },
+            };
+            build_image(&opts).unwrap();
+            let normal = contents(&[&opts.output]);
+            opts.config.universal = true;
+            build_image(&opts).unwrap();
+            let universal = contents(&[&opts.output]);
+            opts.config.universal = false;
+            let fallback = out.join("fallback.img");
+            let mut layers = Layers {
+                fallback_output: Some(fallback.clone()),
+                ..Default::default()
+            };
+            build_images(&opts, &layers).unwrap();
+            assert_eq!(contents(&[&opts.output]), normal);
+            assert_eq!(contents(&[&opts.output, &fallback]), universal);
+
+            let common = out.join("common.img");
+            let firmware = out.join("firmware.img");
+            layers.common_output = Some(common.clone());
+            layers.firmware_output = Some(firmware.clone());
+            let stats = build_images(&opts, &layers).unwrap();
+            assert_eq!(
+                stats
+                    .iter()
+                    .map(|s| (s.module_count, s.firmware_count))
+                    .collect::<Vec<_>>(),
+                [(0, 0), (1, 0), (0, 1), (1, 1)]
+            );
+            assert_eq!(contents(&[&common, &opts.output, &firmware]), normal);
+            assert_eq!(
+                contents(&[&common, &opts.output, &firmware, &fallback]),
+                universal
+            );
+            assert!(contents(&[&common]).contains_key("etc/rooster.init.json"));
+            assert!(contents(&[&firmware]).contains_key("lib/firmware/common.bin"));
+            let delta = contents(&[&fallback]);
+            assert!(delta.contains_key("lib/firmware/extra.bin"));
+            assert!(!delta.contains_key("lib/firmware/common.bin"));
+            assert!(!delta.contains_key("init"));
+            assert!(!delta.contains_key("usr/lib/modules/kernel/drivers/block/normal.ko"));
+
+            // A second kernel can reuse both shared images. Changed contents
+            // must fail before replacing any boot files.
+            opts.output = out.join("second.img");
+            layers.fallback_output = None;
+            build_images(&opts, &layers).unwrap();
+            assert_eq!(contents(&[&common, &opts.output, &firmware]), normal);
+            opts.config.debug = !opts.config.debug;
+            assert_eq!(
+                build_images(&opts, &layers).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(contents(&[&common, &opts.output, &firmware]), normal);
+            layers.common_output = Some(opts.output.clone());
+            assert_eq!(
+                build_images(&opts, &layers).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            opts.config.universal = true;
+            assert!(
+                build_images(
+                    &opts,
+                    &Layers {
+                        fallback_output: Some(fallback),
+                        ..Default::default()
+                    }
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("universal")
+            );
+        }
     }
 
     #[test]
@@ -1967,7 +2213,10 @@ kernel/drivers/nvme/host/nvme.ko.zst:
                     modules: vec![],
                     modules_force_load: vec!["nvme".into()],
                     mount_timeout_secs: 15,
-                    extra_files: vec![format!("{}:etc/hello.txt", extra_src.display())],
+                    extra_files: vec![
+                        format!("{}:etc/hello.txt", extra_src.display()),
+                        format!("{}:/etc/hello.txt", dir.join("missing").display()),
+                    ],
                     debug: true,
                     ..GeneratorConfig::default()
                 },
@@ -1976,8 +2225,26 @@ kernel/drivers/nvme/host/nvme.ko.zst:
             let stats = build_image(&opts).unwrap();
             assert_eq!(stats.module_count, 3);
 
-            let report = inspect_image(&out).unwrap();
+            let report = inspect_image(&out, true).unwrap();
+            let summary = inspect_image(&out, false).unwrap();
+            assert!(summary.entries.is_empty());
+            assert_eq!(summary.entry_count, report.entries.len());
+            assert_eq!(stats.entry_count, summary.entry_count);
+            assert_eq!(summary.module_count, stats.module_count);
             assert_eq!(report.compression, comp);
+            let original = fs::read(&out).unwrap();
+            let mut broken = opts.clone();
+            broken
+                .config
+                .extra_files
+                .push(format!("{}:missing", dir.join("missing").display()));
+            let files = fs::read_dir(&dir).unwrap().count();
+            assert_eq!(
+                build_image(&broken).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), files);
+            assert_eq!(fs::read(&out).unwrap(), original);
             let cfg = report.init_config.unwrap();
             assert_eq!(cfg.mount_timeout_secs, 15);
             assert!(cfg.debug);
@@ -2063,7 +2330,7 @@ kernel/drivers/nvme/host/nvme.ko:
             },
         })
         .unwrap();
-        let report_no_net = inspect_image(&out_no_net).unwrap();
+        let report_no_net = inspect_image(&out_no_net, true).unwrap();
         let names_no_net: Vec<&str> = report_no_net
             .entries
             .iter()
@@ -2100,7 +2367,7 @@ kernel/drivers/nvme/host/nvme.ko:
             },
         })
         .unwrap();
-        let report_ssh = inspect_image(&out_ssh).unwrap();
+        let report_ssh = inspect_image(&out_ssh, true).unwrap();
         let cfg = report_ssh.init_config.unwrap();
         assert!(cfg.network.enable);
         assert!(cfg.ssh.enable);
@@ -2186,7 +2453,7 @@ kernel/crypto/sha256_generic.ko:
         })
         .unwrap();
 
-        let report = inspect_image(&out).unwrap();
+        let report = inspect_image(&out, true).unwrap();
         let cfg = report.init_config.unwrap();
         assert!(cfg.verity.enable);
         assert_eq!(cfg.verity.name, "verity_root");
@@ -2238,7 +2505,7 @@ kernel/crypto/sha256_generic.ko:
         })
         .unwrap();
 
-        let report = inspect_image(&out).unwrap();
+        let report = inspect_image(&out, true).unwrap();
         let cfg = report.init_config.unwrap();
         assert_eq!(
             cfg.verity.root_hash_sig.as_deref(),
@@ -2267,7 +2534,7 @@ kernel/crypto/sha256_generic.ko:
             },
         })
         .unwrap();
-        let inline_report = inspect_image(&out_inline).unwrap();
+        let inline_report = inspect_image(&out_inline, true).unwrap();
         assert_eq!(
             inline_report
                 .init_config
@@ -2309,7 +2576,7 @@ kernel/crypto/sha256_generic.ko:
             },
         })
         .unwrap();
-        let basic_report = inspect_image(&basic_out).unwrap();
+        let basic_report = inspect_image(&basic_out, true).unwrap();
         assert_eq!(basic_report.init_features, Some(Vec::new()));
 
         let err_net = build_image(&BuildOptions {
@@ -2462,7 +2729,7 @@ kernel/crypto/sha256_generic.ko:
             },
         })
         .unwrap();
-        let full_report = inspect_image(&full_out).unwrap();
+        let full_report = inspect_image(&full_out, true).unwrap();
         assert_eq!(
             full_report.init_features,
             Some(vec![
@@ -2580,9 +2847,9 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
         .unwrap();
 
         assert_eq!(stats.firmware_count, 1);
-        let report = inspect_image(&out).unwrap();
-        let entry_map: std::collections::HashMap<&str, &[u8]> = report
-            .entries
+        let report = inspect_image(&out, true).unwrap();
+        let entries = archive_entries(&out);
+        let entry_map: std::collections::HashMap<&str, &[u8]> = entries
             .iter()
             .map(|e| (e.name.as_str(), e.data.as_slice()))
             .collect();
@@ -2634,6 +2901,10 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             w.add_file("etc/conf", 0o644, b"first").unwrap();
             w.add_file("etc/conf", 0o644, b"second\x00\xff").unwrap();
             w.add_symlink("bin/abs_link", "/etc/conf").unwrap();
+            w.add_symlink("bin/chain", "abs_link").unwrap();
+            w.add_symlink("bin/shadow", "abs_link").unwrap();
+            w.add_file("bin/shadow", 0o644, b"replacement").unwrap();
+            w.add_symlink("bin/alias", "shadow").unwrap();
             w.add_symlink("sub/rel_link", "../etc/conf").unwrap();
             w.add_symlink("sub/broken", "../etc/missing").unwrap();
             w.add_symlink("sub/loop_a", "loop_b").unwrap();
@@ -2656,6 +2927,21 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             assert_eq!(
                 read_image_file(&img, "./etc/conf").unwrap(),
                 b"second\x00\xff"
+            );
+            assert_eq!(read_image_file(&img, "bin/alias").unwrap(), b"replacement");
+            assert_eq!(
+                read_image_file(&img, "bin/chain").unwrap(),
+                b"second\x00\xff"
+            );
+            assert_eq!(
+                inspect_image(&img, true)
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .find(|e| e.name == "bin/shadow" && !e.is_symlink())
+                    .unwrap()
+                    .size,
+                11
             );
             assert_eq!(
                 read_image_file(&img, "bin/abs_link").unwrap(),
@@ -2845,6 +3131,64 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
     }
 
     #[test]
+    fn inspect_and_extract_reject_incomplete_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer = CpioWriter::new(Vec::new());
+        writer.add_file("first", 0o644, b"data").unwrap();
+        let boundary = writer.bytes_written();
+        writer.add_file("second", 0o644, b"more").unwrap();
+        let end = writer.bytes_written();
+        let (raw, _) = writer.finish().unwrap();
+        let image = tmp.path().join("bad.img");
+        let opts = ExtractOptions {
+            dest: tmp.path().join("dest"),
+            paths: vec!["first".into()],
+            force: true,
+            verbose: false,
+        };
+        for comp in [Compression::None, Compression::Gzip, Compression::Zstd] {
+            for cut in [boundary + 5, end - 1] {
+                write_test_image(&image, &raw[..cut], comp);
+                assert!(inspect_image(&image, false).is_err());
+                assert!(extract_image(&image, &opts).is_err());
+            }
+            if comp != Compression::None {
+                write_test_image(&image, &raw, comp);
+                let size = image.metadata().unwrap().len();
+                File::options()
+                    .write(true)
+                    .open(&image)
+                    .unwrap()
+                    .set_len(size - 1)
+                    .unwrap();
+                assert!(inspect_image(&image, false).is_err());
+                assert!(extract_image(&image, &opts).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn extract_removes_truncated_file() {
+        let dir = make_temp_dir("extract_short");
+        let mut raw = Vec::new();
+        let mut writer = CpioWriter::new(&mut raw);
+        writer.add_file("data", 0o644, b"1234").unwrap();
+        raw.pop();
+        let image = dir.join("short.cpio");
+        fs::write(&image, raw).unwrap();
+        let opts = ExtractOptions {
+            dest: dir.join("dest"),
+            paths: Vec::new(),
+            force: false,
+            verbose: false,
+        };
+        let err = extract_image(&image, &opts).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!opts.dest.join("data").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extract_rejects_path_traversal_and_symlink_escape() {
         let dir = make_temp_dir("extract_escape");
 
@@ -3011,12 +3355,10 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
         })
         .unwrap();
 
-        let report = inspect_image(&out).unwrap();
-        let entry_map: std::collections::HashMap<&str, &CpioEntry> = report
-            .entries
-            .iter()
-            .map(|e| (e.name.as_str(), e))
-            .collect();
+        let report = inspect_image(&out, true).unwrap();
+        let entries = archive_entries(&out);
+        let entry_map: std::collections::HashMap<&str, &CpioEntry> =
+            entries.iter().map(|e| (e.name.as_str(), e)).collect();
 
         let bb_entry = entry_map.get("bin/busybox").unwrap();
         assert!(bb_entry.is_file());
@@ -3059,16 +3401,14 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             },
         })
         .unwrap();
-        let stub_report = inspect_image(&out_stub).unwrap();
+        let stub_report = archive_entries(&out_stub);
         assert!(
             stub_report
-                .entries
                 .iter()
                 .any(|e| e.name == "bin/busybox" && e.is_file())
         );
         assert!(
             stub_report
-                .entries
                 .iter()
                 .any(|e| e.name == "bin/sh" && e.is_symlink() && e.data == b"busybox")
         );
@@ -3155,9 +3495,8 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             .unwrap();
             assert_eq!(stats.module_count, 10);
 
-            let report = inspect_image(&out).unwrap();
-            let mod_entries: Vec<(&str, &[u8])> = report
-                .entries
+            let entries = archive_entries(&out);
+            let mod_entries: Vec<(&str, &[u8])> = entries
                 .iter()
                 .filter(|e| e.name.starts_with("usr/lib/modules/kernel/drivers/block/"))
                 .map(|e| (e.name.as_str(), e.data.as_slice()))
@@ -3232,14 +3571,17 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
         })
         .unwrap();
 
-        let report = inspect_image(&out).unwrap();
+        let report = inspect_image(&out, true).unwrap();
         let hook_entry_a = report
             .entries
             .iter()
             .find(|e| e.name == "usr/lib/rooster/hooks/mount-etc-overlay")
             .expect("primary hook bundled");
         assert_eq!(hook_entry_a.mode & 0o777, 0o755);
-        assert_eq!(hook_entry_a.data, b"#!/bin/sh\necho hook_a\n");
+        assert_eq!(
+            read_image_file(&out, &hook_entry_a.name).unwrap(),
+            b"#!/bin/sh\necho hook_a\n"
+        );
 
         let hook_entry_b = report
             .entries
@@ -3247,7 +3589,10 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
             .find(|e| e.name == "usr/lib/rooster/hooks/1-mount-etc-overlay")
             .expect("duplicate basename hook deduplicated");
         assert_eq!(hook_entry_b.mode & 0o777, 0o755);
-        assert_eq!(hook_entry_b.data, b"#!/bin/sh\necho hook_b\n");
+        assert_eq!(
+            read_image_file(&out, &hook_entry_b.name).unwrap(),
+            b"#!/bin/sh\necho hook_b\n"
+        );
 
         assert!(
             report
@@ -3302,34 +3647,38 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
         let custom_hook = dir.join("custom-etc");
         fs::write(&custom_hook, b"#!/bin/sh\necho custom\n").unwrap();
 
-        // 1. TOML config + builtin:etc-overlay auto-includes overlay.ko and serializes structured hooks.
-        let toml_raw = r#"
+        // Mixed shorthand and structured hooks.
+        let pkl_cfg = parse_pkl(
+            r#"
 compression = "none"
-pre_switch_root_hooks = [
+pre_switch_root_hooks = List(
   "builtin:etc-overlay",
-  { name = "var-tmpfiles", action = "tmpfiles", when_mounted = "/var", entries = ["d /var/lib/ssh 0700 - - -", "f /var/lib/iota/machine-id 0444 - - - %random_uuid_hex"] },
-  { name = "relabel", action = "exec", chroot = true, program = "/usr/sbin/setfiles", args = ["-m", "/var"], marker_file = "/var/.selinux-labeled" },
-  { name = "bind-credstore", action = "mount", what = "/var/lib/credstore.encrypted", where = "/etc/credstore.encrypted", type = "bind", options = "bind", when_mounted = "/var" },
-]
-"#;
-        let toml_tables_only = r#"
-[[pre_switch_root_hooks]]
-name = "var-tmpfiles"
-action = "tmpfiles"
-when_mounted = "/var"
-entries = ["d /var/lib/ssh 0700 - - -"]
-
-[[pre_switch_root_hooks]]
-name = "etc-overlay"
-action = "mount"
-what = "overlay"
-where = "/etc"
-type = "overlay"
-options = "mode=0755,size=64m"
-"#;
-        let tables_cfg: GeneratorConfig = toml::from_str(toml_tables_only).unwrap();
-        assert_eq!(tables_cfg.pre_switch_root_hooks.len(), 2);
-        let toml_cfg: GeneratorConfig = toml::from_str(toml_raw).unwrap();
+  new Dynamic {
+    name = "var-tmpfiles"
+    action = "tmpfiles"
+    when_mounted = "/var"
+    entries = List("d /var/lib/ssh 0700 - - -", "f /var/lib/iota/machine-id 0444 - - - %random_uuid_hex")
+  },
+  new Dynamic {
+    name = "relabel"
+    action = "exec"
+    chroot = true
+    program = "/usr/sbin/setfiles"
+    args = List("-m", "/var")
+    marker_file = "/var/.selinux-labeled"
+  },
+  new Dynamic {
+    name = "bind-credstore"
+    action = "mount"
+    what = "/var/lib/credstore.encrypted"
+    where = "/etc/credstore.encrypted"
+    type = "bind"
+    options = "bind"
+    when_mounted = "/var"
+  }
+)
+"#,
+        );
         let out_builtin = dir.join("builtin.img");
         build_image(&BuildOptions {
             output: out_builtin.clone(),
@@ -3337,11 +3686,11 @@ options = "mode=0755,size=64m"
             kernel: None,
             modules_dir: Some(mod_dir.clone()),
             firmware_dir: None,
-            config: toml_cfg.clone(),
+            config: pkl_cfg.clone(),
         })
         .unwrap();
 
-        let report_builtin = inspect_image(&out_builtin).unwrap();
+        let report_builtin = inspect_image(&out_builtin, true).unwrap();
         assert!(
             report_builtin
                 .entries
@@ -3379,7 +3728,7 @@ options = "mode=0755,size=64m"
         );
 
         // 2. Override etc-overlay in place and disable relabel.
-        let mut overridden_cfg = toml_cfg.clone();
+        let mut overridden_cfg = pkl_cfg.clone();
         overridden_cfg.override_hooks = vec![format!("etc-overlay={}", custom_hook.display())];
         overridden_cfg.disable_hooks = vec!["relabel".to_string()];
 
@@ -3394,13 +3743,16 @@ options = "mode=0755,size=64m"
         })
         .unwrap();
 
-        let report_override = inspect_image(&out_override).unwrap();
+        let report_override = inspect_image(&out_override, true).unwrap();
         let bundled_custom = report_override
             .entries
             .iter()
             .find(|e| e.name == "usr/lib/rooster/hooks/custom-etc")
             .expect("overridden script should be bundled");
-        assert_eq!(bundled_custom.data, b"#!/bin/sh\necho custom\n");
+        assert_eq!(
+            read_image_file(&out_override, &bundled_custom.name).unwrap(),
+            b"#!/bin/sh\necho custom\n"
+        );
         let override_init_cfg = report_override.init_config.unwrap();
         assert_eq!(override_init_cfg.pre_switch_root_hooks.len(), 3);
         assert_eq!(
@@ -3409,7 +3761,7 @@ options = "mode=0755,size=64m"
         );
 
         // 3. Unknown override/disable names fail build_image.
-        let mut bad_override = toml_cfg.clone();
+        let mut bad_override = pkl_cfg.clone();
         bad_override.override_hooks = vec!["missing=/bin/true".to_string()];
         assert!(
             build_image(&BuildOptions {
@@ -3423,7 +3775,7 @@ options = "mode=0755,size=64m"
             .is_err()
         );
 
-        let mut bad_disable = toml_cfg;
+        let mut bad_disable = pkl_cfg;
         bad_disable.disable_hooks = vec!["missing".to_string()];
         assert!(
             build_image(&BuildOptions {
@@ -3507,7 +3859,7 @@ options = "mode=0755,size=64m"
         })
         .unwrap();
 
-        let report_ext = inspect_image(&out_ext).unwrap();
+        let report_ext = inspect_image(&out_ext, true).unwrap();
         assert!(
             !report_ext
                 .entries
@@ -3563,7 +3915,7 @@ options = "mode=0755,size=64m"
         })
         .unwrap();
 
-        let report_combo = inspect_image(&out_combo).unwrap();
+        let report_combo = inspect_image(&out_combo, true).unwrap();
         assert!(
             report_combo
                 .entries
@@ -3583,31 +3935,40 @@ options = "mode=0755,size=64m"
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn parse_pkl(text: &str) -> GeneratorConfig {
+        let dir = make_temp_dir(&format!("pkl_{:?}", std::thread::current().id()));
+        let file = dir.join("test.pkl");
+        fs::write(&file, text).unwrap();
+        let cfg = crate::config::test_file(file);
+        fs::remove_dir_all(dir).unwrap();
+        cfg
+    }
+
     #[test]
-    fn toml_parses_features_and_presence_emergency_shell() {
+    fn pkl_parses_features_and_presence_emergency_shell() {
         use rooster_common::config::EmergencyShellConfig;
 
-        let empty_cfg: GeneratorConfig = toml::from_str("").unwrap();
+        let empty_cfg: GeneratorConfig = parse_pkl("");
         assert!(!empty_cfg.features.lvm);
         assert!(!empty_cfg.features.mdraid);
         assert!(!empty_cfg.features.clevis);
         assert!(empty_cfg.emergency_shell.is_none());
         assert!(!empty_cfg.emergency_shell_enabled());
 
-        let features_cfg: GeneratorConfig = toml::from_str(
+        let features_cfg: GeneratorConfig = parse_pkl(
             r#"
-[features]
+features = new Dynamic {
 lvm = true
 mdraid = true
 clevis = true
+}
 "#,
-        )
-        .unwrap();
+        );
         assert!(features_cfg.features.lvm);
         assert!(features_cfg.features.mdraid);
         assert!(features_cfg.features.clevis);
 
-        let bare_es_cfg: GeneratorConfig = toml::from_str("[emergency_shell]\n").unwrap();
+        let bare_es_cfg: GeneratorConfig = parse_pkl("emergency_shell = new Dynamic {}");
         assert_eq!(
             bare_es_cfg.emergency_shell,
             Some(EmergencyShellConfig {
@@ -3617,13 +3978,13 @@ clevis = true
         );
         assert!(bare_es_cfg.emergency_shell_enabled());
 
-        let custom_es_cfg: GeneratorConfig = toml::from_str(
+        let custom_es_cfg: GeneratorConfig = parse_pkl(
             r#"
-[emergency_shell]
+emergency_shell = new Dynamic {
 busybox = "/usr/bin/busybox"
+}
 "#,
-        )
-        .unwrap();
+        );
         assert_eq!(
             custom_es_cfg.emergency_shell,
             Some(EmergencyShellConfig {
@@ -3633,18 +3994,18 @@ busybox = "/usr/bin/busybox"
         );
         assert!(custom_es_cfg.emergency_shell_enabled());
 
-        let disabled_es_cfg: GeneratorConfig = toml::from_str(
+        let disabled_es_cfg: GeneratorConfig = parse_pkl(
             r#"
-[emergency_shell]
+emergency_shell = new Dynamic {
 enable = false
 busybox = "/nonexistent/busybox"
+}
 "#,
-        )
-        .unwrap();
+        );
         assert!(!disabled_es_cfg.emergency_shell_enabled());
 
-        // Disabled [emergency_shell] must not try to bundle busybox during build_image.
-        let dir = make_temp_dir("toml_disabled_es");
+        // Disabled emergency_shell must not try to bundle busybox during build_image.
+        let dir = make_temp_dir("pkl_disabled_es");
         let mod_dir = dir.join("mods");
         fs::create_dir_all(&mod_dir).unwrap();
         fs::write(mod_dir.join("modules.dep"), "").unwrap();
@@ -3666,7 +4027,7 @@ busybox = "/nonexistent/busybox"
             },
         })
         .unwrap();
-        let report = inspect_image(&out).unwrap();
+        let report = inspect_image(&out, true).unwrap();
         assert!(
             !report
                 .entries
@@ -3678,12 +4039,12 @@ busybox = "/nonexistent/busybox"
     }
 
     #[test]
-    fn toml_network_teardown_defaults_true_and_parses_false() {
-        let default_cfg: GeneratorConfig = toml::from_str("[network]\nenable = true\n").unwrap();
+    fn pkl_network_teardown_defaults_true_and_parses_false() {
+        let default_cfg: GeneratorConfig = parse_pkl("network = new Dynamic { enable = true }");
         assert!(default_cfg.network.teardown);
 
         let keep_up_cfg: GeneratorConfig =
-            toml::from_str("[network]\nenable = true\nteardown = false\n").unwrap();
+            parse_pkl("network = new Dynamic { enable = true\nteardown = false }");
         assert!(!keep_up_cfg.network.teardown);
     }
 }

@@ -113,6 +113,8 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             qemu-system-x86 \
+            python3 \
+            zstd \
             musl-tools \
             e2fsprogs \
             fdisk \
@@ -143,8 +145,23 @@ jobs:
           cargo build --release --target x86_64-unknown-linux-musl -p rooster-init
           cargo build --release -p rooster-gen
 
-      - name: Run QEMU boot tests
+      - name: Check single and multi-CPU archives and streaming extraction
+        run: |
+          kernel="$(ls -1t /boot/vmlinuz-* | head -n1)"
+          python3 tests/bench-rooster.py --iterations 1 --cpus 1 2 \
+            --modules-dir "/lib/modules/${kernel##*/vmlinuz-}" --output generator-check.json
+
+      - name: Boot UUID, PARTUUID, direct and delayed roots with up to 12 extra disks
+        env:
+          BOOT_METRICS_JSON: qemu-boot.json
         run: ./tests/qemu-boot.sh
+
+      - name: Upload QEMU discovery timings
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-boot
+          path: qemu-boot.json
+          if-no-files-found: error
 
       - name: Run QEMU LUKS2 boot tests
         run: ./tests/qemu-luks2.sh
@@ -155,8 +172,17 @@ jobs:
       - name: Run QEMU TPM2 auto-unlock boot tests
         run: ./tests/qemu-tpm2.sh
 
-      - name: Run QEMU network & SSH unlock boot tests
+      - name: Check network timeout and SSH unlock with a stalled client
+        env:
+          SSH_METRICS_JSON: qemu-ssh.json
         run: ./tests/qemu-ssh.sh
+
+      - name: Upload network and SSH shutdown timings
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-ssh
+          path: qemu-ssh.json
+          if-no-files-found: error
 
       - name: Run QEMU dm-verity boot tests
         run: ./tests/qemu-verity.sh

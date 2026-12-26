@@ -1,0 +1,63 @@
+// Baseline values also used by standalone builds.
+module Rooster
+
+compression: "zstd"|"gzip"|"none" = "zstd"
+compression_level: Int? = null
+universal: Boolean = false
+init_bin: String? = null
+modules: List<String> = List()
+modules_force_load: List<String> = List()
+mount_timeout_secs: Int = 10
+extra_files: List<String> = List()
+debug: Boolean = false
+bundle_firmware: Boolean = false
+firmware: List<String> = List()
+mounts: List<Dynamic> = List()
+pre_switch_root_hooks: List<String|Dynamic> = List()
+override_hooks: List<String> = List()
+disable_hooks: List<String> = List()
+
+class Network {
+  enable: Boolean = false
+  dhcp: Boolean = true
+  interface: String? = null
+  static_ip: String? = null
+  gateway: String? = null
+  timeout_secs: Int = 15
+  teardown: Boolean = true
+}
+network: Network = new {}
+
+class Ssh {
+  enable: Boolean = false
+  port: UInt16 = 22
+  authorized_keys: String? = null
+  authorized_keys_files: List<String> = List()
+  host_key: String? = null
+}
+ssh: Ssh = new {}
+
+class Verity {
+  enable: Boolean = false
+  name: String = "root"
+  data_device: String? = null
+  hash_device: String? = null
+  root_hash: String? = null
+  root_hash_sig: String? = null
+  hash_offset: Int? = null
+  options: List<String> = List()
+}
+verity: Verity = new {}
+
+class Features {
+  lvm: Boolean = false
+  mdraid: Boolean = false
+  clevis: Boolean = false
+}
+features: Features = new {}
+
+class EmergencyShell {
+  enable: Boolean = true
+  busybox: String? = null
+}
+emergency_shell: EmergencyShell? = null

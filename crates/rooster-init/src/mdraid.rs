@@ -370,16 +370,13 @@ pub fn has_all_array_members(members: &[MdMember]) -> bool {
 pub fn assemble_mdraid(
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
+    devices: &[String],
     non_md_cache: &mut HashSet<String>,
     logger: &Logger,
 ) -> usize {
     if !params.md_enabled {
         return 0;
     }
-
-    let Ok(entries) = fs::read_dir("/sys/class/block") else {
-        return 0;
-    };
 
     let (active_uuids, active_slaves) = collect_active_md_uuids_and_slaves();
     let allowed_uuids: HashSet<String> = params
@@ -391,23 +388,22 @@ pub fn assemble_mdraid(
 
     let mut arrays: BTreeMap<String, Vec<MdMember>> = BTreeMap::new();
 
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
+    for name in devices {
         if name.starts_with("md")
-            || is_skippable_array_block_dev(&name)
-            || active_slaves.contains(&name)
-            || non_md_cache.contains(&name)
+            || is_skippable_array_block_dev(name)
+            || active_slaves.contains(name)
+            || non_md_cache.contains(name)
         {
             continue;
         }
-        let known_size = block_dev_size_bytes(&name);
+        let known_size = block_dev_size_bytes(name);
         if known_size == Some(0) {
             continue;
         }
-        let (Some(maj_min), _, _) = read_uevent_info(&name) else {
+        let (Some(maj_min), _, _) = read_uevent_info(name) else {
             continue;
         };
-        let dev_path = PathBuf::from("/dev").join(&name);
+        let dev_path = PathBuf::from("/dev").join(name);
         let Ok(mut file) = File::open(&dev_path) else {
             continue;
         };
@@ -422,7 +418,7 @@ pub fn assemble_mdraid(
             continue;
         };
         let Some(sb) = sb_opt else {
-            non_md_cache.insert(name);
+            non_md_cache.insert(name.clone());
             continue;
         };
 

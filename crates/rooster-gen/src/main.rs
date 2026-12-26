@@ -1,14 +1,14 @@
 mod builder;
+mod config;
 mod firmware;
 mod host;
 mod modules;
 
 use crate::builder::{
-    BuildOptions, ExtractOptions, build_image, extract_image, inspect_image, read_image_file,
+    BuildOptions, ExtractOptions, build_images, extract_image, inspect_image, read_image_file,
 };
 use clap::{Parser, Subcommand};
-use rooster_common::config::{Compression, EmergencyShellConfig, GeneratorConfig};
-use std::fs;
+use rooster_common::config::{Compression, EmergencyShellConfig};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -26,11 +26,20 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Inspect or initialize Pkl configuration
+    Config {
+        #[command(subcommand)]
+        action: config::Action,
+        #[command(flatten)]
+        selection: config::Selection,
+    },
     /// Build a compressed initramfs image
     Build {
         /// Output image path
         #[arg(short, long)]
         output: PathBuf,
+        #[command(flatten)]
+        layers: builder::Layers,
         /// Target kernel version (defaults to running kernel)
         #[arg(long)]
         kernel: Option<String>,
@@ -40,9 +49,8 @@ enum Commands {
         /// Path to rooster-init binary (defaults to sibling 'rooster-init' or /usr/lib/rooster/rooster-init)
         #[arg(long)]
         init_bin: Option<PathBuf>,
-        /// Optional TOML config file
-        #[arg(short, long)]
-        config: Option<PathBuf>,
+        #[command(flatten)]
+        selection: config::Selection,
         /// Compression algorithm (none, gzip, zstd)
         #[arg(long)]
         compression: Option<Compression>,
@@ -180,12 +188,19 @@ fn resolve_init_bin(explicit: Option<PathBuf>, config_init_bin: Option<&str>) ->
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Config { action, selection } => {
+            if let Err(e) = config::run(action, selection) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         Commands::Build {
             output,
+            layers,
             kernel,
             modules_dir,
             init_bin,
-            config,
+            selection,
             compression,
             compression_level,
             universal,
@@ -213,24 +228,10 @@ fn main() {
             override_hooks,
             disable_hooks,
         } => {
-            let mut gen_cfg = if let Some(cfg_path) = config {
-                let raw = match fs::read_to_string(&cfg_path) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("error: failed to read config {}: {e}", cfg_path.display());
-                        std::process::exit(1);
-                    }
-                };
-                match toml::from_str::<GeneratorConfig>(&raw) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("error: invalid TOML in {}: {e}", cfg_path.display());
-                        std::process::exit(1);
-                    }
-                }
-            } else {
-                GeneratorConfig::default()
-            };
+            let (mut gen_cfg, _) = config::load(selection).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
 
             if let Some(comp) = compression {
                 gen_cfg.compression = comp;
@@ -333,18 +334,20 @@ fn main() {
                 config: gen_cfg,
             };
 
-            match build_image(&opts) {
-                Ok(stats) => {
-                    println!(
-                        "built {} (compression={}, modules={}, firmware={}, entries={}, cpio={} B, output={} B)",
-                        stats.output.display(),
-                        stats.compression,
-                        stats.module_count,
-                        stats.firmware_count,
-                        stats.entry_count,
-                        stats.cpio_bytes,
-                        stats.output_bytes
-                    );
+            match build_images(&opts, &layers) {
+                Ok(images) => {
+                    for stats in images {
+                        println!(
+                            "built {} (compression={}, modules={}, firmware={}, entries={}, cpio={} B, output={} B)",
+                            stats.output.display(),
+                            stats.compression,
+                            stats.module_count,
+                            stats.firmware_count,
+                            stats.entry_count,
+                            stats.cpio_bytes,
+                            stats.output_bytes
+                        );
+                    }
                 }
                 Err(e) => {
                     eprintln!("error: build failed: {e}");
@@ -352,27 +355,17 @@ fn main() {
                 }
             }
         }
-        Commands::Inspect { image, list } => match inspect_image(&image) {
+        Commands::Inspect { image, list } => match inspect_image(&image, list) {
             Ok(report) => {
-                let mod_count = report
-                    .entries
-                    .iter()
-                    .filter(|e| e.name.ends_with(".ko"))
-                    .count();
-                let fw_count = report
-                    .entries
-                    .iter()
-                    .filter(|e| e.name.starts_with("lib/firmware/") && !e.is_dir())
-                    .count();
                 println!(
                     "{}: compression={}, file={} B, cpio={} B, entries={}, modules={}, firmware={}",
                     image.display(),
                     report.compression,
                     report.file_bytes,
                     report.cpio_bytes,
-                    report.entries.len(),
-                    mod_count,
-                    fw_count
+                    report.entry_count,
+                    report.module_count,
+                    report.firmware_count
                 );
                 if let Some(feats) = report.init_features {
                     let display = if feats.is_empty() {
@@ -383,16 +376,7 @@ fn main() {
                     println!("init features: {display}");
                 }
                 if let Some(cfg) = report.init_config {
-                    let builtin_count = report
-                        .entries
-                        .iter()
-                        .find(|e| e.name == "usr/lib/modules/modules.builtin")
-                        .map_or(cfg.builtin_modules.len(), |e| {
-                            String::from_utf8_lossy(&e.data)
-                                .lines()
-                                .filter(|l| !l.trim().is_empty())
-                                .count()
-                        });
+                    let builtin_count = report.builtin_count.unwrap_or(cfg.builtin_modules.len());
                     println!(
                         "init config: timeout={}s, debug={}, force_load={:?}, builtins={}",
                         cfg.mount_timeout_secs, cfg.debug, cfg.modules_force_load, builtin_count
@@ -451,7 +435,7 @@ fn main() {
                         println!(
                             "{kind}{:04o} {:>10} {}",
                             entry.mode & 0o7777,
-                            entry.data.len(),
+                            entry.size,
                             entry.name
                         );
                     }

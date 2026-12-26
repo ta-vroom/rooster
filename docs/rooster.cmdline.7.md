@@ -199,4 +199,4 @@ rooster.cmdline - kernel command-line parameters recognized by rooster-init
 
 ## SEE ALSO
 
-[rooster(1)](rooster.1.md), [rooster.toml(5)](rooster.toml.5.md)
+[rooster(1)](rooster.1.md), [rooster.pkl(5)](rooster.pkl.5.md)
