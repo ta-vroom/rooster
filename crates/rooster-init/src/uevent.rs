@@ -608,6 +608,11 @@ mod tests {
         fs::write(non_boot.join("uevent"), "").unwrap();
 
         let stop = AtomicBool::new(false);
+        let prefixes = HashSet::from(["acpi".to_string()]);
+        assert!(bus_matches_alias_prefixes("platform", &prefixes));
+        assert!(bus_matches_alias_prefixes("i2c", &prefixes));
+        trigger_coldplug_with_sender(&dir, &stop, None, Some(&prefixes));
+        assert_eq!(fs::read_to_string(unbound.join("uevent")).unwrap(), "");
         trigger_coldplug(&dir, &stop);
 
         assert_eq!(fs::read_to_string(unbound.join("uevent")).unwrap(), "add\n");

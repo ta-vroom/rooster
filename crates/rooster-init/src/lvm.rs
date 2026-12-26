@@ -625,6 +625,7 @@ fn should_activate_lv(vg_name: &str, lv_name: &str, params: &BootParams) -> bool
 pub fn assemble_lvm(
     params: &BootParams,
     loader: &mut ModuleLoader<KernelBackend>,
+    devices: &[String],
     non_lvm_cache: &mut HashSet<String>,
     logger: &Logger,
 ) -> usize {
@@ -632,25 +633,20 @@ pub fn assemble_lvm(
         return 0;
     }
 
-    let Ok(entries) = fs::read_dir("/sys/class/block") else {
-        return 0;
-    };
-
     let mut pv_maj_min: HashMap<String, (u32, u32)> = HashMap::new();
     let mut vgs: BTreeMap<String, VolumeGroup> = BTreeMap::new();
 
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if is_skippable_array_block_dev(&name)
-            || non_lvm_cache.contains(&name)
-            || is_zero_size_block_dev(&name)
+    for name in devices {
+        if is_skippable_array_block_dev(name)
+            || non_lvm_cache.contains(name)
+            || is_zero_size_block_dev(name)
         {
             continue;
         }
-        let (Some(maj_min), _, _) = read_uevent_info(&name) else {
+        let (Some(maj_min), _, _) = read_uevent_info(name) else {
             continue;
         };
-        let dev_path = PathBuf::from("/dev").join(&name);
+        let dev_path = PathBuf::from("/dev").join(name);
         let Ok(mut file) = File::open(&dev_path) else {
             continue;
         };
@@ -658,7 +654,7 @@ pub fn assemble_lvm(
             continue;
         };
         let Some(pv_label) = pv_opt else {
-            non_lvm_cache.insert(name);
+            non_lvm_cache.insert(name.clone());
             continue;
         };
         pv_maj_min.insert(pv_label.pv_uuid.clone(), maj_min);

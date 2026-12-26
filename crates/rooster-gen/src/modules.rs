@@ -1,8 +1,8 @@
 use crate::host::HostInfo;
 use flate2::read::GzDecoder;
 use rooster_common::kmod::{
-    ModuleDep, SoftDep, glob_match, normalize_ko_path, normalize_mod_name, parse_modules_builtin,
-    parse_modules_dep, parse_modules_softdep,
+    ModuleDep, SoftDep, glob_match, normalize_ko_path, normalize_mod_name, normalize_mod_name_cow,
+    parse_modules_builtin, parse_modules_dep, parse_modules_softdep, sub_prefix_len_for_bus,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -205,6 +205,11 @@ pub fn select_modules(
     let softdeps_map = parse_modules_softdep(&softdep_raw);
     let builtins = parse_modules_builtin(&builtin_raw);
 
+    // Only host matching needs two passes. Keep slices into alias_raw for
+    // pruning after dependency resolution, without changing alias order.
+    let host_aliases = (!universal && !host.modaliases.is_empty())
+        .then(|| iter_modules_alias(&alias_raw).collect::<Vec<_>>());
+
     let mut seeds: BTreeSet<String> = BTreeSet::new();
     let mut excluded: HashSet<String> = HashSet::new();
 
@@ -256,39 +261,50 @@ pub fn select_modules(
                 seeds.insert(norm_fs);
             }
         }
-        if !host.modaliases.is_empty() {
-            let mut by_prefix: HashMap<&str, Vec<(&str, usize, String)>> = HashMap::new();
-            let mut wildcard_aliases: Vec<(&str, usize, String)> = Vec::new();
-            for (pattern, raw_mod) in iter_modules_alias(&alias_raw) {
-                let mod_name = normalize_mod_name(raw_mod);
-                let Some(entry) = deps_map.get(&mod_name) else {
-                    continue;
-                };
-                if !is_boot_relevant_path(&entry.path, include_network) {
-                    continue;
-                }
-                let lit_end = literal_prefix_end(pattern);
-                if let Some((prefix, _)) = pattern.split_once(':')
-                    && !prefix.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
-                {
-                    by_prefix
-                        .entry(prefix)
-                        .or_default()
-                        .push((pattern, lit_end, mod_name));
-                } else {
-                    wildcard_aliases.push((pattern, lit_end, mod_name));
+        if let Some(aliases) = &host_aliases {
+            // Index the small host side, then stream the much larger modules.alias.
+            let mut by_prefix: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut by_device: HashMap<&str, Vec<&str>> = HashMap::new();
+            let all: Vec<_> = host.modaliases.iter().map(String::as_str).collect();
+            for &alias in &all {
+                if let Some((bus, _)) = alias.split_once(':') {
+                    by_prefix.entry(bus).or_default().push(alias);
+                    let len = sub_prefix_len_for_bus(bus);
+                    if len > 0
+                        && let Some(key) = alias.get(..len)
+                    {
+                        by_device.entry(key).or_default().push(alias);
+                    }
                 }
             }
-
-            for modalias in &host.modaliases {
-                let bucket = modalias
-                    .split_once(':')
-                    .and_then(|(prefix, _)| by_prefix.get(prefix));
-                for (pattern, lit_end, mod_name) in
-                    bucket.into_iter().flatten().chain(wildcard_aliases.iter())
+            for &(pattern, raw_mod) in aliases {
+                let lit_end = literal_prefix_end(pattern);
+                let candidates = if let Some((bus, _)) = pattern.split_once(':')
+                    && bus.len() < lit_end
                 {
-                    if modalias.starts_with(&pattern[..*lit_end]) && glob_match(pattern, modalias) {
-                        seeds.insert(mod_name.clone());
+                    let len = sub_prefix_len_for_bus(bus);
+                    if len > 0
+                        && lit_end >= len
+                        && let Some(key) = pattern.get(..len)
+                    {
+                        by_device.get(key)
+                    } else {
+                        by_prefix.get(bus)
+                    }
+                } else {
+                    Some(&all)
+                };
+                let Some(candidates) = candidates else {
+                    continue;
+                };
+                if candidates.iter().any(|alias| {
+                    alias.starts_with(&pattern[..lit_end]) && glob_match(pattern, alias)
+                }) {
+                    let name = normalize_mod_name_cow(raw_mod);
+                    if let Some(entry) = deps_map.get(name.as_ref())
+                        && is_boot_relevant_path(&entry.path, include_network)
+                    {
+                        seeds.insert(name.into_owned());
                     }
                 }
             }
@@ -376,12 +392,18 @@ pub fn select_modules(
         }
     }
 
-    let mut alias_lines = Vec::new();
-    for (pattern, raw_mod) in iter_modules_alias(&alias_raw) {
-        let mod_name = normalize_mod_name(raw_mod);
-        if included.contains(&mod_name) {
-            alias_lines.push(format!("alias {pattern} {mod_name}"));
+    let mut modules_alias = String::new();
+    let mut emit = |(pattern, raw_mod): (&str, &str)| {
+        use std::fmt::Write;
+        let mod_name = normalize_mod_name_cow(raw_mod);
+        if included.contains(mod_name.as_ref()) {
+            writeln!(modules_alias, "alias {pattern} {mod_name}").unwrap();
         }
+    };
+    if let Some(aliases) = host_aliases {
+        aliases.into_iter().for_each(&mut emit);
+    } else {
+        iter_modules_alias(&alias_raw).for_each(&mut emit);
     }
 
     let mut softdep_lines = Vec::new();
@@ -425,11 +447,7 @@ pub fn select_modules(
         } else {
             dep_lines.join("\n") + "\n"
         },
-        modules_alias: if alias_lines.is_empty() {
-            String::new()
-        } else {
-            alias_lines.join("\n") + "\n"
-        },
+        modules_alias,
         modules_softdep: if softdep_lines.is_empty() {
             String::new()
         } else {
@@ -488,11 +506,23 @@ pub fn read_decompressed_file(path: &Path, ctx: &mut DecompressCtx) -> io::Resul
             let _ = ctx.scratch.try_reserve(len);
         }
         file.read_to_end(&mut ctx.scratch)?;
-        let reserve = zstd::decompressed_size(&ctx.scratch)
-            .unwrap_or(0)
-            .min(32 * 1024 * 1024) as usize;
+        // Kernel modules normally have one frame with a known content size.
+        // Keep streaming for concatenated frames and untrusted large size hints.
+        let input = ctx.scratch.as_slice();
+        if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(input)
+            && size <= 32 * 1024 * 1024
+            && zstd::zstd_safe::find_frame_compressed_size(input) == Ok(input.len())
+        {
+            let mut out = Vec::with_capacity(size as usize);
+            ctx.dctx.decompress(&mut out, input).map_err(|code| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    zstd::zstd_safe::get_error_name(code),
+                )
+            })?;
+            return Ok(out);
+        }
         let mut out = Vec::new();
-        let _ = out.try_reserve(reserve);
         let mut decoder =
             zstd::stream::read::Decoder::with_context(ctx.scratch.as_slice(), &mut ctx.dctx);
         decoder.read_to_end(&mut out)?;
@@ -517,6 +547,34 @@ pub fn default_modules_dir(kernel_version: &str) -> PathBuf {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn decodes_single_unknown_and_concatenated_zstd_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.ko.zst");
+        let mut ctx = DecompressCtx::new().unwrap();
+        let known = zstd::bulk::compress(b"first", 1).unwrap();
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.include_contentsize(false).unwrap();
+        std::io::Write::write_all(&mut encoder, b"second").unwrap();
+        let unknown = encoder.finish().unwrap();
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&unknown).unwrap(),
+            None
+        );
+        for (bytes, expected) in [
+            (known.clone(), "first"),
+            (unknown.clone(), "second"),
+            ([known.clone(), unknown].concat(), "firstsecond"),
+            (known, "first"),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                read_decompressed_file(&path, &mut ctx).unwrap(),
+                expected.as_bytes()
+            );
+        }
+    }
 
     #[test]
     fn decompresses_xz_module_in_process() {
@@ -607,6 +665,22 @@ kernel/drivers/net/phy/libphy.ko:
         assert!(!selected.iter().any(|p| p.contains("igb")));
         assert!(!selected.iter().any(|p| p.contains("mlx5_core")));
         assert!(!selected.iter().any(|p| p.contains("libphy")));
+
+        fs::write(dir.join("modules.alias"),"alias pci:v00001AF4d00001001* nvme\nalias pci:v00001AF4* scsi-mod\nalias *:v1234* virtio_net\nalias pci:v00001AF4d00001002* igb\n").unwrap();
+        let detected = HostInfo {
+            modaliases: vec![
+                "pci:v00001AF4d00001001sv00001234".into(),
+                "usb:v1234p5555".into(),
+            ],
+            ..Default::default()
+        };
+        let drivers =
+            select_modules(&dir, false, true, false, false, false, &[], &[], &detected).unwrap();
+        assert_eq!(drivers.modules.len(), 3);
+        assert_eq!(
+            drivers.modules_alias,
+            "alias pci:v00001AF4d00001001* nvme\nalias pci:v00001AF4* scsi_mod\nalias *:v1234* virtio_net\n"
+        );
 
         // Explicitly configured module still overrides BOOT_EXCLUDED_PREFIXES.
         let sel_explicit = select_modules(

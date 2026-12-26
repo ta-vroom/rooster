@@ -2,12 +2,12 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-const DOC_FILES: &[&str] = &["rooster.1.md", "rooster.toml.5.md", "rooster.cmdline.7.md"];
+const DOC_FILES: &[&str] = &["rooster.1.md", "rooster.pkl.5.md", "rooster.cmdline.7.md"];
 
 fn rewrite_link_target(target: &str) -> &str {
     match target {
         "rooster.1.md" => "crate::docs::cli",
-        "rooster.toml.5.md" => "crate::config",
+        "rooster.pkl.5.md" => "crate::config",
         "rooster.cmdline.7.md" => "crate::cmdline",
         other => other,
     }

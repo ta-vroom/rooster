@@ -1,21 +1,37 @@
-.\" Generated from docs/rooster.toml.5.md by scripts/gen-man.py; do not edit manually.
-.TH ROOSTER.TOML 5 "2026-12-13" "rooster 0.6.1" "File Formats"
+.\" Generated from docs/rooster.pkl.5.md by scripts/gen-man.py; do not edit manually.
+.TH ROOSTER.PKL 5 "2026-12-26" "rooster 0.6.1" "File Formats"
 .SH NAME
-rooster.toml \- configuration file for the rooster initramfs generator
+rooster.pkl \- configuration file for the rooster initramfs generator
 .SH SYNOPSIS
 .PP
 .EX
-rooster build \-o /boot/initramfs\-rooster.img \-c rooster.toml
+rooster build \-o /boot/initramfs\-rooster.img \-c rooster.pkl
 .EE
 .SH DESCRIPTION
 .PP
-\fBrooster.toml\fR is an optional TOML configuration file passed to \fBrooster build \-\-config\fR. It controls archive compression, host-only vs. universal module selection, firmware bundling, early networking, SSH remote LUKS unlocking, \fIdm\-verity\fR, LVM2, software RAID, Clevis NBDE, emergency shell recovery, extra mounts, and pre-\fBswitch_root\fR hooks.
+\fBrooster.pkl\fR is a Pkl configuration file passed to \fBrooster build \-\-config\fR. It controls archive compression, host-only vs. universal module selection, firmware bundling, early networking, SSH remote LUKS unlocking, \fIdm\-verity\fR, LVM2, software RAID, Clevis NBDE, emergency shell recovery, extra mounts, and pre-\fBswitch_root\fR hooks.
+.SH "DISCOVERY AND INHERITANCE"
 .PP
-Every field is optional and defaults to the value shown below. Command-line flags passed to \fBrooster build\fR override scalar options or append to list options from the file.
+\fB\-\-config FILE\fR or \fB\-\-profile NAME\fR selects one entry module. Otherwise Rooster uses \fI/etc/rooster/rooster.pkl\fR if present, then \fBrooster:default\fR. Invalid or unreadable files stop the build. Build flags override scalar values or append to lists.
+.TP
+\fBrooster:schema\fR loads \fI/usr/share/rooster/Rooster.pkl\fR, which declares the settings and baseline values.
+.TP
+\fBrooster:default\fR loads \fI/usr/share/rooster/default.pkl\fR, which amends the schema and can set distribution policy.
+.TP
+\fBrooster:profiles/NAME\fR looks in \fI/etc/rooster/profiles/\fR and then \fI/usr/share/rooster/profiles/\fR for \fINAME.pkl\fR. Names may contain ASCII letters, digits, underscores and hyphens.
+.PP
+Each missing packaged module falls back to its embedded copy. Built-in profiles include \fBminimal\fR (schema defaults), \fBuniversal\fR (portable drivers) and \fBrescue\fR (universal with debug logging, a longer timeout and a BusyBox emergency shell).
+.PP
+Use \fBamends "rooster:default"\fR to inherit distribution settings explicitly. A standalone file without a parent uses baseline Rust defaults for omitted fields. A relative reference such as \fBamends "base.pkl"\fR in a local file resolves beside that file. Local modules must be \fI.pkl\fR files under the entry directory or either configuration directory. Remote modules and resource reads are disabled. Use only trusted configurations because build settings can include host files in the image.
+.PP
+Run \fBrooster config sources\fR to inspect inheritance and \fBrooster config show\fR to inspect the resulting values. The defaults below describe the baseline schema.
 .SH "TOP-LEVEL OPTIONS"
 .TP
 \fBcompression\fR \fI= "zstd"\fR
 CPIO archive compression algorithm: \fB"zstd"\fR, \fB"gzip"\fR, or \fB"none"\fR.
+.TP
+\fBcompression_level\fR \fI= null\fR
+Optional compression level (1–19 for zstd, 0–9 for gzip).
 .TP
 \fBuniversal\fR \fI= false\fR
 When \fBtrue\fR, bundle all boot-relevant storage, filesystem, and input drivers instead of restricting to host-detected modules.
@@ -23,35 +39,35 @@ When \fBtrue\fR, bundle all boot-relevant storage, filesystem, and input drivers
 \fBinit_bin\fR \fI= "/path/to/rooster\-init"\fR
 Optional path to the \fBrooster\-init\fR binary to embed as \fI/init\fR. Overridden by \fB\-\-init\-bin\fR.
 .TP
-\fBmodules\fR \fI= []\fR
-Array of additional module names to include. Prefix a module name with \fB\-\fR (for example \fB"\-nouveau"\fR) to exclude it.
+\fBmodules\fR \fI= List()\fR
+List of additional module names to include. Prefix a module name with \fB\-\fR (for example \fB"\-nouveau"\fR) to exclude it.
 .TP
-\fBmodules_force_load\fR \fI= []\fR
-Array of module names loaded unconditionally early during \fBrooster\-init\fR startup.
+\fBmodules_force_load\fR \fI= List()\fR
+List of module names loaded unconditionally early during \fBrooster\-init\fR startup. Independent modules may load concurrently. Rooster waits for all forced loads before continuing.
 .TP
 \fBmount_timeout_secs\fR \fI= 10\fR
 Timeout in seconds when waiting for root and configured block devices.
 .TP
-\fBextra_files\fR \fI= []\fR
-Array of extra files to embed into the archive, each formatted as \fI"<path>"\fR or \fI"<host_path>:<archive_path>"\fR.
+\fBextra_files\fR \fI= List()\fR
+List of extra files to embed into the archive, each formatted as \fI"<path>"\fR or \fI"<host_path>:<archive_path>"\fR.
 .TP
 \fBbundle_firmware\fR \fI= false\fR
 When \fBtrue\fR, automatically bundle firmware blobs referenced in included modules' \fI.modinfo\fR sections.
 .TP
-\fBfirmware\fR \fI= []\fR
-Array of firmware paths or glob patterns relative to the firmware directory (for example \fI"rtl_nic/rtl8168h\-2.fw"\fR). Prefix an entry with \fB\-\fR (for example \fI"\-amdgpu/*"\fR) to exclude matching blobs.
+\fBfirmware\fR \fI= List()\fR
+List of firmware paths or glob patterns relative to the firmware directory (for example \fI"rtl_nic/rtl8168h\-2.fw"\fR). Prefix an entry with \fB\-\fR (for example \fI"\-amdgpu/*"\fR) to exclude matching blobs.
 .TP
 \fBdebug\fR \fI= false\fR
 Enable verbose debug logging inside \fBrooster\-init\fR to \fI/dev/kmsg\fR.
 .TP
-\fBoverride_hooks\fR \fI= []\fR
-Array of hook overrides formatted as \fI"<name>=<hook_spec>"\fR, replacing a matching named hook in \fIpre_switch_root_hooks\fR in place.
+\fBoverride_hooks\fR \fI= List()\fR
+List of hook overrides formatted as \fI"<name>=<hook_spec>"\fR, replacing a matching named hook in \fIpre_switch_root_hooks\fR in place.
 .TP
-\fBdisable_hooks\fR \fI= []\fR
-Array of hook names to remove from \fIpre_switch_root_hooks\fR.
-.SH "EXTRA MOUNTS ([[mounts]])"
+\fBdisable_hooks\fR \fI= List()\fR
+List of hook names to remove from \fIpre_switch_root_hooks\fR.
+.SH "EXTRA MOUNTS (mounts)"
 .PP
-Each \fB[[mounts]]\fR table defines an additional filesystem mounted under \fI/newroot\fR after mounting the root filesystem and before running \fIpre_switch_root_hooks\fR.
+Each object in \fBmounts\fR defines an additional filesystem mounted under \fI/newroot\fR after mounting the root filesystem and before running \fIpre_switch_root_hooks\fR.
 .TP
 \fBsource\fR
 Source device or pseudo-filesystem specification (for example a block device path, \fIUUID=...\fR, \fIPARTLABEL=...\fR, \fIgpt\-auto:var\fR, \fItmpfs\fR, or a bind-mount source path).
@@ -62,14 +78,14 @@ Mount point relative to the new root (for example \fI"/var"\fR).
 \fBfstype\fR
 Optional filesystem type override (for example \fI"xfs"\fR).
 .TP
-\fBoptions\fR \fI= []\fR
-Array of mount options (for example \fI["noatime"]\fR).
+\fBoptions\fR \fI= List()\fR
+List of mount options (for example \fIList("noatime")\fR).
 .TP
 \fBrequired\fR \fI= true\fR
 When \fBtrue\fR, a failure to mount this entry aborts boot (or drops to the emergency shell if enabled). Set to \fBfalse\fR for optional mounts.
 .SH "PRE-SWITCH-ROOT HOOKS (pre_switch_root_hooks)"
 .PP
-\fIpre_switch_root_hooks\fR runs in exact declared order after mounting \fI/\fR and all \fB[[mounts]]\fR entries, immediately before \fBswitch_root\fR. Entries may be string shorthands, inline tables (\fB{ ... }\fR) when mixing strings and structured actions in the same array, or \fB[[pre_switch_root_hooks]]\fR tables.
+\fIpre_switch_root_hooks\fR runs in exact declared order after mounting \fI/\fR and all \fBmounts\fR entries, immediately before \fBswitch_root\fR. Use a \fBList\fR containing string shorthands, \fBnew Dynamic\fR objects, or both.
 .SS "Shorthand Hook Strings"
 .TP
 \fI"/path/to/hook"\fR
@@ -95,7 +111,7 @@ Create directories, files, symlinks, or adjust permissions using \fBtmpfiles.d\f
 Optional target path (for example \fI"/var"\fR); skip this hook if that path is not currently mounted under \fI/newroot\fR.
 .TP
 \fBentries\fR
-Array of strings formatted as \fI<type> <path> [mode] [uid] [gid] [age] [arg]\fR. Supported types are \fBd\fR (directory), \fBf\fR (non-clobbering file creation when missing or empty), \fBL\fR (symlink; requires non-empty \fIarg\fR), and \fBz\fR (adjust mode/ownership). UID and GID accept \fB\-\fR, \fBroot\fR, or numeric IDs; \fIage\fR must be \fB\-\fR or omitted. File contents in \fIarg\fR expand \fB%random_uuid_hex\fR and \fB%random_uuid\fR tokens.
+List of strings formatted as \fI<type> <path> [mode] [uid] [gid] [age] [arg]\fR. Supported types are \fBd\fR (directory), \fBf\fR (non-clobbering file creation when missing or empty), \fBL\fR (symlink; requires non-empty \fIarg\fR), and \fBz\fR (adjust mode/ownership). UID and GID accept \fB\-\fR, \fBroot\fR, or numeric IDs; \fIage\fR must be \fB\-\fR or omitted. File contents in \fIarg\fR expand \fB%random_uuid_hex\fR and \fB%random_uuid\fR tokens.
 .RE
 .TP
 \fBaction = "mount"\fR
@@ -134,8 +150,8 @@ Execute a program inside the initramfs environment or chrooted inside \fI/newroo
 \fBprogram\fR
 Executable path.
 .TP
-\fBargs\fR \fI= []\fR
-Array of command-line arguments passed to \fIprogram\fR.
+\fBargs\fR \fI= List()\fR
+List of command-line arguments passed to \fIprogram\fR.
 .TP
 \fBchroot\fR \fI= false\fR
 When \fBtrue\fR, execute \fIprogram\fR inside \fI/newroot\fR without bundling the binary from the host.
@@ -143,8 +159,8 @@ When \fBtrue\fR, execute \fIprogram\fR inside \fI/newroot\fR without bundling th
 \fBwhen_mounted\fR
 Optional mount point required before running this hook.
 .TP
-\fBrequire_files\fR \fI= []\fR
-Array of paths that must exist before execution.
+\fBrequire_files\fR \fI= List()\fR
+List of paths that must exist before execution.
 .TP
 \fBskip_if_missing\fR \fI= false\fR
 When \fBtrue\fR, skip the hook silently instead of failing if \fIprogram\fR or any path in \fIrequire_files\fR is missing.
@@ -156,7 +172,7 @@ Optional path created on success; if this marker already exists, the hook is ski
 When \fBtrue\fR, log non-zero exit status without aborting boot.
 .RE
 .SH "SUBSYSTEM SECTIONS"
-.SS "[features]"
+.SS features
 .TP
 \fBlvm\fR \fI= false\fR
 Bundle LVM2 device-mapper modules and enable pure-Rust LVM2 volume assembly.
@@ -166,16 +182,16 @@ Bundle Linux software RAID (\fBmd\fR) modules and enable \fImdraid\fR assembly.
 .TP
 \fBclevis\fR \fI= false\fR
 Enable Clevis Tang (NBDE) automatic LUKS1/LUKS2 unlocking over HTTP/1.1.
-.SS "[emergency_shell]"
+.SS emergency_shell
 .PP
 Presence of this section enables bundling \fBbusybox\fR and dropping into a recovery shell on boot failure.
 .TP
 \fBenable\fR \fI= true\fR
-Defaults to \fBtrue\fR when \fB[emergency_shell]\fR is present; set to \fBfalse\fR to disable without removing the section.
+Defaults to \fBtrue\fR when \fBemergency_shell\fR is present; set to \fBfalse\fR to disable without removing the section.
 .TP
 \fBbusybox\fR
 Optional host path to the \fBbusybox\fR binary.
-.SS "[network]"
+.SS network
 .TP
 \fBenable\fR \fI= false\fR
 Include network drivers and bring up early IPv4 networking.
@@ -193,11 +209,11 @@ Optional static IPv4 CIDR address (for example \fI"192.168.1.50/24"\fR).
 Optional static IPv4 default gateway.
 .TP
 \fBtimeout_secs\fR \fI= 15\fR
-Timeout in seconds for link-up and DHCPv4 configuration.
+Shared timeout in seconds for driver loading, interface discovery, link carrier and DHCPv4 configuration. Carrier detection uses up to five seconds of the remaining time.
 .TP
 \fBteardown\fR \fI= true\fR
 Tear down the early-boot network interface (flush IPv4 and clear \fBIFF_UP\fR) before \fBswitch_root\fR. Set to \fBfalse\fR to leave the interface up and configured for real-root network managers such as \fBsystemd\-networkd\fR.
-.SS "[ssh]"
+.SS ssh
 .TP
 \fBenable\fR \fI= false\fR
 Start the pure-Rust SSH-2.0 remote LUKS unlock server during boot.
@@ -208,12 +224,12 @@ TCP listening port.
 \fBauthorized_keys\fR
 Primary \fIauthorized_keys\fR source: host path, \fIinitramfs:<path>\fR, or external device file such as \fI"gpt\-auto:esp:/unlock/authorized_keys"\fR or \fI"PARTLABEL=esp:/unlock/authorized_keys"\fR.
 .TP
-\fBauthorized_keys_files\fR \fI= []\fR
+\fBauthorized_keys_files\fR \fI= List()\fR
 Additional \fIauthorized_keys\fR sources.
 .TP
 \fBhost_key\fR
 Path to an OpenSSH private host key file. \fBecdsa\-sha2\-nistp384\fR keys (\fBssh\-keygen \-t ecdsa \-b 384\fR) are recommended.
-.SS "[verity]"
+.SS verity
 .TP
 \fBenable\fR \fI= false\fR
 Include \fIdm\-verity\fR modules and enable verified read-only rootfs mounting.
@@ -236,84 +252,55 @@ PKCS#7 root hash signature for \fIdm\-verity\-sig\fR (file path, \fI"base64:<b64
 \fBhash_offset\fR
 Byte offset of the \fIdm\-verity\fR superblock/hash tree on \fIhash_device\fR.
 .TP
-\fBoptions\fR \fI= []\fR
-Array of \fIdm\-verity\fR options (for example \fI["ignore_corruption"]\fR).
+\fBoptions\fR \fI= List()\fR
+List of \fIdm\-verity\fR options (for example \fIList("ignore_corruption")\fR).
 .SH EXAMPLES
 .PP
-Full configuration example:
+Local configuration with an extra filesystem and pre-\fBswitch_root\fR hooks:
 .PP
 .EX
+amends "rooster:default"
+
 compression = "zstd"
-universal = false
-# init_bin = "/usr/local/lib/rooster/rooster\-init\-minimal"
-modules = ["nvme", "ext4", "\-nouveau"]
-modules_force_load = ["ahci"]
-mount_timeout_secs = 10
-extra_files = ["/etc/modprobe.d/custom.conf:etc/modprobe.d/custom.conf"]
-bundle_firmware = false
-firmware = ["rtl_nic/rtl8168h\-2.fw", "\-amdgpu/*"]
-debug = false
+modules = List("nvme", "ext4", "\-nouveau")
+bundle_firmware = true
 
-[[mounts]]
-source = "gpt\-auto:var"
-target = "/var"
-fstype = "xfs"
-options = ["noatime"]
-required = true
+features {
+  lvm = true
+}
 
-[features]
-lvm = false
-mdraid = false
-clevis = false
+mounts = List(new Dynamic {
+  source = "gpt\-auto:var"
+  target = "/var"
+  fstype = "xfs"
+  options = List("noatime")
+  required = true
+})
 
-# [emergency_shell]
-# enable = false
-# busybox = "/usr/bin/busybox"
-
-[network]
-enable = true
-dhcp = true
-# interface = "eth0"
-# static_ip = "192.168.1.50/24"
-# gateway = "192.168.1.1"
-timeout_secs = 15
-teardown = true
-
-[ssh]
-enable = true
-port = 22
-authorized_keys = "/root/.ssh/authorized_keys"
-host_key = "/etc/ssh/ssh_host_ecdsa_key"
-
-[verity]
-enable = true
-name = "root"
-# data_device = "PARTLABEL=root"
-# hash_device = "PARTLABEL=verity"
-# root_hash = "<hex>"
-# root_hash_sig = "/etc/rooster/root.p7s"
-# hash_offset = 0
-options = ["ignore_corruption"]
+pre_switch_root_hooks = List(
+  new Dynamic {
+    name = "var\-tmpfiles"
+    action = "tmpfiles"
+    when_mounted = "/var"
+    entries = List("d /var/lib/ssh 0700 \- \- \-")
+  },
+  "builtin:etc\-overlay"
+)
 .EE
 .PP
-Pre-\fBswitch_root\fR hooks mixing structured tables and built-in shorthands:
+A local file can also customize a shipped profile:
 .PP
 .EX
-pre_switch_root_hooks = [
-  { name = "var\-tmpfiles", action = "tmpfiles", when_mounted = "/var", entries = [
-    "d /var/lib/ssh 0700 \- \- \-",
-    "f /var/lib/iota/machine\-id 0444 \- \- \- %random_uuid_hex",
-  ] },
-  { name = "relabel\-var", action = "exec", chroot = true, when_mounted = "/var",
-    program = "/usr/sbin/setfiles",
-    args = ["\-m", "\-F", "/etc/selinux/targeted/contexts/files/file_contexts", "/var"],
-    require_files = ["/etc/selinux/targeted/contexts/files/file_contexts"],
-    skip_if_missing = true, marker_file = "/var/.selinux\-labeled" },
-  "builtin:etc\-overlay",
-  { name = "bind\-machine\-id", action = "mount",
-    what = "/var/lib/iota/machine\-id", where = "/etc/machine\-id",
-    type = "bind", options = "bind", when_mounted = "/var", only_if_nonempty = true },
-]
+amends "rooster:profiles/rescue"
+
+network {
+  enable = true
+  timeout_secs = 20
+}
+ssh {
+  enable = true
+  authorized_keys = "/root/.ssh/authorized_keys"
+}
 .EE
 .SH "SEE ALSO"
 .PP

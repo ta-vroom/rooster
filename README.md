@@ -13,7 +13,7 @@ The workspace consists of three crates:
   - `cpio`: SVR4 portable `newc` (`070701`) CPIO archive writer and reader.
   - `cmdline`: Kernel command line parser (see [`rooster.cmdline(7)`](docs/rooster.cmdline.7.md)).
   - `kmod`: Parsers for `modules.dep`, `modules.alias`, `modules.softdep`, `modules.builtin`, and pure-Rust `glob_match` for `MODALIAS` matching.
-  - `config`: Shared generator (`GeneratorConfig`) and init (`InitConfig`) configuration structs (see [`rooster.toml(5)`](docs/rooster.toml.5.md)).
+  - `config`: Shared generator (`GeneratorConfig`) and init (`InitConfig`) configuration structs (see [`rooster.pkl(5)`](docs/rooster.pkl.5.md)).
 - **`rooster-init`**: Minimal PID 1 init binary using Linux syscalls directly via `libc` (no `udev`, no `blkid` subprocesses, no C compression libraries):
   - Mounts `/proc`, `/sys`, `/dev` (`devtmpfs`), `/dev/pts`, and `/run`, then reads `/etc/rooster.init.json` and `/proc/cmdline`.
   - Force-loads configured modules, scans `/sys/devices/**/modalias`, listens on `NETLINK_KOBJECT_UEVENT`, triggers kernel coldplug uevents, and loads uncompressed `.ko` modules (resolving `modules.dep` and `modules.softdep`) via `finit_module(2)`.
@@ -21,7 +21,7 @@ The workspace consists of three crates:
   - Assembles software RAID arrays (`md` v1.x) and LVM2 volume groups/logical volumes via `/dev/mapper/control`.
   - Unlocks LUKS1 and LUKS2 encrypted volumes in pure Rust (passphrases, keyfiles, detached headers, Clevis Tang NBDE over HTTP/1.1, `systemd-tpm2`, `systemd-fido2` CTAP2/CTAPHID with silent credential pre-checking, and remote SSH-2.0 unlock over early IPv4/DHCPv4), activating `dm-crypt` mappings via `/dev/mapper/control`.
   - Verifies read-only rootfs images via `dm-verity` (including PKCS#7 `dm-verity-sig` keyring verification).
-  - Mounts `/` and configured extra `[[mounts]]`, runs `pre_switch_root_hooks` (see [`rooster.toml(5)`](docs/rooster.toml.5.md)), drops to an optional `busybox` emergency recovery shell on failure, and performs `switch_root` into real `init`.
+  - Mounts `/` and configured extra `mounts`, runs `pre_switch_root_hooks` (see [`rooster.pkl(5)`](docs/rooster.pkl.5.md)), drops to an optional `busybox` emergency recovery shell on failure, and performs `switch_root` into real `init`.
 - **`rooster-gen`**: Host CLI (`rooster`; see [`rooster(1)`](docs/rooster.1.md)) to `build`, `inspect`, read (`cat`), and unpack (`extract`) initramfs images:
   - Detects the running kernel version, loaded modules, root filesystem type, and sysfs `modalias` entries (or builds a `--universal` image).
   - Decompresses `.ko.gz`, `.ko.zst`, and `.ko.xz` modules into uncompressed `.ko`, optionally bundles `.modinfo`-referenced and configured `/lib/firmware` blobs, generates pruned `modules.{dep,alias,softdep}`, and compresses the CPIO archive with `zstd` (default), `gzip`, or `none`.
@@ -68,17 +68,94 @@ rooster build \
   --init-bin target/x86_64-unknown-linux-musl/release/rooster-init
 ```
 
-Build using a TOML configuration file (`rooster.toml`; see [`rooster.toml(5)`](docs/rooster.toml.5.md) for all options, `[[mounts]]`, and `pre_switch_root_hooks`):
+### Sharing boot files on the ESP
 
-```toml
-compression = "zstd"
-modules = ["nvme", "ext4", "-nouveau"]
+Build a normal image and an incremental fallback for the same kernel together.
+
+```sh
+rooster build -o normal.img --fallback-output fallback.img
+```
+
+Boot `normal.img` alone for everyday use. For fallback, load `normal.img`
+followed by `fallback.img`. The second archive supplies additional drivers,
+their firmware and updated module indexes. Both entries depend on the normal
+image. Keep a separate rescue option if you need recovery from a damaged ESP.
+
+For multiple kernels, `--common-output` separates init, configuration and
+tools. `--firmware-output` separates selected normal boot firmware. Reuse
+those files across builds with identical contents. See the
+[layered image examples](docs/rooster.1.md#layered-images) for load order.
+
+#### One UKI with an optional fallback
+
+With a recent [systemd-stub](https://man7.org/linux/man-pages/man7/systemd-stub.7.html)
+and [systemd-boot](https://man.archlinux.org/man/systemd-boot.7.en) supporting
+per-entry add-ons (tested with systemd 263), package the two images above
+using the matching kernel.
+
+```sh
+ukify build --linux="$KERNEL_IMAGE" --uname="$KERNEL_VERSION" \
+  --cmdline="$KERNEL_CMDLINE" --initrd=normal.img --output=linux.efi
+ukify build --uname="$KERNEL_VERSION" --initrd=fallback.img \
+  --output=fallback.addon.efi
+```
+
+These commands produce unsigned test files unless signing is configured.
+For Secure Boot, sign both PE files with trusted keys. If using TPM-bound
+unlock, check the policy for both entries. Place both files in
+`/EFI/Rooster/` on the boot partition. Create two separate files under
+`/loader/entries/` on that partition.
+
+```text
+# normal.conf
+title Linux
+uki /EFI/Rooster/linux.efi
+```
+
+```text
+# fallback.conf
+title Linux fallback
+uki /EFI/Rooster/linux.efi
+extra /EFI/Rooster/fallback.addon.efi
+```
+
+Keep the fallback add-on outside the automatically loaded add-on directories.
+Embedding the same archive in two standalone UKIs still stores it twice.
+In a [multi-profile UKI](https://uapi-group.org/specifications/specs/unified_kernel_image/),
+a profile's `.initrd` replaces the base `.initrd`, so a fallback delta alone
+cannot serve as the profile's initramfs.
+
+### Pkl configuration
+
+Rooster evaluates Pkl on the build host. PID 1 still reads JSON. Start with
+[examples/rooster.pkl](examples/rooster.pkl) or run `sudo rooster config init`
+to create `/etc/rooster/rooster.pkl`. Existing files are preserved.
+
+```pkl
+amends "rooster:default"
+
+modules = List("nvme", "ext4", "-nouveau")
 bundle_firmware = true
 ```
 
 ```sh
-rooster build --output /boot/initramfs-rooster.img --config rooster.toml
+rooster config validate -c examples/rooster.pkl
+rooster config show --profile universal
+rooster config sources
+rooster build --output /boot/initramfs-rooster.img --config examples/rooster.pkl
 ```
+
+Without an explicit file or profile, Rooster checks `/etc/rooster/rooster.pkl`,
+then `/usr/share/rooster/default.pkl`, then the embedded default. Package
+maintainers can install the contents of [pkl/](pkl/) under
+`/usr/share/rooster/`. See [rooster.pkl(5)](docs/rooster.pkl.5.md) for
+inheritance, named profiles and all options.
+
+**Breaking change** — convert old TOML files to Pkl before rebuilding.
+Replace arrays with `List(...)` and tables such as `[network]` with
+`network { enable = true }` in a module amending `"rooster:default"`.
+
+### Image utilities
 
 Inspect, read, or unpack an existing initramfs image:
 
@@ -95,7 +172,7 @@ Boot-time kernel parameters (`root=`, `rd.luks.*`, `ip=`, `rd.ssh`, `roothash=`,
 Full reference documentation is written in Markdown under [`docs/`](docs/) (rendered on GitHub) and compiled into standard `man(7)` pages under [`docs/man/`](docs/man/) via [`scripts/gen-man.py`](scripts/gen-man.py):
 
 - [`rooster(1)`](docs/rooster.1.md) — CLI usage, subcommands, flags, and `rooster-init` feature flags
-- [`rooster.toml(5)`](docs/rooster.toml.5.md) — Configuration file format, `[[mounts]]`, and `pre_switch_root_hooks`
+- [`rooster.pkl(5)`](docs/rooster.pkl.5.md) — Configuration file format, `mounts`, and `pre_switch_root_hooks`
 - [`rooster.cmdline(7)`](docs/rooster.cmdline.7.md) — Kernel command-line parameters
 
 Regenerate the man pages after editing `docs/*.md`:
@@ -114,7 +191,7 @@ View locally with `man`:
 
 ```sh
 man docs/man/rooster.1
-man docs/man/rooster.toml.5
+man docs/man/rooster.pkl.5
 man docs/man/rooster.cmdline.7
 ```
 
@@ -122,7 +199,7 @@ Or install system-wide:
 
 ```sh
 sudo install -Dm644 docs/man/rooster.1 /usr/local/share/man/man1/rooster.1
-sudo install -Dm644 docs/man/rooster.toml.5 /usr/local/share/man/man5/rooster.toml.5
+sudo install -Dm644 docs/man/rooster.pkl.5 /usr/local/share/man/man5/rooster.pkl.5
 sudo install -Dm644 docs/man/rooster.cmdline.7 /usr/local/share/man/man7/rooster.cmdline.7
 ```
 
@@ -144,6 +221,70 @@ for t in tests/qemu-*.sh; do "./$t"; done
 
 GitHub Actions CI is configured in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
 
+### Performance checks
+
+Build the release generator and static musl init as above. On a Linux host
+or VM with Python 3.11+, Zstd and a populated kernel module directory, run
+
+```sh
+mkdir -p target/bench
+python3 tests/bench-rooster.py --iterations 7 --large-files --output target/bench/performance.json
+BOOT_METRICS_JSON=target/bench/boot.json ./tests/qemu-boot.sh
+SSH_METRICS_JSON=target/bench/ssh.json ./tests/qemu-ssh.sh
+```
+
+The generator benchmark builds universal images at Zstd level 3 with CPU
+affinity limited to 2, 4, 8 and 16 logical CPUs, capped at the available
+count. Use `--cpus 1 2` to choose a smaller set. It checks that decompressed
+CPIO content matches across CPU counts and verifies extraction of a 64 MiB
+file. The optional `--large-files` cases build images containing 64, 256 and
+512 MiB sparse files with markers at each end. They map each file twice to
+the same destination, then verify the extracted bytes. These compressible
+files exercise peak memory and duplicate handling. Allow at least 512 MiB
+of temporary space per generator for the extracted files.
+Add `--baseline /path/to/previous/rooster` to alternate two compatible
+generators with the same init, configuration and module tree. The JSON
+contains elapsed times, CPU times, peak RSS, image sizes and CPIO hashes.
+One warmup per case is excluded. For a single command, use
+`python3 tests/bench-command.py target/release/rooster inspect image.img`.
+
+The boot test needs QEMU, a matching readable kernel, Rust's musl target,
+`sfdisk` and `mkfs.ext4`. It uses temporary image files and automatically
+selects KVM or software emulation. Set `QEMU_ACCEL=tcg` to force emulation.
+To use a kernel extracted inside a VM without installing it, point
+`MODULES_DIR` at the directory containing its generated `modules.dep` and
+`modules.alias` files. For example, with an extracted Arch kernel package
+
+```sh
+export KERNEL_VERSION=7.3.10-arch1-1  # replace with the extracted version
+export MODULES_DIR="$PWD/usr/lib/modules/$KERNEL_VERSION"
+export KERNEL_IMAGE="$MODULES_DIR/vmlinuz"
+depmod -b "$PWD" -m /usr/lib/modules "$KERNEL_VERSION"
+python3 tests/bench-rooster.py --modules-dir "$MODULES_DIR" --output target/bench/performance.json
+BOOT_METRICS_JSON=target/bench/boot.json ./tests/qemu-boot.sh
+SSH_METRICS_JSON=target/bench/ssh.json ./tests/qemu-ssh.sh
+```
+
+The guest boots by UUID with a second disk, by PARTUUID and by direct path.
+Two more boots attach the root disk through QMP after two discovery retries.
+One finds it by path and the other finds it by UUID among 12 extra disks.
+The report includes root mount times, elapsed time up to
+`switch_root` and fallback counts. Debug logging and the intentional hotplug
+delay affect timings. Compare runs with the same accelerator and root mode.
+
+The SSH test also needs a full-featured init, OpenSSH and cryptsetup with
+offline LUKS2 encryption support. It encrypts a temporary file without root
+privileges. The first guest waits 1.5 seconds for a virtual NIC on a network
+without DHCP. The test checks a shared four-second deadline and stops the
+guest after the timeout. Two other guests boot with DHCP and static IPv4.
+Each unlocks via SSH while another client stalls mid-packet. The test checks
+the SSH exit status, shutdown time and successful boot.
+
+CI uploads `qemu-boot` and `qemu-ssh`. The benchmark workflow uploads `rooster-performance`
+independently of Booster. For repeated boot comparisons with Booster installed,
+run `ROOT_MODE=uuid ITERATIONS=7 OUTPUT_JSON=target/bench/comparison.json ./tests/bench-vs-booster.sh`.
+The workflow and script also support `partuuid` and `path`.
+
 ## Roadmap
 
 ### Planned Features
@@ -159,12 +300,10 @@ GitHub Actions CI is configured in [`.github/workflows/ci.yml`](.github/workflow
 
 ### Planned Performance Optimizations
 
-- **Host-only sysfs modalias scan (`rooster-gen`)**: Filter `/sys/bus` directories by prefixes present in `modules.alias` (keeping cross-bus `platform`/`i2c`/`spi`/`amba`), scan buses in parallel across threads, and read `modalias` files via `openat` + stack buffer instead of sequential `fs::read_to_string`.
-- **Faster compressed kernel module decoding (`rooster-gen`)**: Switch `.ko.zst` decoding to one-shot `ZSTD_decompressDCtx` (streaming fallback only for unknown size or multi-frame inputs) and reuse `flate2::Decompress` with trailing-ISIZE pre-allocation for `.ko.gz`.
-- **Firmware pipelining & compression tuning (`rooster-gen`)**: Stream firmware blobs through the build worker pool instead of buffering all firmware in RAM after module workers finish, cache firmware directory listings to eliminate repeated `stat()` calls, tune libzstd multithread `JobSize`, and add parallel chunked `gzip` compression.
-- **Module selection & CPIO writer overhead (`rooster-gen`, `rooster-common`)**: Use `HashSet`, host bus-prefix filtering, and `normalize_mod_name_cow` in `select_modules`, add an O(1) `rsplit_once('/')` fast path in `ensure_cpio_parent_dirs`, and coalesce/buffer `CpioWriter` headers to reduce compression FFI calls.
+- For host-only builds, filter `/sys/bus` by prefixes in `modules.alias`, keeping cross-bus matches for `platform`, `i2c`, `spi` and `amba`. Measure the effect of using `openat` and a stack buffer to read `modalias` files.
+- For faster gzip module decoding in `rooster-gen`, reuse `flate2::Decompress` with trailing-ISIZE pre-allocation for `.ko.gz`.
+- Add parallel chunked `gzip` compression to `rooster-gen`.
 - **Trim `--universal` image bloat (`rooster-gen`)**: Exclude large enterprise FC/SAN/RBD/target drivers (`lpfc`, `qla2xxx`, `bfa`, `cxgb4` + firmware, `rbd`/`libceph`, `target_core_mod`) from `BOOT_PREFIXES` by default while keeping them opt-in via `--add-module` / config.
-- **Metadata-only `inspect` & streaming `extract` (`rooster-gen`)**: Drain unneeded CPIO entry payloads directly to `io::sink()` in `inspect_image` instead of buffering them in memory, and stream files in `extract_image` with a reused buffer and `fchmod`.
 - **LUKS1 PBKDF2-HMAC-SHA1 optimization (`rooster-init`)**: Delegate inline SHA-1 in `luks2.rs` to RustCrypto's `sha1` crate compiled at `opt-level = 3`.
 
 ### Differences from Booster

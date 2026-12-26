@@ -117,6 +117,8 @@ jobs:
           cp "target/${{ matrix.target }}/release/rooster-init" "$stage/"
           cp README.md "$stage/"
           cp docs/man/* "$stage/man/"
+          mkdir -p "$stage/share/rooster"
+          cp -R pkl/. "$stage/share/rooster/"
           tar -czf "${stage}.tar.gz" "$stage"
 
       - name: Upload release artifact

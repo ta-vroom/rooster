@@ -1,6 +1,16 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+/// Length of a literal modalias key including the bus and hardware identifiers.
+pub fn sub_prefix_len_for_bus(bus: &str) -> usize {
+    match bus {
+        "pci" => 22, // "pci:v0000XXXXd0000YYYY"
+        "usb" => 14, // "usb:vXXXXpYYYY"
+        "hid" => 9,  // "hid:bXXXX"
+        _ => 0,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleDep {
     pub path: String,

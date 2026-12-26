@@ -1067,7 +1067,9 @@ pub struct PartitionCache {
 impl PartitionCache {
     pub fn invalidate(&mut self, dev_name: &str) {
         self.disks.remove(dev_name);
-        if let Some(parent) = find_parent_disk_name(dev_name) {
+        if !self.disks.is_empty()
+            && let Some(parent) = find_parent_disk_name(dev_name)
+        {
             self.disks.remove(&parent);
         }
     }
@@ -1084,7 +1086,7 @@ impl PartitionCache {
                         .filter(|v| !v.is_empty())
                         .or_else(|| probe_mbr_partitions(&mut f).ok())
                 })
-                .unwrap_or_default();
+                .filter(|v| !v.is_empty())?;
             self.disks.insert(parent_disk.clone(), parts);
         }
         self.disks
@@ -1133,6 +1135,7 @@ pub fn probe_block_device_for_spec(
     opts: ProbeOpts,
     hint: Option<&UeventHint<'_>>,
     part_cache: Option<&mut PartitionCache>,
+    on_miss: impl FnOnce(&FsInfo),
 ) -> Option<DeviceProbe> {
     let known_size = block_dev_size_bytes(dev_name);
     if known_size == Some(0) {
@@ -1146,8 +1149,11 @@ pub fn probe_block_device_for_spec(
             if !matched {
                 return None;
             }
+            let mut file = File::open(&dev_path).ok()?;
             let (major_minor, _, _) = resolve_uevent_info(dev_name, hint);
-            let fs = probe_dev_fs(&dev_path, opts, known_size);
+            let fs = probe_filesystem_with_opts_and_size(&mut file, opts, known_size)
+                .ok()
+                .flatten();
             Some(DeviceProbe {
                 dev_path,
                 fs,
@@ -1233,6 +1239,7 @@ pub fn probe_block_device_for_spec(
                 .as_ref()
                 .is_some_and(|found| normalize_uuid(found) == normalize_uuid(u))
             {
+                on_miss(&fs);
                 return None;
             }
             let (major_minor, _, _) = resolve_uevent_info(dev_name, hint);
@@ -1249,6 +1256,7 @@ pub fn probe_block_device_for_spec(
         RootSpec::Label(l) => {
             let fs = probe_dev_fs(&dev_path, opts, known_size)?;
             if fs.label.as_deref() != Some(l.as_str()) {
+                on_miss(&fs);
                 return None;
             }
             let (major_minor, _, _) = resolve_uevent_info(dev_name, hint);

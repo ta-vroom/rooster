@@ -1,4 +1,4 @@
-#![doc = include_str!(concat!(env!("OUT_DIR"), "/rooster.toml.5.md"))]
+#![doc = include_str!(concat!(env!("OUT_DIR"), "/rooster.pkl.5.md"))]
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -563,7 +563,7 @@ impl Default for InitConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GeneratorConfig {
     pub compression: Compression,
     #[serde(default, skip_serializing_if = "Option::is_none")]

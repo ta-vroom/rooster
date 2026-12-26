@@ -1,6 +1,8 @@
 use crate::log::{Logger, debug_log};
 use crate::syscall;
-use rooster_common::kmod::{glob_match, normalize_mod_name, normalize_mod_name_cow};
+use rooster_common::kmod::{
+    glob_match, normalize_mod_name, normalize_mod_name_cow, sub_prefix_len_for_bus,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
@@ -31,7 +33,6 @@ impl ModuleBackend for KernelBackend {
 type AliasEntry = (Range<usize>, usize, Range<usize>);
 type AliasRangeVec = Vec<AliasEntry>;
 
-#[derive(Clone)]
 struct PrefixBucket {
     sub_len: usize,
     by_sub: HashMap<String, AliasRangeVec>,
@@ -50,7 +51,9 @@ enum LoadStatus {
 struct LoadCoordinator {
     status: Mutex<HashMap<String, LoadStatus>>,
     cv: Condvar,
+    #[cfg(test)]
     in_flight: Mutex<usize>,
+    #[cfg(test)]
     idle_cv: Condvar,
 }
 
@@ -59,21 +62,29 @@ impl LoadCoordinator {
         Self {
             status: Mutex::new(HashMap::new()),
             cv: Condvar::new(),
+            #[cfg(test)]
             in_flight: Mutex::new(0),
+            #[cfg(test)]
             idle_cv: Condvar::new(),
         }
     }
 
     fn begin_task(&self) {
-        let mut guard = self.in_flight.lock().unwrap();
-        *guard += 1;
+        #[cfg(test)]
+        {
+            let mut guard = self.in_flight.lock().unwrap();
+            *guard += 1;
+        }
     }
 
     fn end_task(&self) {
-        let mut guard = self.in_flight.lock().unwrap();
-        *guard = guard.saturating_sub(1);
-        if *guard == 0 {
-            self.idle_cv.notify_all();
+        #[cfg(test)]
+        {
+            let mut guard = self.in_flight.lock().unwrap();
+            *guard = guard.saturating_sub(1);
+            if *guard == 0 {
+                self.idle_cv.notify_all();
+            }
         }
     }
 
@@ -367,15 +378,26 @@ fn load_module_coordinated<B: ModuleBackend>(
     Ok(())
 }
 
+enum LoadRequest {
+    Background(String),
+    Forced(mpsc::Sender<(String, io::Error)>),
+}
+
+type LoadTask = (String, LoadRequest, bool);
+
+struct AliasIndex {
+    source: String,
+    by_prefix: AliasRangeMap,
+    wildcard: AliasRangeVec,
+    non_bus: AliasRangeVec,
+}
+
 pub struct ModuleLoader<B: ModuleBackend> {
     modules_dir: PathBuf,
     deps_loaded: bool,
     deps: Arc<DepIndex>,
     softdeps: Arc<SoftDepIndex>,
-    aliases_loaded: bool,
-    alias_source: String,
-    aliases_by_prefix: AliasRangeMap,
-    wildcard_aliases: AliasRangeVec,
+    aliases: Option<Arc<AliasIndex>>,
     seen_modaliases: HashSet<String>,
     builtins_loaded: bool,
     raw_builtins: Vec<String>,
@@ -383,7 +405,7 @@ pub struct ModuleLoader<B: ModuleBackend> {
     blacklist: HashSet<String>,
     module_params: HashMap<String, Vec<String>>,
     coord: Arc<LoadCoordinator>,
-    worker_tx: Option<mpsc::Sender<(String, String, bool)>>,
+    worker_tx: Option<mpsc::Sender<LoadTask>>,
     backend: B,
 }
 
@@ -391,16 +413,8 @@ fn has_glob_meta(s: &str) -> bool {
     s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
 }
 
-fn sub_prefix_len_for_bus(bus: &str) -> usize {
-    match bus {
-        "pci" => 22, // "pci:v0000XXXXd0000YYYY"
-        "usb" => 14, // "usb:vXXXXpYYYY"
-        "hid" => 9,  // "hid:bXXXX"
-        _ => 0,
-    }
-}
-
-fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
+fn parse_alias_ranges(src: String) -> AliasIndex {
+    let mut non_bus = Vec::new();
     let mut by_prefix: AliasRangeMap = HashMap::new();
     let mut wildcard: AliasRangeVec = Vec::new();
     let base = src.as_ptr() as usize;
@@ -458,11 +472,28 @@ fn parse_alias_ranges(src: &str) -> (AliasRangeMap, AliasRangeVec) {
                 bucket.rest.push((pat_range, lit_len, mod_range));
             }
         } else {
-            wildcard.push((pat_range, lit_len, mod_range));
+            let entry = (pat_range, lit_len, mod_range);
+            if !pattern.contains(':') {
+                // Keep catch-all patterns in source order for explicit requests.
+                non_bus.push(entry.clone());
+                if lit_len == pattern.len()
+                    || ["fs-", "crypto-", "block-major-", "char-major-", "net-pf-"]
+                        .iter()
+                        .any(|prefix| pattern.starts_with(prefix))
+                {
+                    continue;
+                }
+            }
+            wildcard.push(entry);
         }
     }
 
-    (by_prefix, wildcard)
+    AliasIndex {
+        source: src,
+        by_prefix,
+        wildcard,
+        non_bus,
+    }
 }
 
 impl<B: ModuleBackend> ModuleLoader<B> {
@@ -478,10 +509,7 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             deps_loaded: false,
             deps: Arc::new(DepIndex::default()),
             softdeps: Arc::new(SoftDepIndex::default()),
-            aliases_loaded: false,
-            alias_source: String::new(),
-            aliases_by_prefix: HashMap::new(),
-            wildcard_aliases: Vec::new(),
+            aliases: None,
             seen_modaliases: HashSet::new(),
             builtins_loaded: false,
             raw_builtins: builtins.into_iter().collect(),
@@ -532,25 +560,27 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         );
     }
 
-    fn ensure_aliases_loaded(&mut self) {
-        if self.aliases_loaded {
-            return;
-        }
-        self.aliases_loaded = true;
-        if let Ok(src) = fs::read_to_string(self.modules_dir.join("modules.alias")) {
-            let (by_prefix, wildcard) = parse_alias_ranges(&src);
-            self.alias_source = src;
-            self.aliases_by_prefix = by_prefix;
-            self.wildcard_aliases = wildcard;
-        }
+    fn ensure_aliases_loaded(&mut self) -> &AliasIndex {
+        self.aliases.get_or_insert_with(|| {
+            let src =
+                fs::read_to_string(self.modules_dir.join("modules.alias")).unwrap_or_default();
+            Arc::new(parse_alias_ranges(src))
+        })
     }
 
     pub fn alias_bus_prefixes(&mut self) -> Option<HashSet<String>> {
-        self.ensure_aliases_loaded();
-        if !self.wildcard_aliases.is_empty() {
-            return None;
+        let index = self.ensure_aliases_loaded();
+        let mut buses: HashSet<_> = index.by_prefix.keys().cloned().collect();
+        for (range, _, _) in &index.wildcard {
+            // Common acpi*:... patterns still identify a specific bus.
+            if index.source[range.clone()].starts_with("acpi*:") {
+                buses.insert("acpi".to_owned());
+            } else {
+                // Unknown wildcard prefixes may match any bus.
+                return None;
+            }
         }
-        Some(self.aliases_by_prefix.keys().cloned().collect())
+        Some(buses)
     }
 
     pub fn load_module(&mut self, name: &str, logger: Option<&Logger>) -> io::Result<()> {
@@ -584,11 +614,11 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         if !self.seen_modaliases.insert(modalias.to_string()) {
             return Vec::new();
         }
-        self.ensure_aliases_loaded();
+        let index = self.ensure_aliases_loaded();
 
         let prefix_bucket = modalias
             .split_once(':')
-            .and_then(|(prefix, _)| self.aliases_by_prefix.get(prefix));
+            .and_then(|(prefix, _)| index.by_prefix.get(prefix));
 
         let mut matched: Vec<String> = Vec::new();
         let check_slice = |entries: &[(Range<usize>, usize, Range<usize>)],
@@ -610,11 +640,15 @@ impl<B: ModuleBackend> ModuleLoader<B> {
                 && let Some(sub_key) = modalias.get(..bucket.sub_len)
                 && let Some(sub_entries) = bucket.by_sub.get(sub_key)
             {
-                check_slice(sub_entries, &self.alias_source, &mut matched);
+                check_slice(sub_entries, &index.source, &mut matched);
             }
-            check_slice(&bucket.rest, &self.alias_source, &mut matched);
+            check_slice(&bucket.rest, &index.source, &mut matched);
         }
-        check_slice(&self.wildcard_aliases, &self.alias_source, &mut matched);
+        if modalias.contains(':') {
+            check_slice(&index.wildcard, &index.source, &mut matched);
+        } else {
+            check_slice(&index.non_bus, &index.source, &mut matched);
+        }
         matched
     }
 
@@ -631,7 +665,7 @@ impl<B: ModuleBackend> ModuleLoader<B> {
 }
 
 impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
-    fn ensure_worker_pool(&mut self) -> &mpsc::Sender<(String, String, bool)> {
+    fn ensure_worker_pool(&mut self) -> &mpsc::Sender<LoadTask> {
         if let Some(ref tx) = self.worker_tx {
             return tx;
         }
@@ -645,7 +679,7 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
             blacklist: self.blacklist.clone(),
             module_params: self.module_params.clone(),
         });
-        let (tx, rx) = mpsc::channel::<(String, String, bool)>();
+        let (tx, rx) = mpsc::channel::<LoadTask>();
         let rx = Arc::new(Mutex::new(rx));
         let workers = thread::available_parallelism()
             .map(|n| n.get())
@@ -664,7 +698,7 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
                         let guard = rx_w.lock().unwrap();
                         guard.recv()
                     };
-                    let Ok((mod_name, modalias, debug)) = msg else {
+                    let Ok((mod_name, request, debug)) = msg else {
                         break;
                     };
                     if debug && debug_logger.is_none() {
@@ -684,9 +718,17 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
                         &backend_w,
                         &mut visiting,
                         log_ref,
-                    ) && let Some(l) = log_ref
-                    {
-                        debug_log!(l, "modalias '{modalias}' -> '{mod_name}': {e}");
+                    ) {
+                        match request {
+                            LoadRequest::Forced(errors) => {
+                                let _ = errors.send((mod_name, e));
+                            }
+                            LoadRequest::Background(tag) => {
+                                if let Some(l) = log_ref {
+                                    debug_log!(l, "modalias '{tag}' -> '{mod_name}': {e}");
+                                }
+                            }
+                        }
                     }
                     coord_w.end_task();
                 }
@@ -705,10 +747,7 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
             deps_loaded: true,
             deps: Arc::clone(&self.deps),
             softdeps: Arc::clone(&self.softdeps),
-            aliases_loaded: true,
-            alias_source: self.alias_source.clone(),
-            aliases_by_prefix: self.aliases_by_prefix.clone(),
-            wildcard_aliases: self.wildcard_aliases.clone(),
+            aliases: self.aliases.clone(),
             seen_modaliases: HashSet::new(),
             builtins_loaded: true,
             raw_builtins: Vec::new(),
@@ -718,6 +757,77 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
             coord: Arc::clone(&self.coord),
             worker_tx: None,
             backend: self.backend.clone(),
+        }
+    }
+
+    // A post dependency may itself be requested by another worker. In that
+    // case keep the original sequential traversal, including indirect rules.
+    fn has_post_dependency(&self, name: &str, seen: &mut HashSet<String>) -> bool {
+        let name = normalize_mod_name_cow(name);
+        if !seen.insert(name.to_string()) {
+            return false;
+        }
+        if let Some((pre, post)) = self.softdeps.entries.get(name.as_ref())
+            && (!post.is_empty()
+                || pre
+                    .iter()
+                    .any(|r| self.has_post_dependency(&self.softdeps.source[r.clone()], seen)))
+        {
+            return true;
+        }
+        self.deps
+            .entries
+            .get(name.as_ref())
+            .is_some_and(|(_, deps)| {
+                deps.iter()
+                    .any(|r| self.has_post_dependency(&self.deps.source[r.clone()], seen))
+            })
+    }
+
+    pub fn force_load(&mut self, names: &[String], logger: &Logger) {
+        let warn = |name: &str, e: io::Error| {
+            logger.warn(&format!("force-load module '{name}' failed: {e}"))
+        };
+        let mut seen = HashSet::new();
+        if names.len() > 1 {
+            self.ensure_deps_loaded();
+        }
+        if names.len() < 2
+            || (!self.softdeps.entries.is_empty()
+                && names
+                    .iter()
+                    .any(|name| self.has_post_dependency(name, &mut seen)))
+        {
+            for name in names {
+                if let Err(e) = self.load_module(name, Some(logger)) {
+                    warn(name, e);
+                }
+            }
+            return;
+        }
+        // Each job owns a sender until all of its hard and soft dependencies finish.
+        // Closing the error channel is the barrier before proceeding with boot.
+        let (errors, failures) = mpsc::channel();
+        let tx = self.ensure_worker_pool().clone();
+        for name in names {
+            self.coord.begin_task();
+            if tx
+                .send((
+                    name.clone(),
+                    LoadRequest::Forced(errors.clone()),
+                    logger.is_debug(),
+                ))
+                .is_err()
+            {
+                self.coord.end_task();
+                if let Err(e) = self.load_module(name, Some(logger)) {
+                    warn(name, e);
+                }
+            }
+        }
+        drop(errors);
+        for (name, e) in failures {
+            warn(&name, e);
         }
     }
 
@@ -745,7 +855,10 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
         let modalias_tag = format!("preload:{norm_owned}");
         let tx = self.ensure_worker_pool().clone();
         self.coord.begin_task();
-        if tx.send((norm_owned, modalias_tag, debug)).is_err() {
+        if tx
+            .send((norm_owned, LoadRequest::Background(modalias_tag), debug))
+            .is_err()
+        {
             self.coord.end_task();
         }
     }
@@ -785,7 +898,14 @@ impl<B: ModuleBackend + Clone + Send + Sync + 'static> ModuleLoader<B> {
         let modalias_owned = modalias.to_string();
         for mod_name in pending {
             self.coord.begin_task();
-            if tx.send((mod_name, modalias_owned.clone(), debug)).is_err() {
+            if tx
+                .send((
+                    mod_name,
+                    LoadRequest::Background(modalias_owned.clone()),
+                    debug,
+                ))
+                .is_err()
+            {
                 self.coord.end_task();
             }
         }
@@ -917,15 +1037,17 @@ alias crypto-aes* crypto_drv
         loader.load_module("ext4_fs", None).unwrap();
         assert!(loader.builtins_loaded);
         assert!(!loader.deps_loaded);
-        assert!(!loader.aliases_loaded);
+        assert!(loader.aliases.is_none());
 
         // Prefix-indexed lookup + duplicate suppression on repeated modalias.
         loader.load_by_modalias("pci:v00001AF4d00001001sv00001AF4", None);
-        assert!(loader.aliases_loaded);
+        let index = loader.aliases.as_ref().unwrap();
         assert!(loader.deps_loaded);
-        assert!(loader.aliases_by_prefix.contains_key("pci"));
-        assert!(loader.aliases_by_prefix.contains_key("usb"));
-        assert_eq!(loader.wildcard_aliases.len(), 2);
+        assert!(index.by_prefix.contains_key("pci"));
+        assert!(index.by_prefix.contains_key("usb"));
+        assert_eq!(index.wildcard.len(), 1);
+        assert_eq!(index.non_bus.len(), 1);
+        assert_eq!(loader.alias_bus_prefixes(), None);
 
         loader.load_by_modalias("pci:v00001AF4d00001001sv00001AF4", None);
         // Wildcard prefix lookup (glob in prefix before ':').
@@ -944,6 +1066,55 @@ alias crypto-aes* crypto_drv
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ambiguous_globs_preserve_explicit_alias_order_and_allow_all_buses() {
+        let dir = setup_temp_moddir("catchall");
+        fs::write(
+            dir.join("modules.alias"),
+            "alias fs-ext4 ext4\nalias * fallback\n",
+        )
+        .unwrap();
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            Vec::new(),
+            HashSet::new(),
+            HashMap::new(),
+            KernelBackend,
+        );
+        assert_eq!(loader.alias_bus_prefixes(), None);
+        assert_eq!(loader.match_modalias_names("fs-ext4"), ["ext4", "fallback"]);
+        assert_eq!(loader.match_modalias_names("pci:v1234"), ["fallback"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn coldplug_filters_non_bus_aliases_and_shares_index() {
+        let dir = setup_temp_moddir("coldplug_filters");
+        fs::write(dir.join("modules.alias"),
+            "alias virtio:d* virtio_blk\nalias acpi*:IFX0102:* tpm\nalias fs-ext4 ext4\nalias crypto-aes* aes\nalias aes aes\nalias block-major-9-* md_mod\n").unwrap();
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            Vec::new(),
+            HashSet::new(),
+            HashMap::new(),
+            KernelBackend,
+        );
+        assert_eq!(
+            loader.alias_bus_prefixes(),
+            Some(HashSet::from(["virtio".into(), "acpi".into()]))
+        );
+        assert_eq!(loader.match_modalias_names("fs-ext4"), ["ext4"]);
+        assert_eq!(loader.match_modalias_names("acpi:IFX0102:00"), ["tpm"]);
+        let mut clone = loader.clone_shared();
+        assert!(Arc::ptr_eq(
+            loader.aliases.as_ref().unwrap(),
+            clone.aliases.as_ref().unwrap()
+        ));
+        assert_eq!(clone.match_modalias_names("fs-ext4"), ["ext4"]);
+        assert_eq!(clone.match_modalias_names("block-major-9-0"), ["md_mod"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1004,7 +1175,48 @@ alias crypto-aes* crypto_drv
 
     #[test]
     fn loads_independent_modaliases_concurrently_while_respecting_shared_deps() {
-        let dir = setup_temp_moddir("parallel_modalias");
+        check_parallel_module_load(false);
+    }
+
+    #[test]
+    fn force_load_preserves_indirect_softdep_order() {
+        let dir = setup_temp_moddir("forced_post");
+        fs::write(
+            dir.join("modules.dep"),
+            "top.ko: base.ko\nbase.ko:\nafter.ko:\n",
+        )
+        .unwrap();
+        fs::write(dir.join("modules.softdep"), "softdep base post: after\n").unwrap();
+        let backend = ConcurrentMockBackend {
+            barrier: Arc::new(std::sync::Barrier::new(1)),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            Vec::<String>::new(),
+            HashSet::new(),
+            HashMap::new(),
+            backend.clone(),
+        );
+        loader.force_load(&["top".into(), "after".into()], &Logger::new(false));
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            ["base.ko", "after.ko", "top.ko"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_load_waits_for_independent_modules_and_shared_dependencies() {
+        check_parallel_module_load(true);
+    }
+
+    fn check_parallel_module_load(forced: bool) {
+        let dir = setup_temp_moddir(if forced {
+            "parallel_force"
+        } else {
+            "parallel_modalias"
+        });
         fs::write(
             dir.join("modules.dep"),
             "\
@@ -1035,9 +1247,13 @@ alias pci:v00002222* mod_b
             backend.clone(),
         );
 
-        loader.load_by_modalias_async("pci:v00001111d00000001", None);
-        loader.load_by_modalias_async("pci:v00002222d00000002", None);
-        loader.wait_idle();
+        if forced {
+            loader.force_load(&["mod_a".into(), "mod_b".into()], &Logger::new(false));
+        } else {
+            loader.load_by_modalias_async("pci:v00001111d00000001", None);
+            loader.load_by_modalias_async("pci:v00002222d00000002", None);
+            loader.wait_idle();
+        }
 
         let calls = backend.calls.lock().unwrap();
         assert_eq!(

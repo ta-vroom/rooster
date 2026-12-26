@@ -153,10 +153,20 @@ pub(crate) fn read_init_config() -> InitConfig {
         .unwrap_or_default()
 }
 
+fn block_devices() -> Vec<String> {
+    stdfs::read_dir("/sys/class/block")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 fn scan_existing_block_devices(
     spec: &RootSpec,
     probe_opts: ProbeOpts,
-    mut storage_cache: Option<&mut StorageScanCache>,
+    cache: &mut StorageScanCache,
+    part_cache: &mut PartitionCache,
     logger: &Logger,
 ) -> Option<DeviceProbe> {
     if let RootSpec::Path(p) = spec {
@@ -172,35 +182,40 @@ fn scan_existing_block_devices(
                     .filter(|s| !s.contains('/'))
                     .map(ToString::to_string)
             });
-        if let Some(name) = candidate
-            && let Some(probe) = probe_block_device_for_spec(&name, spec, probe_opts, None, None)
-        {
-            if let Some(ref mut cache) = storage_cache {
-                cache.record_probe(&name, probe.fs.as_ref(), probe_opts);
-            }
-            if matches_root_spec(&probe, spec) {
-                return Some(probe);
-            }
-        }
+        // Only the canonical basename can match a path. Retry missing nodes on
+        // events and fallback scans instead of statting every unrelated disk.
+        let name = candidate?;
+        let probe = probe_block_device_for_spec(&name, spec, probe_opts, None, None, |_| {})?;
+        return matches_root_spec(&probe, spec).then_some(probe);
     }
 
-    let entries = stdfs::read_dir("/sys/class/block").ok()?;
+    let names = cache.devices.take().unwrap_or_else(block_devices);
     let block_dir = Path::new("/sys/class/block");
     let mut parts = Vec::new();
     let mut disks = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if block_dir.join(&name).join("partition").exists() {
+    for name in &names {
+        if cache.recent_miss(name) {
+            continue;
+        }
+        if block_dir.join(name).join("partition").exists() {
             parts.push(name);
-        } else {
+        } else if !matches!(
+            spec,
+            RootSpec::PartUuid(_)
+                | RootSpec::PartLabel(_)
+                | RootSpec::GptAuto
+                | RootSpec::GptAutoVar
+                | RootSpec::GptAutoEsp
+        ) {
             disks.push(name);
         }
     }
 
-    let mut part_cache = PartitionCache::default();
     for name in parts.into_iter().chain(disks) {
         if let Some(probe) =
-            probe_block_device_for_spec(&name, spec, probe_opts, None, Some(&mut part_cache))
+            probe_block_device_for_spec(name, spec, probe_opts, None, Some(part_cache), |fs| {
+                cache.record_miss(name, fs, probe_opts)
+            })
         {
             debug_log!(
                 logger,
@@ -209,19 +224,22 @@ fn scan_existing_block_devices(
                 probe.fs.as_ref().map(|f| f.fs_type),
                 probe.part_uuid
             );
-            if let Some(ref mut cache) = storage_cache {
-                cache.record_probe(&name, probe.fs.as_ref(), probe_opts);
-            }
             if matches_root_spec(&probe, spec) {
                 return Some(probe);
             }
         }
     }
+    cache.devices = Some(names);
     None
 }
 
+// One cache per discovery target. A UUID miss for one target must never hide
+// a device from a later mount, resume, or unlock operation.
 #[derive(Default)]
 struct StorageScanCache {
+    devices: Option<Vec<String>>,
+    last_full_scan: Option<Instant>,
+    misses: std::collections::HashMap<String, Instant>,
     #[cfg(feature = "mdraid")]
     non_md: std::collections::HashSet<String>,
     #[cfg(feature = "mdraid")]
@@ -233,42 +251,54 @@ struct StorageScanCache {
 }
 
 impl StorageScanCache {
+    // Retry missing nodes promptly, but avoid forcing a full MD/LVM search
+    // and re-reading partition tables on every short poll timeout.
+    fn begin_fallback(&mut self) -> bool {
+        self.devices = None;
+        if self
+            .last_full_scan
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(200))
+        {
+            return false;
+        }
+        self.last_full_scan = Some(Instant::now());
+        true
+    }
+
+    fn recent_miss(&self, dev: &str) -> bool {
+        self.misses
+            .get(dev)
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(200))
+    }
+
     fn invalidate(&mut self, dev: &str) {
+        self.last_full_scan = None;
+        self.devices = None;
+        self.misses.remove(dev);
         #[cfg(feature = "mdraid")]
         self.non_md.remove(dev);
         #[cfg(feature = "lvm")]
         self.non_lvm.remove(dev);
-        #[cfg(not(any(feature = "mdraid", feature = "lvm")))]
-        let _ = dev;
     }
 
-    fn record_probe(
-        &mut self,
-        dev: &str,
-        fs: Option<&crate::blkid::FsInfo>,
-        probe_opts: ProbeOpts,
-    ) {
-        let fs_type = fs.map(|f| f.fs_type);
+    fn record_miss(&mut self, dev: &str, fs: &crate::blkid::FsInfo, opts: ProbeOpts) {
+        // Only positive filesystem identification is cacheable. Missing nodes,
+        // short reads and unrecognized devices must remain eligible for retries.
+        self.misses.insert(dev.to_owned(), Instant::now());
         #[cfg(feature = "lvm")]
-        {
-            if fs_type == Some("LVM2_member") {
-                self.saw_lvm_member = true;
-            } else {
-                self.non_lvm.insert(dev.to_string());
-            }
+        if fs.fs_type == "LVM2_member" {
+            self.saw_lvm_member = true;
+        } else {
+            self.non_lvm.insert(dev.to_owned());
         }
         #[cfg(feature = "mdraid")]
-        {
-            if fs_type == Some("linux_raid_member") {
-                self.saw_md_member = true;
-            } else if fs_type.is_some() || probe_opts.check_md_tail {
-                self.non_md.insert(dev.to_string());
-            }
+        if fs.fs_type == "linux_raid_member" {
+            self.saw_md_member = true;
+        } else if opts.check_md_tail {
+            // An inner filesystem alone cannot rule out a tail superblock.
+            self.non_md.insert(dev.to_owned());
         }
-        #[cfg(not(feature = "mdraid"))]
-        let _ = probe_opts;
-        #[cfg(not(any(feature = "mdraid", feature = "lvm")))]
-        let _ = (dev, fs_type);
+        let _ = (fs, opts);
     }
 }
 
@@ -299,8 +329,15 @@ fn assemble_storage(
                 || matches!(spec, Some(RootSpec::Path(p)) if p.starts_with("/dev/md"));
             if params.md_enabled
                 && should_md
-                && mdraid::assemble_mdraid(params, loader, &mut cache.non_md, logger) > 0
+                && mdraid::assemble_mdraid(
+                    params,
+                    loader,
+                    cache.devices.get_or_insert_with(block_devices),
+                    &mut cache.non_md,
+                    logger,
+                ) > 0
             {
+                cache.devices = None;
                 changed = true;
             }
         }
@@ -318,8 +355,15 @@ fn assemble_storage(
                 );
             if params.lvm_enabled
                 && should_lvm
-                && lvm::assemble_lvm(params, loader, &mut cache.non_lvm, logger) > 0
+                && lvm::assemble_lvm(
+                    params,
+                    loader,
+                    cache.devices.get_or_insert_with(block_devices),
+                    &mut cache.non_lvm,
+                    logger,
+                ) > 0
             {
+                cache.devices = None;
                 changed = true;
             }
         }
@@ -341,26 +385,30 @@ fn handle_uevent_for_spec(
         loader.load_by_modalias_async(modalias, Some(logger));
     }
     if ev.subsystem == "block"
-        && (ev.action == "add" || ev.action == "change")
+        && matches!(ev.action.as_str(), "add" | "change" | "remove")
         && let Some(ref devname) = ev.devname
     {
         let short = devname.rsplit('/').next().unwrap_or(devname);
-        if ev.action == "change" {
-            storage_cache.invalidate(short);
-            part_cache.invalidate(short);
+        storage_cache.invalidate(short);
+        part_cache.invalidate(short);
+        if ev.action == "remove" {
+            return (None, false);
         }
         let hint = UeventHint {
             major_minor: ev.major.zip(ev.minor),
             partn: ev.partn,
             part_label: ev.partname.as_deref(),
         };
-        if let Some(probe) =
-            probe_block_device_for_spec(short, spec, probe_opts, Some(&hint), Some(part_cache))
+        if let Some(probe) = probe_block_device_for_spec(
+            short,
+            spec,
+            probe_opts,
+            Some(&hint),
+            Some(part_cache),
+            |fs| storage_cache.record_miss(short, fs, probe_opts),
+        ) && matches_root_spec(&probe, spec)
         {
-            storage_cache.record_probe(short, probe.fs.as_ref(), probe_opts);
-            if matches_root_spec(&probe, spec) {
-                return (Some(probe), true);
-            }
+            return (Some(probe), true);
         }
         return (None, true);
     }
@@ -379,9 +427,14 @@ fn discover_block_device(
     logger: &Logger,
 ) -> Option<DeviceProbe> {
     let mut storage_cache = StorageScanCache::default();
-    if let Some(found) =
-        scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
-    {
+    let mut part_cache = PartitionCache::default();
+    if let Some(found) = scan_existing_block_devices(
+        spec,
+        probe_opts,
+        &mut storage_cache,
+        &mut part_cache,
+        logger,
+    ) {
         return Some(found);
     }
     // Start netlink + background coldplug before storage assembly so uevents queue up immediately.
@@ -394,38 +447,31 @@ fn discover_block_device(
         loader,
         &mut storage_cache,
         logger,
-    ) && let Some(found) =
-        scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
-    {
+    ) && let Some(found) = scan_existing_block_devices(
+        spec,
+        probe_opts,
+        &mut storage_cache,
+        &mut part_cache,
+        logger,
+    ) {
         return Some(found);
     }
 
-    let mut part_cache = PartitionCache::default();
     let deadline = Instant::now() + timeout;
     let mut fallback_ms = 10u64;
+    let mut next_scan = Instant::now() + Duration::from_millis(fallback_ms);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let poll_ms = remaining.as_millis().min(fallback_ms as u128) as i32;
-        match listener.poll_event(poll_ms) {
-            Ok(Some(ev)) => {
-                let (found, mut saw_block) = handle_uevent_for_spec(
-                    &ev,
-                    spec,
-                    probe_opts,
-                    loader,
-                    &mut storage_cache,
-                    &mut part_cache,
-                    logger,
-                );
-                if let Some(probe) = found {
-                    return Some(probe);
-                }
-                while let Ok(Some(queued)) = listener.poll_event(0) {
-                    let (q_found, q_block) = handle_uevent_for_spec(
-                        &queued,
+        let wait = remaining.min(next_scan.saturating_duration_since(Instant::now()));
+        if !wait.is_zero() {
+            let poll_ms = wait.as_nanos().div_ceil(1_000_000) as i32;
+            match listener.poll_event(poll_ms) {
+                Ok(Some(ev)) => {
+                    let (found, mut saw_block) = handle_uevent_for_spec(
+                        &ev,
                         spec,
                         probe_opts,
                         loader,
@@ -433,57 +479,101 @@ fn discover_block_device(
                         &mut part_cache,
                         logger,
                     );
-                    if let Some(probe) = q_found {
+                    if let Some(probe) = found {
                         return Some(probe);
                     }
-                    saw_block |= q_block;
-                }
-                if saw_block {
-                    fallback_ms = 10;
-                    if assemble_storage(
-                        params,
-                        config,
-                        Some(spec),
-                        false,
-                        loader,
-                        &mut storage_cache,
-                        logger,
-                    ) && let Some(found) = scan_existing_block_devices(
-                        spec,
-                        probe_opts,
-                        Some(&mut storage_cache),
-                        logger,
-                    ) {
-                        return Some(found);
+                    // Bound coldplug batches even when the socket never becomes idle.
+                    for _ in 1..32 {
+                        if Instant::now() >= next_scan.min(deadline) {
+                            break;
+                        }
+                        let Ok(Some(queued)) = listener.poll_event(0) else {
+                            break;
+                        };
+                        let (q_found, q_block) = handle_uevent_for_spec(
+                            &queued,
+                            spec,
+                            probe_opts,
+                            loader,
+                            &mut storage_cache,
+                            &mut part_cache,
+                            logger,
+                        );
+                        if let Some(probe) = q_found {
+                            return Some(probe);
+                        }
+                        saw_block |= q_block;
+                    }
+                    if saw_block {
+                        fallback_ms = 10;
+                        next_scan =
+                            next_scan.min(Instant::now() + Duration::from_millis(fallback_ms));
+                        if assemble_storage(
+                            params,
+                            config,
+                            Some(spec),
+                            false,
+                            loader,
+                            &mut storage_cache,
+                            logger,
+                        ) && let Some(found) = scan_existing_block_devices(
+                            spec,
+                            probe_opts,
+                            &mut storage_cache,
+                            &mut part_cache,
+                            logger,
+                        ) {
+                            return Some(found);
+                        }
                     }
                 }
-            }
-            Ok(None) => {
-                // Periodic fallback scan in case a device node appeared slightly after uevent,
-                // or storage is assembled over unconfigured LVM/MD devices in universal builds.
-                let _ = assemble_storage(
-                    params,
-                    config,
-                    Some(spec),
-                    true,
-                    loader,
-                    &mut storage_cache,
-                    logger,
-                );
-                if let Some(found) =
-                    scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
-                {
-                    return Some(found);
+                Ok(None) => {}
+                Err(e) => {
+                    logger.warn(&format!("uevent poll error: {e}"));
+                    thread::sleep(wait.min(Duration::from_millis(50)));
                 }
-                fallback_ms = (fallback_ms * 2).min(200);
             }
-            Err(e) => {
-                logger.warn(&format!("uevent poll error: {e}"));
-                thread::sleep(Duration::from_millis(50));
-            }
+            continue;
         }
+        let force = storage_cache.begin_fallback();
+        if force {
+            part_cache = PartitionCache::default();
+        }
+        debug_log!(logger, "storage fallback full={force}");
+        // The target may now be present, even if the uevent was lost.
+        if let Some(found) = scan_existing_block_devices(
+            spec,
+            probe_opts,
+            &mut storage_cache,
+            &mut part_cache,
+            logger,
+        ) {
+            return Some(found);
+        }
+        if assemble_storage(
+            params,
+            config,
+            Some(spec),
+            force,
+            loader,
+            &mut storage_cache,
+            logger,
+        ) && let Some(found) = scan_existing_block_devices(
+            spec,
+            probe_opts,
+            &mut storage_cache,
+            &mut part_cache,
+            logger,
+        ) {
+            return Some(found);
+        }
+        fallback_ms = (fallback_ms * 2).min(200);
+        next_scan = Instant::now() + Duration::from_millis(fallback_ms);
     }
 
+    // Final check must also recover from dropped notifications.
+    storage_cache = StorageScanCache::default();
+    part_cache = PartitionCache::default();
     let _ = assemble_storage(
         params,
         config,
@@ -493,7 +583,13 @@ fn discover_block_device(
         &mut storage_cache,
         logger,
     );
-    scan_existing_block_devices(spec, probe_opts, Some(&mut storage_cache), logger)
+    scan_existing_block_devices(
+        spec,
+        probe_opts,
+        &mut storage_cache,
+        &mut part_cache,
+        logger,
+    )
 }
 
 fn parse_mount_options(
@@ -2819,21 +2915,23 @@ fn run() -> io::Result<()> {
         KernelBackend,
     );
 
+    let listener = UeventListener::new_lazy();
     if !config.modules_force_load.is_empty() {
         let t_force = logger.timer_start();
-        for m in &config.modules_force_load {
-            if let Err(e) = loader.load_module(m, Some(&logger)) {
-                logger.warn(&format!("force-load module '{m}' failed: {e}"));
-            }
+        // Queue coldplug events while forced drivers initialize when the root
+        // path is absent. Leave the listener lazy for already-present roots.
+        if let Some(RootSpec::Path(path)) = &params.root
+            && !Path::new(path).exists()
+        {
+            let _ = listener.ensure_started_with_buses(loader.alias_bus_prefixes());
         }
+        loader.force_load(&config.modules_force_load, &logger);
         logger.log_timing("init.force_load_modules", t_force);
     }
 
     if let Some(ref fstype) = params.rootfstype {
         loader.preload_module_async(fstype, Some(&logger));
     }
-
-    let listener = UeventListener::new_lazy();
 
     #[cfg(feature = "ssh")]
     if params.ssh_enabled.unwrap_or(config.ssh.enable) {
@@ -3343,6 +3441,55 @@ mod tests {
     use rooster_common::features::parse_init_features_from_binary;
 
     #[test]
+    fn fallback_throttles_full_scans_until_events_or_expiry() {
+        let mut cache = StorageScanCache::default();
+        assert!(cache.begin_fallback());
+        assert!(!cache.begin_fallback());
+        cache.invalidate("vda");
+        assert!(cache.begin_fallback());
+        cache.last_full_scan = Some(Instant::now() - Duration::from_secs(1));
+        assert!(cache.begin_fallback());
+    }
+
+    #[test]
+    fn storage_misses_expire_and_events_invalidate_device_inventory() {
+        let mut cache = StorageScanCache {
+            devices: Some(vec!["vda".into()]),
+            ..Default::default()
+        };
+        let fs = crate::blkid::FsInfo {
+            fs_type: "ext4",
+            uuid: None,
+            label: None,
+        };
+        cache.record_miss(
+            "vda",
+            &fs,
+            ProbeOpts {
+                check_md_tail: false,
+                check_swap: false,
+            },
+        );
+        assert!(cache.recent_miss("vda"));
+        #[cfg(feature = "mdraid")]
+        assert!(!cache.non_md.contains("vda"));
+        #[cfg(feature = "lvm")]
+        assert!(cache.non_lvm.contains("vda"));
+        cache
+            .misses
+            .insert("vda".into(), Instant::now() - Duration::from_secs(1));
+        assert!(!cache.recent_miss("vda"));
+        cache.record_miss("vda", &fs, ProbeOpts::all());
+        cache.invalidate("vda");
+        assert!(!cache.recent_miss("vda"));
+        assert!(cache.devices.is_none());
+        #[cfg(feature = "mdraid")]
+        assert!(!cache.non_md.contains("vda"));
+        #[cfg(feature = "lvm")]
+        assert!(!cache.non_lvm.contains("vda"));
+    }
+
+    #[test]
     fn embedded_features_marker_parses_and_matches() {
         let parsed = parse_init_features_from_binary(&INIT_FEATURES_MARKER).unwrap();
         let expected: Vec<String> = if compiled_features_str().is_empty() {
@@ -3804,5 +3951,19 @@ mod tests {
             preferred_mount_dev_path(&RootSpec::Label("var".to_string()), &probe),
             Path::new("/dev/dm-0")
         );
+    }
+
+    #[test]
+    fn absent_device_should_wait_for_coldplug() {
+        let dev = "/dev/rooster_review_absent";
+        assert!(!Path::new(dev).exists());
+        let result = scan_existing_block_devices(
+            &RootSpec::Path(dev.into()),
+            ProbeOpts::all(),
+            &mut StorageScanCache::default(),
+            &mut PartitionCache::default(),
+            &Logger::new(false),
+        );
+        assert!(result.is_none(), "premature match: {result:?}");
     }
 }
