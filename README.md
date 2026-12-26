@@ -221,6 +221,30 @@ for t in tests/qemu-*.sh; do "./$t"; done
 
 GitHub Actions CI is configured in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) with three jobs: `lint-and-test`, `musl-build`, and `qemu-boot`.
 
+### Testing shared archive storage
+
+With the release binaries built, Python 3.11+, Zstd and two distinct module
+trees indexed by `depmod`, run the offline experiment from the repository root.
+
+```sh
+cargo build --locked -p rooster-gen --example compare-layers
+python3 tests/bench-layers.py --output target/layer-storage.json \
+    "/lib/modules/$FIRST_VERSION" "/lib/modules/$SECOND_VERSION"
+```
+
+Set `FIRST_VERSION` and `SECOND_VERSION` to installed kernel releases before running. The report
+counts compressed archive bytes for normal and fallback entries, excluding
+kernels, manifests and filesystem allocation. The same small synthetic firmware
+file is included in each build. The composable comparison splits all standalone
+images by their common entries in memory. The layered comparison uses Rooster's
+normal build flags and stores identical compressed layers once by SHA-256.
+
+The Python harness models local manifests, reuse, ordered inspection and
+rollback cleanup inside a private temporary directory. It verifies file modes,
+types and content against standalone builds. It never modifies installed boot
+files. These operations are experimental and only exposed through the test.
+The benchmark workflow uploads the `layer-storage` report.
+
 ### Performance checks
 
 Build the release generator and static musl init as above. On a Linux host

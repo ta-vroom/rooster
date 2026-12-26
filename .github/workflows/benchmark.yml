@@ -43,6 +43,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  layer-storage:
+    name: Compare multi-kernel initramfs storage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare two indexed module trees
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends linux-image-virtual linux-image-azure kmod zstd musl-tools
+      - name: Test shared layers and rollback cleanup
+        run: |
+          cargo build --locked --release -p rooster-gen
+          cargo build --locked --release -p rooster-init --target x86_64-unknown-linux-musl
+          cargo build --locked -p rooster-gen --example compare-layers
+          generic=$(ls -d /lib/modules/*-generic | sort -V | tail -1)
+          azure=$(ls -d /lib/modules/*-azure | sort -V | tail -1)
+          for tree in "$generic" "$azure"; do
+            sudo depmod "${tree##*/}"
+          done
+          python3 tests/bench-layers.py --output layer-storage.json "$generic" "$azure"
+          jq -r '"Archive bytes for two kernels including fallback", "Monolithic \(.monolithic), layered \(.layered), composable \(.composable)"' layer-storage.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: layer-storage
+          path: layer-storage.json
+          if-no-files-found: error
+
   benchmark:
     name: Benchmark Size & Boot Speed vs Booster
     runs-on: ubuntu-latest
