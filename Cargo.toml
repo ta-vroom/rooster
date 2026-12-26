@@ -23,7 +23,7 @@ pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 sha2 = "0.11.3"
 hmac = "0.13.0"
 aes = "0.9.4"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 blake2 = { version = "0.11.0", default-features = false }
 p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "arithmetic"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "arithmetic"] }
