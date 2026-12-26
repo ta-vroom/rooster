@@ -28,7 +28,19 @@ Build a compressed initramfs image.
 
 - **`-o`**, **`--output`** *PATH*
 
-  Output initramfs image path (required).
+  Output initramfs image path (required). Rooster stages each image in the destination directory and renames it into place after finishing compression. A failed build leaves an existing image intact. Use a regular file as the destination.
+
+- **`--fallback-output`** *PATH*
+
+  Write a supplemental archive containing the additional modules and firmware for universal boot and any changed module indexes. Load it last, only for fallback. Requires host-specific selection, including in the TOML configuration.
+
+- **`--common-output`** *PATH*
+
+  Move */init*, configuration, bundled tools, hooks and bundled credentials to a shared archive. Load it first. Kernel module indexes, modules and **--extra-file** payloads stay in **--output**.
+
+- **`--firmware-output`** *PATH*
+
+  Move normal boot firmware to a shared archive. Select firmware with **--bundle-firmware**, **--add-firmware** or TOML. With no selected firmware the archive is empty. Fallback-only firmware stays in **--fallback-output**.
 
 - **`--kernel`** *VERSION*
 
@@ -185,6 +197,30 @@ Unpack an initramfs image into a directory.
 - **`-v`**, **`--verbose`**
 
   Print each extracted entry path.
+
+## LAYERED IMAGES
+
+Each output is a complete CPIO archive using the selected compression. Inspect each file separately. Use distinct output paths. Omit any optional output to keep its normal boot contents in **--output**.
+
+```sh
+rooster build --kernel "$KVER" -o "modules-$KVER.img" \
+  --common-output common.img --bundle-firmware \
+  --firmware-output firmware.img --fallback-output "fallback-$KVER.img"
+```
+
+For a Boot Loader Specification Type 1 entry, list the archives in this order, substituting the installed kernel version for VERSION. Use the last line only in the fallback entry.
+
+```text
+linux /vmlinuz-VERSION
+initrd /common.img
+initrd /modules-VERSION.img
+initrd /firmware.img
+initrd /fallback-VERSION.img
+```
+
+Build normal and fallback together for each kernel. The fallback depends on the corresponding normal files. It cannot recover from missing or damaged normal files. Use new versioned paths for updates and switch boot entries after the complete set is ready. Publication is atomic per file only.
+
+Reuse the common or firmware path across kernels when the generated archive is byte-identical. If the bytes differ, including after a compression change, the build fails to protect existing entries. Choose a new path for the changed archive. Protect shared images like the original initramfs, since they can include SSH host keys and other sensitive files.
 
 ## ROOSTER-INIT FEATURES
 

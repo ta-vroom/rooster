@@ -4,7 +4,7 @@ mod host;
 mod modules;
 
 use crate::builder::{
-    BuildOptions, ExtractOptions, build_image, extract_image, inspect_image, read_image_file,
+    BuildOptions, ExtractOptions, build_images, extract_image, inspect_image, read_image_file,
 };
 use clap::{Parser, Subcommand};
 use rooster_common::config::{Compression, EmergencyShellConfig, GeneratorConfig};
@@ -31,6 +31,8 @@ enum Commands {
         /// Output image path
         #[arg(short, long)]
         output: PathBuf,
+        #[command(flatten)]
+        layers: builder::Layers,
         /// Target kernel version (defaults to running kernel)
         #[arg(long)]
         kernel: Option<String>,
@@ -182,6 +184,7 @@ fn main() {
     match cli.command {
         Commands::Build {
             output,
+            layers,
             kernel,
             modules_dir,
             init_bin,
@@ -333,18 +336,20 @@ fn main() {
                 config: gen_cfg,
             };
 
-            match build_image(&opts) {
-                Ok(stats) => {
-                    println!(
-                        "built {} (compression={}, modules={}, firmware={}, entries={}, cpio={} B, output={} B)",
-                        stats.output.display(),
-                        stats.compression,
-                        stats.module_count,
-                        stats.firmware_count,
-                        stats.entry_count,
-                        stats.cpio_bytes,
-                        stats.output_bytes
-                    );
+            match build_images(&opts, &layers) {
+                Ok(images) => {
+                    for stats in images {
+                        println!(
+                            "built {} (compression={}, modules={}, firmware={}, entries={}, cpio={} B, output={} B)",
+                            stats.output.display(),
+                            stats.compression,
+                            stats.module_count,
+                            stats.firmware_count,
+                            stats.entry_count,
+                            stats.cpio_bytes,
+                            stats.output_bytes
+                        );
+                    }
                 }
                 Err(e) => {
                     eprintln!("error: build failed: {e}");

@@ -1,3 +1,4 @@
+mod layers;
 use crate::firmware::{default_firmware_dirs, extract_modinfo_firmware, resolve_firmware_files};
 use crate::host::{detect_host_info, detect_kernel_version};
 use crate::modules::{
@@ -5,6 +6,8 @@ use crate::modules::{
 };
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+pub use layers::Layers;
+use layers::Output;
 use rooster_common::cmdline::is_external_ssh_authorized_keys_spec;
 use rooster_common::config::{
     Compression, GeneratorConfig, HookActionSpec, InitConfig, InitHook, PreSwitchRootHookSpec,
@@ -787,7 +790,13 @@ fn bundle_hook_executable<W: Write>(
     Ok((format!("/{archive_path}"), entries_added))
 }
 
-pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
+#[cfg(test)]
+fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
+    Ok(build_images(opts, &Layers::default())?.remove(0))
+}
+
+pub fn build_images(opts: &BuildOptions, layers: &Layers) -> io::Result<Vec<BuildStats>> {
+    layers.validate(opts)?;
     let modules_dir = match &opts.modules_dir {
         Some(dir) => dir.clone(),
         None => {
@@ -866,23 +875,20 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
             configured_modules.push(m.to_string());
         }
     }
-    let selection = select_modules(
-        &modules_dir,
-        opts.config.universal,
-        network_enabled,
-        verity_enabled,
-        lvm_enabled,
-        mdraid_enabled,
-        &configured_modules,
-        &opts.config.modules_force_load,
-        &host,
-    )?;
-
-    if let Some(parent) = opts.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    let select = |universal| {
+        select_modules(
+            &modules_dir,
+            universal,
+            network_enabled,
+            verity_enabled,
+            lvm_enabled,
+            mdraid_enabled,
+            &configured_modules,
+            &opts.config.modules_force_load,
+            &host,
+        )
+    };
+    let selection = select(opts.config.universal)?;
 
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -893,18 +899,15 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         1
     };
 
-    let out_file = File::create(&opts.output)?;
-    let sink = CompressedSink::new(
-        out_file,
-        opts.config.compression,
-        opts.config.compression_level,
+    let mut entry_count = 0usize;
+    let mut outputs = Vec::new();
+    let (mut output, mut writer) = Output::start(
+        opts,
+        layers.common_output.as_ref().unwrap_or(&opts.output),
+        layers.common_output.is_some(),
         zstd_workers,
     )?;
-
-    let mut entry_count = 0usize;
-    let mut firmware_count = 0usize;
-    let write_res: io::Result<usize> = (|| {
-        let mut writer = CpioWriter::new(sink);
+    {
         let mut created_dirs = HashSet::new();
         let mut added_files = HashSet::new();
 
@@ -1179,132 +1182,157 @@ pub fn build_image(opts: &BuildOptions) -> io::Result<BuildStats> {
         )?;
         entry_count += 1;
 
-        add_file_dedup(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            "usr/lib/modules/modules.dep",
-            0o644,
-            selection.modules_dep.as_bytes(),
-        )?;
-        add_file_dedup(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            "usr/lib/modules/modules.alias",
-            0o644,
-            selection.modules_alias.as_bytes(),
-        )?;
-        add_file_dedup(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            "usr/lib/modules/modules.softdep",
-            0o644,
-            selection.modules_softdep.as_bytes(),
-        )?;
-        let builtins_txt = if selection.builtin_modules.is_empty() {
-            String::new()
-        } else {
-            selection.builtin_modules.join("\n") + "\n"
-        };
-        add_file_dedup(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            "usr/lib/modules/modules.builtin",
-            0o644,
-            builtins_txt.as_bytes(),
-        )?;
-        entry_count += 4;
+        if layers.common_output.is_some() {
+            outputs.push(output.finish(writer, entry_count)?);
+            (output, writer) = Output::start(opts, &opts.output, false, zstd_workers)?;
+            entry_count = 0;
+            created_dirs.clear();
+        }
 
-        let modinfo_fw_requests = write_modules_parallel(
-            &mut writer,
-            &mut created_dirs,
-            &mut added_files,
-            &modules_dir,
-            &selection.modules,
-            opts.config.bundle_firmware,
-            &mut entry_count,
-        )?;
-
-        if opts.config.bundle_firmware || !opts.config.firmware.is_empty() {
-            let fw_dirs = match &opts.firmware_dir {
-                Some(d) => vec![d.clone()],
-                None => default_firmware_dirs(),
-            };
-            let fw_requests = if opts.config.bundle_firmware {
-                modinfo_fw_requests.as_slice()
-            } else {
-                &[]
-            };
-            let fw_files = resolve_firmware_files(fw_requests, &opts.config.firmware, &fw_dirs)?;
-            if !fw_files.is_empty() {
-                add_dir_once(&mut writer, &mut created_dirs, "lib", 0o755)?;
-                add_dir_once(&mut writer, &mut created_dirs, "lib/firmware", 0o755)?;
-                entry_count += 2;
-            }
-            for (rel_path, data) in fw_files {
-                let dst = format!("lib/firmware/{rel_path}");
-                if add_file_dedup(
+        let mut fallback = None;
+        loop {
+            let is_fallback = fallback.is_some();
+            let current = fallback.as_ref().unwrap_or(&selection);
+            for (name, data, original) in [
+                ("modules.dep", &current.modules_dep, &selection.modules_dep),
+                (
+                    "modules.alias",
+                    &current.modules_alias,
+                    &selection.modules_alias,
+                ),
+                (
+                    "modules.softdep",
+                    &current.modules_softdep,
+                    &selection.modules_softdep,
+                ),
+            ] {
+                if is_fallback && data == original {
+                    continue;
+                }
+                let path = format!("usr/lib/modules/{name}");
+                // Later CPIO archives replace the complete index, including
+                // dependencies on drivers supplied by the normal archive.
+                if is_fallback {
+                    added_files.remove(&path);
+                }
+                add_file_dedup(
                     &mut writer,
                     &mut created_dirs,
                     &mut added_files,
-                    &dst,
+                    &path,
                     0o644,
-                    &data,
-                )? {
-                    entry_count += 1;
-                    firmware_count += 1;
-                }
+                    data.as_bytes(),
+                )?;
+                entry_count += 1;
             }
-        }
+            if !is_fallback {
+                let mut builtins = selection.builtin_modules.join("\n");
+                if !builtins.is_empty() {
+                    builtins.push('\n');
+                }
+                add_file_dedup(
+                    &mut writer,
+                    &mut created_dirs,
+                    &mut added_files,
+                    "usr/lib/modules/modules.builtin",
+                    0o644,
+                    builtins.as_bytes(),
+                )?;
+                entry_count += 1;
+            }
 
-        for extra in &opts.config.extra_files {
-            let (host_path, archive_path) = if let Some((src, dst)) = extra.split_once(':') {
-                (Path::new(src), dst.trim_start_matches('/'))
-            } else {
-                (Path::new(extra), extra.trim_start_matches('/'))
-            };
-            let meta = fs::metadata(host_path)?;
-            let mode = meta.permissions().mode() & 0o7777;
-            let data = fs::read(host_path)?;
-            if add_file_dedup(
+            let mut written = 0;
+            let requests = write_modules_parallel(
                 &mut writer,
                 &mut created_dirs,
                 &mut added_files,
-                archive_path,
-                mode,
-                &data,
-            )? {
-                entry_count += 1;
+                &modules_dir,
+                &current.modules,
+                opts.config.bundle_firmware,
+                &mut written,
+            )?;
+            entry_count += written;
+            output.stats.module_count = written;
+
+            let mut firmware = if !is_fallback && let Some(path) = &layers.firmware_output {
+                Some(Output::start(opts, path, true, 0)?)
+            } else {
+                None
+            };
+            if opts.config.bundle_firmware || !opts.config.firmware.is_empty() {
+                let fw_dirs = match &opts.firmware_dir {
+                    Some(d) => vec![d.clone()],
+                    None => default_firmware_dirs(),
+                };
+                let mut files = resolve_firmware_files(&requests, &opts.config.firmware, &fw_dirs)?;
+                files.retain(|(rel, _)| !added_files.contains(&format!("lib/firmware/{rel}")));
+                let mut fw_dirs = HashSet::new();
+                let (sink, dirs) = if let Some((_, fw)) = &mut firmware {
+                    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                    (fw, &mut fw_dirs)
+                } else {
+                    (&mut writer, &mut created_dirs)
+                };
+                for (rel, data) in &files {
+                    let dst = format!("lib/firmware/{rel}");
+                    add_file_dedup(sink, dirs, &mut added_files, &dst, 0o644, data)?;
+                }
+                if let Some((fw, _)) = &mut firmware {
+                    fw.stats.firmware_count = files.len();
+                } else {
+                    output.stats.firmware_count = files.len();
+                    entry_count += files.len() + if files.is_empty() { 0 } else { 2 };
+                }
             }
+
+            if !is_fallback {
+                for extra in &opts.config.extra_files {
+                    let (host_path, archive_path) = if let Some((src, dst)) = extra.split_once(':')
+                    {
+                        (Path::new(src), dst.trim_start_matches('/'))
+                    } else {
+                        (Path::new(extra), extra.trim_start_matches('/'))
+                    };
+                    let meta = fs::metadata(host_path)?;
+                    let mode = meta.permissions().mode() & 0o7777;
+                    let data = fs::read(host_path)?;
+                    if add_file_dedup(
+                        &mut writer,
+                        &mut created_dirs,
+                        &mut added_files,
+                        archive_path,
+                        mode,
+                        &data,
+                    )? {
+                        entry_count += 1;
+                    }
+                }
+            }
+            outputs.push(output.finish(writer, entry_count)?);
+            if let Some((fw, sink)) = firmware {
+                let count = fw.stats.firmware_count;
+                outputs.push(fw.finish(sink, count)?);
+            }
+
+            let Some(path) = &layers.fallback_output else {
+                break;
+            };
+            if is_fallback {
+                break;
+            }
+            let mut universal = select(true)?;
+            // Keep the full indexes but only read and compress additional payloads.
+            universal
+                .modules
+                .retain(|m| !added_files.contains(&format!("usr/lib/modules/{}", m.dst_rel_path)));
+            let workers = (universal.modules.len() / 8).max(2).min(avail.min(16)) as u32;
+            (output, writer) = Output::start(opts, path, false, workers)?;
+            entry_count = 0;
+            created_dirs.clear();
+            fallback = Some(universal);
         }
-
-        let (finished_sink, total) = writer.finish()?;
-        finished_sink.finish()?;
-        Ok(total)
-    })();
-
-    let cpio_bytes = match write_res {
-        Ok(total) => total,
-        Err(e) => {
-            let _ = fs::remove_file(&opts.output);
-            return Err(e);
-        }
-    };
-
-    let output_bytes = fs::metadata(&opts.output)?.len();
-
-    Ok(BuildStats {
-        output: opts.output.clone(),
-        compression: opts.config.compression,
-        module_count: selection.modules.len(),
-        firmware_count,
-        entry_count,
-        cpio_bytes,
-        output_bytes,
-    })
+    }
+    outputs.into_iter().map(Output::publish).collect()
 }
 
 fn open_image_stream(path: &Path) -> io::Result<(Compression, u64, Box<dyn Read>)> {
@@ -1897,6 +1925,126 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn archive_entries(path: &Path) -> Vec<rooster_common::cpio::CpioEntry> {
+        rooster_common::cpio::read_cpio_entries(open_image_stream(path).unwrap().2).unwrap()
+    }
+    #[test]
+    fn layered_images_match_standalone_builds() {
+        use crate::firmware::tests::build_synthetic_elf64_with_modinfo as module;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mods = dir.join("kernel/drivers/block");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(dir.join("init"), b"init").unwrap();
+        fs::write(dir.join("common.bin"), b"shared firmware").unwrap();
+        fs::write(dir.join("extra.bin"), b"fallback firmware").unwrap();
+        fs::write(mods.join("normal.ko"), module(&["firmware=common.bin"])).unwrap();
+        fs::write(
+            mods.join("rescue.ko"),
+            module(&["firmware=common.bin", "firmware=extra.bin"]),
+        )
+        .unwrap();
+        fs::write(dir.join("modules.dep"), "kernel/drivers/block/normal.ko:\nkernel/drivers/block/rescue.ko: kernel/drivers/block/normal.ko\n").unwrap();
+        fs::write(dir.join("modules.alias"), "alias pci:v0000DEAD* rescue\n").unwrap();
+        fs::write(dir.join("modules.softdep"), "softdep rescue pre: normal\n").unwrap();
+        fs::write(dir.join("modules.builtin"), "kernel/example.ko\n").unwrap();
+
+        let contents = |paths: &[&Path]| {
+            paths
+                .iter()
+                .flat_map(|path| archive_entries(path))
+                .map(|e| (e.name, (e.mode, e.data)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        for compression in [Compression::None, Compression::Gzip, Compression::Zstd] {
+            let out = dir.join(compression.to_string());
+            let mut opts = BuildOptions {
+                output: out.join("normal.img"),
+                init_bin: dir.join("init"),
+                kernel: None,
+                modules_dir: Some(dir.to_owned()),
+                firmware_dir: Some(dir.to_owned()),
+                config: GeneratorConfig {
+                    compression,
+                    modules: vec!["normal".into()],
+                    bundle_firmware: true,
+                    extra_files: vec![format!("{}:etc/extra", dir.join("init").display())],
+                    ..GeneratorConfig::default()
+                },
+            };
+            build_image(&opts).unwrap();
+            let normal = contents(&[&opts.output]);
+            opts.config.universal = true;
+            build_image(&opts).unwrap();
+            let universal = contents(&[&opts.output]);
+            opts.config.universal = false;
+            let fallback = out.join("fallback.img");
+            let mut layers = Layers {
+                fallback_output: Some(fallback.clone()),
+                ..Default::default()
+            };
+            build_images(&opts, &layers).unwrap();
+            assert_eq!(contents(&[&opts.output]), normal);
+            assert_eq!(contents(&[&opts.output, &fallback]), universal);
+
+            let common = out.join("common.img");
+            let firmware = out.join("firmware.img");
+            layers.common_output = Some(common.clone());
+            layers.firmware_output = Some(firmware.clone());
+            let stats = build_images(&opts, &layers).unwrap();
+            assert_eq!(
+                stats
+                    .iter()
+                    .map(|s| (s.module_count, s.firmware_count))
+                    .collect::<Vec<_>>(),
+                [(0, 0), (1, 0), (0, 1), (1, 1)]
+            );
+            assert_eq!(contents(&[&common, &opts.output, &firmware]), normal);
+            assert_eq!(
+                contents(&[&common, &opts.output, &firmware, &fallback]),
+                universal
+            );
+            assert!(contents(&[&common]).contains_key("etc/rooster.init.json"));
+            assert!(contents(&[&firmware]).contains_key("lib/firmware/common.bin"));
+            let delta = contents(&[&fallback]);
+            assert!(delta.contains_key("lib/firmware/extra.bin"));
+            assert!(!delta.contains_key("lib/firmware/common.bin"));
+            assert!(!delta.contains_key("init"));
+            assert!(!delta.contains_key("usr/lib/modules/kernel/drivers/block/normal.ko"));
+
+            // A second kernel can reuse both shared images. Changed contents
+            // must fail before replacing any boot files.
+            opts.output = out.join("second.img");
+            layers.fallback_output = None;
+            build_images(&opts, &layers).unwrap();
+            assert_eq!(contents(&[&common, &opts.output, &firmware]), normal);
+            opts.config.debug = !opts.config.debug;
+            assert_eq!(
+                build_images(&opts, &layers).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(contents(&[&common, &opts.output, &firmware]), normal);
+            layers.common_output = Some(opts.output.clone());
+            assert_eq!(
+                build_images(&opts, &layers).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            opts.config.universal = true;
+            assert!(
+                build_images(
+                    &opts,
+                    &Layers {
+                        fallback_output: Some(fallback),
+                        ..Default::default()
+                    }
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("universal")
+            );
+        }
     }
 
     #[test]

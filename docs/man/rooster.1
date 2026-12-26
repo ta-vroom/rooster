@@ -21,7 +21,16 @@ When building an image, \fBrooster\fR detects the target kernel version, resolve
 Build a compressed initramfs image.
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIPATH\fR
-Output initramfs image path (required).
+Output initramfs image path (required). Rooster stages each image in the destination directory and renames it into place after finishing compression. A failed build leaves an existing image intact. Use a regular file as the destination.
+.TP
+\fB\-\-fallback\-output\fR \fIPATH\fR
+Write a supplemental archive containing the additional modules and firmware for universal boot and any changed module indexes. Load it last, only for fallback. Requires host-specific selection, including in the TOML configuration.
+.TP
+\fB\-\-common\-output\fR \fIPATH\fR
+Move \fI/init\fR, configuration, bundled tools, hooks and bundled credentials to a shared archive. Load it first. Kernel module indexes, modules and \fB\-\-extra\-file\fR payloads stay in \fB\-\-output\fR.
+.TP
+\fB\-\-firmware\-output\fR \fIPATH\fR
+Move normal boot firmware to a shared archive. Select firmware with \fB\-\-bundle\-firmware\fR, \fB\-\-add\-firmware\fR or TOML. With no selected firmware the archive is empty. Fallback-only firmware stays in \fB\-\-fallback\-output\fR.
 .TP
 \fB\-\-kernel\fR \fIVERSION\fR
 Target kernel version. Defaults to the currently running kernel (\fBuname\fR(2) release).
@@ -139,6 +148,29 @@ Overwrite existing files in the destination directory.
 .TP
 \fB\-v\fR, \fB\-\-verbose\fR
 Print each extracted entry path.
+.SH "LAYERED IMAGES"
+.PP
+Each output is a complete CPIO archive using the selected compression. Inspect each file separately. Use distinct output paths. Omit any optional output to keep its normal boot contents in \fB\-\-output\fR.
+.PP
+.EX
+rooster build \-\-kernel "$KVER" \-o "modules\-$KVER.img" \e
+  \-\-common\-output common.img \-\-bundle\-firmware \e
+  \-\-firmware\-output firmware.img \-\-fallback\-output "fallback\-$KVER.img"
+.EE
+.PP
+For a Boot Loader Specification Type 1 entry, list the archives in this order, substituting the installed kernel version for VERSION. Use the last line only in the fallback entry.
+.PP
+.EX
+linux /vmlinuz\-VERSION
+initrd /common.img
+initrd /modules\-VERSION.img
+initrd /firmware.img
+initrd /fallback\-VERSION.img
+.EE
+.PP
+Build normal and fallback together for each kernel. The fallback depends on the corresponding normal files. It cannot recover from missing or damaged normal files. Use new versioned paths for updates and switch boot entries after the complete set is ready. Publication is atomic per file only.
+.PP
+Reuse the common or firmware path across kernels when the generated archive is byte-identical. If the bytes differ, including after a compression change, the build fails to protect existing entries. Choose a new path for the changed archive. Protect shared images like the original initramfs, since they can include SSH host keys and other sensitive files.
 .SH "ROOSTER-INIT FEATURES"
 .PP
 By default, \fBrooster\-init\fR compiles with all optional subsystems enabled. Smaller or more restricted binaries can be built with Cargo using \fB\-\-no\-default\-features\fR and a subset of the following feature flags:

@@ -393,7 +393,7 @@ pub fn resolve_firmware_files(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use flate2::write::GzEncoder;
     use std::io::Write;
@@ -408,7 +408,7 @@ mod tests {
         d
     }
 
-    fn build_synthetic_elf64_with_modinfo(modinfo_entries: &[&str]) -> Vec<u8> {
+    pub(crate) fn build_synthetic_elf64_with_modinfo(modinfo_entries: &[&str]) -> Vec<u8> {
         let mut shstrtab = Vec::new();
         shstrtab.push(0);
         let shstrtab_name_off = shstrtab.len() as u32;

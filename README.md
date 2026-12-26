@@ -80,6 +80,65 @@ bundle_firmware = true
 rooster build --output /boot/initramfs-rooster.img --config rooster.toml
 ```
 
+### Sharing boot files on the ESP
+
+Build a normal image and an incremental fallback for the same kernel together.
+
+```sh
+rooster build -o normal.img --fallback-output fallback.img
+```
+
+Boot `normal.img` alone for everyday use. For fallback, load `normal.img`
+followed by `fallback.img`. The second archive supplies additional drivers,
+their firmware and updated module indexes. Both entries depend on the normal
+image. Keep a separate rescue option if you need recovery from a damaged ESP.
+
+For multiple kernels, `--common-output` separates init, configuration and
+tools. `--firmware-output` separates selected normal boot firmware. Reuse
+those files across builds with identical contents. See the
+[layered image examples](docs/rooster.1.md#layered-images) for load order.
+
+#### One UKI with an optional fallback
+
+With a recent [systemd-stub](https://man7.org/linux/man-pages/man7/systemd-stub.7.html)
+and [systemd-boot](https://man.archlinux.org/man/systemd-boot.7.en) supporting
+per-entry add-ons (tested with systemd 263), package the two images above
+using the matching kernel.
+
+```sh
+ukify build --linux="$KERNEL_IMAGE" --uname="$KERNEL_VERSION" \
+  --cmdline="$KERNEL_CMDLINE" --initrd=normal.img --output=linux.efi
+ukify build --uname="$KERNEL_VERSION" --initrd=fallback.img \
+  --output=fallback.addon.efi
+```
+
+These commands produce unsigned test files unless signing is configured.
+For Secure Boot, sign both PE files with trusted keys. If using TPM-bound
+unlock, check the policy for both entries. Place both files in
+`/EFI/Rooster/` on the boot partition. Create two separate files under
+`/loader/entries/` on that partition.
+
+```text
+# normal.conf
+title Linux
+uki /EFI/Rooster/linux.efi
+```
+
+```text
+# fallback.conf
+title Linux fallback
+uki /EFI/Rooster/linux.efi
+extra /EFI/Rooster/fallback.addon.efi
+```
+
+Keep the fallback add-on outside the automatically loaded add-on directories.
+Embedding the same archive in two standalone UKIs still stores it twice.
+In a [multi-profile UKI](https://uapi-group.org/specifications/specs/unified_kernel_image/),
+a profile's `.initrd` replaces the base `.initrd`, so a fallback delta alone
+cannot serve as the profile's initramfs.
+
+### Image utilities
+
 Inspect, read, or unpack an existing initramfs image:
 
 ```sh
