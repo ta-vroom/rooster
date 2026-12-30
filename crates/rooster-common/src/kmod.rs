@@ -84,25 +84,37 @@ pub fn parse_modules_dep(content: &str) -> HashMap<String, ModuleDep> {
     map
 }
 
+/// Borrow the pattern and raw module name from each alias in source order.
+pub fn iter_modules_alias(content: &str) -> impl Iterator<Item = (&str, &str)> {
+    fn fields<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<(&'a str, &'a str)> {
+        if parts.next()? != "alias" {
+            return None;
+        }
+        Some((parts.next()?, parts.next()?))
+    }
+    content.lines().filter_map(|line| {
+        // Keep split_whitespace semantics for Unicode and vertical tabs.
+        if line.is_ascii() && !line.contains('\x0b') {
+            fields(line.split_ascii_whitespace())
+        } else {
+            fields(line.split_whitespace())
+        }
+    })
+}
+
 /// Parses `modules.alias` into `(modalias_pattern, normalized_module_name)` pairs.
 pub fn parse_modules_alias(content: &str) -> Vec<(String, String)> {
-    let mut aliases = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(kind) = parts.next() else { continue };
-        if kind != "alias" {
-            continue;
-        }
-        let (Some(pattern), Some(mod_name)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        aliases.push((pattern.to_string(), normalize_mod_name(mod_name)));
-    }
-    aliases
+    iter_modules_alias(content)
+        .map(|(pattern, name)| (pattern.to_owned(), normalize_mod_name(name)))
+        .collect()
+}
+
+/// Byte length of the literal part before the first glob operator.
+pub fn literal_prefix_end(pattern: &str) -> usize {
+    pattern
+        .bytes()
+        .position(|b| matches!(b, b'*' | b'?' | b'['))
+        .unwrap_or(pattern.len())
 }
 
 /// Parses `modules.softdep` into a map keyed by normalized module name.
@@ -343,6 +355,18 @@ mod tests {
             normalize_ko_path("kernel/fs/ext4/ext4.ko.zst"),
             "kernel/fs/ext4/ext4.ko"
         );
+    }
+
+    #[test]
+    fn alias_fields_preserve_whitespace_and_raw_names() {
+        let input = "  # comment\nalias pci:*\nother a b\n\
+                     \talias\tusb:*  usb-drive # trailing\r\n\
+                     alias\x0bpci:*\u{2003}nvme\n";
+        assert_eq!(
+            iter_modules_alias(input).collect::<Vec<_>>(),
+            [("usb:*", "usb-drive"), ("pci:*", "nvme")]
+        );
+        assert_eq!(literal_prefix_end("of:é[12]*"), "of:é".len());
     }
 
     #[test]

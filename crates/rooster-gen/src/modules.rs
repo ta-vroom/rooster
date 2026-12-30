@@ -1,10 +1,11 @@
 use crate::host::HostInfo;
 use flate2::read::GzDecoder;
 use rooster_common::kmod::{
-    ModuleDep, SoftDep, glob_match, normalize_ko_path, normalize_mod_name, normalize_mod_name_cow,
-    parse_modules_builtin, parse_modules_dep, parse_modules_softdep, sub_prefix_len_for_bus,
+    ModuleDep, SoftDep, glob_match, iter_modules_alias, literal_prefix_end, normalize_ko_path,
+    normalize_mod_name, normalize_mod_name_cow, parse_modules_builtin, parse_modules_dep,
+    parse_modules_softdep, sub_prefix_len_for_bus,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -102,86 +103,49 @@ fn resolve_module_recursive(
     builtins: &HashSet<String>,
     excluded: &HashSet<String>,
     included: &mut BTreeSet<String>,
-    visiting: &mut HashSet<String>,
 ) {
-    let norm = normalize_mod_name(name);
-    if norm.is_empty()
-        || included.contains(&norm)
-        || builtins.contains(&norm)
-        || excluded.contains(&norm)
-        || visiting.contains(&norm)
+    if name.is_empty()
+        || included.contains(name)
+        || builtins.contains(name)
+        || excluded.contains(name)
     {
         return;
     }
-
-    let Some(entry) = deps_map.get(&norm) else {
+    let Some(entry) = deps_map.get(name) else {
         return;
     };
-
-    visiting.insert(norm.clone());
-
-    if let Some(sd) = softdeps_map.get(&norm) {
-        for pre in &sd.pre {
-            resolve_module_recursive(
-                pre,
-                deps_map,
-                softdeps_map,
-                builtins,
-                excluded,
-                included,
-                visiting,
-            );
-        }
-    }
-
-    for dep in &entry.deps {
-        resolve_module_recursive(
-            dep,
-            deps_map,
-            softdeps_map,
-            builtins,
-            excluded,
-            included,
-            visiting,
-        );
-    }
-
-    visiting.remove(&norm);
-    included.insert(norm.clone());
-
-    if let Some(sd) = softdeps_map.get(&norm) {
-        for post in &sd.post {
-            resolve_module_recursive(
-                post,
-                deps_map,
-                softdeps_map,
-                builtins,
-                excluded,
-                included,
-                visiting,
-            );
-        }
+    // Mark before descending to break cycles. The sorted set determines
+    // archive order and modules.softdep retains the actual load order.
+    included.insert(name.to_owned());
+    let soft = softdeps_map
+        .get(name)
+        .into_iter()
+        .flat_map(|sd| sd.pre.iter().chain(&sd.post));
+    for dep in entry.deps.iter().chain(soft) {
+        resolve_module_recursive(dep, deps_map, softdeps_map, builtins, excluded, included);
     }
 }
 
-fn iter_modules_alias(content: &str) -> impl Iterator<Item = (&str, &str)> {
-    content.lines().filter_map(|line| {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            return None;
+fn filter_aliases<'a>(
+    aliases: impl Iterator<Item = (&'a str, &'a str)>,
+    included: &BTreeSet<String>,
+) -> String {
+    use std::fmt::Write;
+    let mut output = String::new();
+    // depmod normally groups all device IDs for a driver together. Reuse
+    // both hits and misses without sorting or dropping repeated aliases.
+    let mut previous = None;
+    let mut selected = None;
+    for (pattern, raw) in aliases {
+        if previous != Some(raw) {
+            previous = Some(raw);
+            selected = included.get(normalize_mod_name_cow(raw).as_ref());
         }
-        let mut parts = trimmed.split_whitespace();
-        if parts.next()? != "alias" {
-            return None;
+        if let Some(name) = selected {
+            writeln!(output, "alias {pattern} {name}").unwrap();
         }
-        let pattern = parts.next()?;
-        let module = parts.next()?;
-        Some((pattern, module))
-    })
-}
-
-fn literal_prefix_end(pattern: &str) -> usize {
-    pattern.find(['*', '?', '[']).unwrap_or(pattern.len())
+    }
+    output
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -349,7 +313,6 @@ pub fn select_modules(
     }
 
     let mut included: BTreeSet<String> = BTreeSet::new();
-    let mut visiting: HashSet<String> = HashSet::new();
     for seed in seeds {
         resolve_module_recursive(
             &seed,
@@ -358,53 +321,38 @@ pub fn select_modules(
             &builtins,
             &excluded,
             &mut included,
-            &mut visiting,
         );
     }
 
-    let mut modules_by_name: BTreeMap<String, SelectedModule> = BTreeMap::new();
-    let mut dep_lines = Vec::new();
+    let mut modules = Vec::with_capacity(included.len());
+    let mut modules_dep = String::new();
 
     for mod_name in &included {
         if let Some(entry) = deps_map.get(mod_name) {
             let dst_rel_path = normalize_ko_path(&entry.path);
-            let mut dep_paths = Vec::new();
+            modules_dep.push_str(&dst_rel_path);
+            modules_dep.push(':');
             for dep in &entry.deps {
                 if included.contains(dep)
                     && let Some(dep_entry) = deps_map.get(dep)
                 {
-                    dep_paths.push(normalize_ko_path(&dep_entry.path));
+                    modules_dep.push(' ');
+                    modules_dep.push_str(&normalize_ko_path(&dep_entry.path));
                 }
             }
-            dep_lines.push(if dep_paths.is_empty() {
-                format!("{dst_rel_path}:")
-            } else {
-                format!("{dst_rel_path}: {}", dep_paths.join(" "))
+            modules_dep.push('\n');
+            modules.push(SelectedModule {
+                src_rel_path: entry.path.clone(),
+                dst_rel_path,
             });
-
-            modules_by_name.insert(
-                mod_name.clone(),
-                SelectedModule {
-                    src_rel_path: entry.path.clone(),
-                    dst_rel_path,
-                },
-            );
         }
     }
 
-    let mut modules_alias = String::new();
-    let mut emit = |(pattern, raw_mod): (&str, &str)| {
-        use std::fmt::Write;
-        let mod_name = normalize_mod_name_cow(raw_mod);
-        if included.contains(mod_name.as_ref()) {
-            writeln!(modules_alias, "alias {pattern} {mod_name}").unwrap();
-        }
-    };
-    if let Some(aliases) = host_aliases {
-        aliases.into_iter().for_each(&mut emit);
+    let modules_alias = if let Some(aliases) = host_aliases {
+        filter_aliases(aliases.into_iter(), &included)
     } else {
-        iter_modules_alias(&alias_raw).for_each(&mut emit);
-    }
+        filter_aliases(iter_modules_alias(&alias_raw), &included)
+    };
 
     let mut softdep_lines = Vec::new();
     for mod_name in &included {
@@ -440,13 +388,9 @@ pub fn select_modules(
     builtin_list.sort();
 
     Ok(ModuleSelection {
-        modules: modules_by_name.into_values().collect(),
+        modules,
         builtin_modules: builtin_list,
-        modules_dep: if dep_lines.is_empty() {
-            String::new()
-        } else {
-            dep_lines.join("\n") + "\n"
-        },
+        modules_dep,
         modules_alias,
         modules_softdep: if softdep_lines.is_empty() {
             String::new()
@@ -597,6 +541,53 @@ mod tests {
         assert_eq!(decoded, payload);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selection_preserves_alias_order_and_resolves_dependency_cycles_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(
+            dir.join("modules.dep"),
+            "disk-driver.ko.zst: base.ko.gz\nbase.ko.gz: disk-driver.ko.zst\nhelper.ko:\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("modules.softdep"),
+            "softdep base pre: helper post: missing\nsoftdep helper post: disk-driver\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("modules.alias"),
+            "alias a disk-driver\nalias b disk-driver\nalias c missing\nalias d missing\n\
+             alias e base\nalias a disk-driver\n",
+        )
+        .unwrap();
+        let selected = select_modules(
+            dir,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &["disk-driver".into()],
+            &[],
+            &HostInfo::default(),
+        )
+        .unwrap();
+        assert_eq!(selected.modules.len(), 3);
+        assert_eq!(
+            selected.modules_dep,
+            "base.ko: disk-driver.ko\ndisk-driver.ko: base.ko\nhelper.ko:\n"
+        );
+        assert_eq!(
+            selected.modules_softdep,
+            "softdep base pre: helper\nsoftdep helper post: disk_driver\n"
+        );
+        assert_eq!(
+            selected.modules_alias,
+            "alias a disk_driver\nalias b disk_driver\nalias e base\nalias a disk_driver\n"
+        );
     }
 
     #[test]

@@ -99,10 +99,6 @@ fn validate_init_features(
     config: &GeneratorConfig,
     network_enabled: bool,
 ) -> io::Result<()> {
-    let Some(features) = parse_init_features_from_binary(init_data) else {
-        return Ok(());
-    };
-
     let mut required = Vec::new();
     if config.ssh.enable {
         required.push("ssh");
@@ -126,6 +122,13 @@ fn validate_init_features(
         required.push("clevis");
     }
 
+    // Avoid scanning the entire ELF when there are no features to check.
+    if required.is_empty() {
+        return Ok(());
+    }
+    let Some(features) = parse_init_features_from_binary(init_data) else {
+        return Ok(());
+    };
     let missing: Vec<&str> = required
         .into_iter()
         .filter(|req| !features.iter().any(|f| f == req))
@@ -490,7 +493,7 @@ impl Write for CompressedSink {
 fn worker_counts(
     cpus: usize,
     config: &GeneratorConfig,
-    modules: usize,
+    modules: &[SelectedModule],
     init_bytes: usize,
 ) -> (u32, usize) {
     // At level 3 the encoder uses 1 MiB jobs. A full init can already
@@ -503,9 +506,20 @@ fn worker_counts(
     };
     let zstd = if config.compression == Compression::Zstd
         && cpus > 1
-        && (modules >= 8 || init_bytes >= init_threshold)
+        && (modules.len() >= 8 || init_bytes >= init_threshold)
     {
-        (modules / 8).clamp(2, 16).min(cpus.div_ceil(2).max(2))
+        // At level 3 a single reader can feed several compressors for
+        // plain and Zstd modules. Keep more decoders for gzip and XZ.
+        let budget = if level_three
+            && modules
+                .iter()
+                .all(|m| m.src_rel_path.ends_with(".ko") || m.src_rel_path.ends_with(".ko.zst"))
+        {
+            cpus - cpus.div_ceil(4)
+        } else {
+            cpus.div_ceil(2)
+        };
+        (modules.len() / 8).clamp(2, 16).min(budget.max(2))
     } else {
         0
     };
@@ -911,12 +925,8 @@ pub fn build_images(opts: &BuildOptions, layers: &Layers) -> io::Result<Vec<Buil
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let (zstd_workers, mut decode_workers) = worker_counts(
-        avail,
-        &opts.config,
-        selection.modules.len(),
-        init_data.len(),
-    );
+    let (zstd_workers, mut decode_workers) =
+        worker_counts(avail, &opts.config, &selection.modules, init_data.len());
 
     let mut outputs = Vec::new();
     let (mut output, mut writer) = Output::start(
@@ -1337,8 +1347,7 @@ pub fn build_images(opts: &BuildOptions, layers: &Layers) -> io::Result<Vec<Buil
             universal
                 .modules
                 .retain(|m| !added_files.contains(&format!("usr/lib/modules/{}", m.dst_rel_path)));
-            let (workers, decoders) =
-                worker_counts(avail, &opts.config, universal.modules.len(), 0);
+            let (workers, decoders) = worker_counts(avail, &opts.config, &universal.modules, 0);
             (output, writer) = Output::start(opts, path, false, workers)?;
             decode_workers = decoders;
             created_dirs.clear();
@@ -1742,7 +1751,15 @@ pub fn extract_image(image: &Path, opts: &ExtractOptions) -> io::Result<ExtractS
                 .create_new(true)
                 .mode(0o600)
                 .open(&target_path)?;
-            let result = io::copy(payload, &mut file).and_then(|written| {
+            // Let io::copy read large members directly into a Zstd block-sized
+            // write buffer. Small members can go straight to the file.
+            let result = if filesize >= 128 * 1024 {
+                let mut out = BufWriter::with_capacity(128 * 1024, &mut file);
+                io::copy(payload, &mut out).and_then(|n| out.flush().map(|()| n))
+            } else {
+                io::copy(payload, &mut file)
+            };
+            let result = result.and_then(|written| {
                 if written != filesize as u64 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
@@ -1992,13 +2009,20 @@ mod tests {
 
     #[test]
     fn compression_and_decoding_share_cpu_budget() {
+        let mut modules = vec![
+            SelectedModule {
+                src_rel_path: "disk.ko.zst".into(),
+                dst_rel_path: "disk.ko".into(),
+            };
+            256
+        ];
         for cpus in 1..=64 {
             for compression in [Compression::None, Compression::Gzip, Compression::Zstd] {
                 let config = GeneratorConfig {
                     compression,
                     ..Default::default()
                 };
-                let (zstd, decode) = worker_counts(cpus, &config, 256, 0);
+                let (zstd, decode) = worker_counts(cpus, &config, &modules, 0);
                 assert!((1..=16).contains(&decode));
                 assert!(zstd <= 16);
                 assert!(zstd as usize + if decode == 1 { 0 } else { decode } <= cpus);
@@ -2008,13 +2032,17 @@ mod tests {
             }
         }
         let mut config = GeneratorConfig::default();
-        assert_eq!(worker_counts(16, &config, 93, 0), (8, 8));
-        assert_eq!(worker_counts(4, &config, 1, 0).0, 0);
-        assert_eq!(worker_counts(4, &config, 0, 1536 * 1024 - 1).0, 0);
-        assert_eq!(worker_counts(4, &config, 0, 1536 * 1024), (2, 2));
-        assert_eq!(worker_counts(1, &config, 0, 1536 * 1024).0, 0);
+        assert_eq!(worker_counts(4, &config, &modules[..1], 0).0, 0);
+        assert_eq!(worker_counts(4, &config, &modules, 0), (3, 1));
+        assert_eq!(worker_counts(4, &config, &[], 1536 * 1024 - 1).0, 0);
+        assert_eq!(worker_counts(4, &config, &[], 1536 * 1024), (2, 2));
+        assert_eq!(worker_counts(1, &config, &[], 1536 * 1024).0, 0);
         config.compression_level = Some(19);
-        assert_eq!(worker_counts(4, &config, 0, 1536 * 1024).0, 0);
+        assert_eq!(worker_counts(4, &config, &modules, 0), (2, 2));
+        assert_eq!(worker_counts(4, &config, &[], 1536 * 1024).0, 0);
+        config.compression_level = Some(3);
+        modules[0].src_rel_path = "disk.ko.xz".into();
+        assert_eq!(worker_counts(16, &config, &modules[..93], 0), (8, 8));
     }
 
     #[test]
@@ -3203,21 +3231,23 @@ kernel/drivers/md/raid1.ko: kernel/drivers/md/md-mod.ko
     #[test]
     fn extract_removes_truncated_file() {
         let dir = make_temp_dir("extract_short");
-        let mut raw = Vec::new();
-        let mut writer = CpioWriter::new(&mut raw);
-        writer.add_file("data", 0o644, b"1234").unwrap();
-        raw.pop();
         let image = dir.join("short.cpio");
-        fs::write(&image, raw).unwrap();
         let opts = ExtractOptions {
             dest: dir.join("dest"),
             paths: Vec::new(),
             force: false,
             verbose: false,
         };
-        let err = extract_image(&image, &opts).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-        assert!(!opts.dest.join("data").exists());
+        for size in [4, 128 * 1024 + 4] {
+            let mut raw = Vec::new();
+            let mut writer = CpioWriter::new(&mut raw);
+            writer.add_file("data", 0o644, &vec![0; size]).unwrap();
+            raw.pop();
+            fs::write(&image, raw).unwrap();
+            let err = extract_image(&image, &opts).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(!opts.dest.join("data").exists());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

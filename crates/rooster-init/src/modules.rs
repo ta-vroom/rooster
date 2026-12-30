@@ -1,7 +1,8 @@
 use crate::log::{Logger, debug_log};
 use crate::syscall;
 use rooster_common::kmod::{
-    glob_match, normalize_mod_name, normalize_mod_name_cow, sub_prefix_len_for_bus,
+    glob_match, iter_modules_alias, literal_prefix_end, normalize_mod_name, normalize_mod_name_cow,
+    sub_prefix_len_for_bus,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -35,8 +36,22 @@ type AliasRangeVec = Vec<AliasEntry>;
 
 struct PrefixBucket {
     sub_len: usize,
-    by_sub: HashMap<String, AliasRangeVec>,
+    by_sub: AliasRangeVec,
     rest: AliasRangeVec,
+}
+
+impl PrefixBucket {
+    // All entries in by_sub have at least sub_len literal bytes.
+    fn device_matches(&self, source: &str, modalias: &str) -> &[AliasEntry] {
+        let Some(device) = modalias.get(..self.sub_len) else {
+            return &[];
+        };
+        let key = |(pat, _, _): &AliasEntry| &source[pat.start..pat.start + self.sub_len];
+        let start = self.by_sub.partition_point(|entry| key(entry) < device);
+        let entries = &self.by_sub[start..];
+        let count = entries.partition_point(|entry| key(entry) == device);
+        &entries[..count]
+    }
 }
 
 type AliasRangeMap = HashMap<String, PrefixBucket>;
@@ -409,40 +424,21 @@ pub struct ModuleLoader<B: ModuleBackend> {
     backend: B,
 }
 
-fn has_glob_meta(s: &str) -> bool {
-    s.bytes().any(|b| matches!(b, b'*' | b'?' | b'['))
-}
-
 fn parse_alias_ranges(src: String) -> AliasIndex {
     let mut non_bus = Vec::new();
     let mut by_prefix: AliasRangeMap = HashMap::new();
     let mut wildcard: AliasRangeVec = Vec::new();
     let base = src.as_ptr() as usize;
 
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let Some(kind) = parts.next() else {
-            continue;
-        };
-        if kind != "alias" {
-            continue;
-        }
-        let (Some(pattern), Some(mod_name)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-
+    for (pattern, mod_name) in iter_modules_alias(&src) {
         let pat_start = pattern.as_ptr() as usize - base;
         let pat_range = pat_start..(pat_start + pattern.len());
-        let lit_len = pattern.find(['*', '?', '[']).unwrap_or(pattern.len());
+        let lit_len = literal_prefix_end(pattern);
         let mod_start = mod_name.as_ptr() as usize - base;
         let mod_range = mod_start..(mod_start + mod_name.len());
 
         if let Some((prefix, _)) = pattern.split_once(':')
-            && !has_glob_meta(prefix)
+            && prefix.len() < lit_len
         {
             let bucket = if let Some(existing) = by_prefix.get_mut(prefix) {
                 existing
@@ -451,7 +447,7 @@ fn parse_alias_ranges(src: String) -> AliasIndex {
                     prefix.to_string(),
                     PrefixBucket {
                         sub_len: sub_prefix_len_for_bus(prefix),
-                        by_sub: HashMap::new(),
+                        by_sub: Vec::new(),
                         rest: Vec::new(),
                     },
                 );
@@ -459,15 +455,9 @@ fn parse_alias_ranges(src: String) -> AliasIndex {
             };
             if bucket.sub_len > 0
                 && lit_len >= bucket.sub_len
-                && let Some(sub) = pattern.get(..bucket.sub_len)
+                && pattern.is_char_boundary(bucket.sub_len)
             {
-                if let Some(entries) = bucket.by_sub.get_mut(sub) {
-                    entries.push((pat_range, lit_len, mod_range));
-                } else {
-                    bucket
-                        .by_sub
-                        .insert(sub.to_string(), vec![(pat_range, lit_len, mod_range)]);
-                }
+                bucket.by_sub.push((pat_range, lit_len, mod_range));
             } else {
                 bucket.rest.push((pat_range, lit_len, mod_range));
             }
@@ -486,6 +476,15 @@ fn parse_alias_ranges(src: String) -> AliasIndex {
             }
             wildcard.push(entry);
         }
+    }
+
+    // Keep a single array per bus. Stable sorting retains source order
+    // for all patterns sharing the same device key.
+    for bucket in by_prefix.values_mut() {
+        let len = bucket.sub_len;
+        bucket
+            .by_sub
+            .sort_by_key(|(pat, _, _)| &src[pat.start..pat.start + len]);
     }
 
     AliasIndex {
@@ -621,9 +620,8 @@ impl<B: ModuleBackend> ModuleLoader<B> {
             .and_then(|(prefix, _)| index.by_prefix.get(prefix));
 
         let mut matched: Vec<String> = Vec::new();
-        let check_slice = |entries: &[(Range<usize>, usize, Range<usize>)],
-                           alias_source: &str,
-                           matched: &mut Vec<String>| {
+        let alias_source = &index.source;
+        let mut check_slice = |entries: &[AliasEntry]| {
             for (pat_range, lit_len, mod_range) in entries {
                 let pattern = &alias_source[pat_range.clone()];
                 if modalias.starts_with(&pattern[..*lit_len]) && glob_match(pattern, modalias) {
@@ -636,18 +634,13 @@ impl<B: ModuleBackend> ModuleLoader<B> {
         };
 
         if let Some(bucket) = prefix_bucket {
-            if bucket.sub_len > 0
-                && let Some(sub_key) = modalias.get(..bucket.sub_len)
-                && let Some(sub_entries) = bucket.by_sub.get(sub_key)
-            {
-                check_slice(sub_entries, &index.source, &mut matched);
-            }
-            check_slice(&bucket.rest, &index.source, &mut matched);
+            check_slice(bucket.device_matches(&index.source, modalias));
+            check_slice(&bucket.rest);
         }
         if modalias.contains(':') {
-            check_slice(&index.wildcard, &index.source, &mut matched);
+            check_slice(&index.wildcard);
         } else {
-            check_slice(&index.non_bus, &index.source, &mut matched);
+            check_slice(&index.non_bus);
         }
         matched
     }
@@ -1114,6 +1107,38 @@ alias crypto-aes* crypto_drv
         ));
         assert_eq!(clone.match_modalias_names("fs-ext4"), ["ext4"]);
         assert_eq!(clone.match_modalias_names("block-major-9-0"), ["md_mod"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn device_index_keeps_equal_keys_in_order_and_checks_broader_patterns_last() {
+        let dir = setup_temp_moddir("alias_order");
+        fs::write(
+            dir.join("modules.alias"),
+            "alias usb:v1234* generic\n\
+             alias usb:v1234p5678* first\n\
+             alias usb:v9999p9999* later\n\
+             alias usb:v1234p5678d01* second\n\
+             alias usb:v0000p0000* earlier\n\
+             alias usb:v1234p5678d02* wrong_revision\n\
+             alias usb:v1234p5678* first\n",
+        )
+        .unwrap();
+        let mut loader = ModuleLoader::from_dir(
+            dir.clone(),
+            Vec::new(),
+            HashSet::new(),
+            HashMap::new(),
+            KernelBackend,
+        );
+        assert_eq!(
+            loader.match_modalias_names("usb:v1234p5678d0100"),
+            ["first", "second", "generic"]
+        );
+        assert_eq!(loader.match_modalias_names("usb:v1234p5679"), ["generic"]);
+        assert_eq!(loader.match_modalias_names("usb:v1234"), ["generic"]);
+        assert_eq!(loader.match_modalias_names("usb:v0000p0000"), ["earlier"]);
+        assert_eq!(loader.match_modalias_names("usb:v9999p9999"), ["later"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
