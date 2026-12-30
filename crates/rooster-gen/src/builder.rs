@@ -489,13 +489,21 @@ impl Write for CompressedSink {
 // entries and runs decoding itself when only one slot remains.
 fn worker_counts(
     cpus: usize,
-    compression: Compression,
+    config: &GeneratorConfig,
     modules: usize,
     init_bytes: usize,
 ) -> (u32, usize) {
-    let zstd = if compression == Compression::Zstd
+    // At level 3 the encoder uses 1 MiB jobs. A full init can already
+    // supply a second job even when we need very few modules.
+    let level_three = config.compression_level.unwrap_or(3) == 3;
+    let init_threshold = if level_three {
+        1536 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
+    let zstd = if config.compression == Compression::Zstd
         && cpus > 1
-        && (modules >= 8 || init_bytes >= 4 * 1024 * 1024)
+        && (modules >= 8 || init_bytes >= init_threshold)
     {
         (modules / 8).clamp(2, 16).min(cpus.div_ceil(2).max(2))
     } else {
@@ -901,7 +909,7 @@ pub fn build_images(opts: &BuildOptions, layers: &Layers) -> io::Result<Vec<Buil
         .unwrap_or(1);
     let (zstd_workers, mut decode_workers) = worker_counts(
         avail,
-        opts.config.compression,
+        &opts.config,
         selection.modules.len(),
         init_data.len(),
     );
@@ -1325,7 +1333,7 @@ pub fn build_images(opts: &BuildOptions, layers: &Layers) -> io::Result<Vec<Buil
                 .modules
                 .retain(|m| !added_files.contains(&format!("usr/lib/modules/{}", m.dst_rel_path)));
             let (workers, decoders) =
-                worker_counts(avail, opts.config.compression, universal.modules.len(), 0);
+                worker_counts(avail, &opts.config, universal.modules.len(), 0);
             (output, writer) = Output::start(opts, path, false, workers)?;
             decode_workers = decoders;
             created_dirs.clear();
@@ -1981,7 +1989,11 @@ mod tests {
     fn compression_and_decoding_share_cpu_budget() {
         for cpus in 1..=64 {
             for compression in [Compression::None, Compression::Gzip, Compression::Zstd] {
-                let (zstd, decode) = worker_counts(cpus, compression, 256, 0);
+                let config = GeneratorConfig {
+                    compression,
+                    ..Default::default()
+                };
+                let (zstd, decode) = worker_counts(cpus, &config, 256, 0);
                 assert!((1..=16).contains(&decode));
                 assert!(zstd <= 16);
                 assert!(zstd as usize + if decode == 1 { 0 } else { decode } <= cpus);
@@ -1990,8 +2002,14 @@ mod tests {
                 }
             }
         }
-        assert_eq!(worker_counts(16, Compression::Zstd, 93, 0), (8, 8));
-        assert_eq!(worker_counts(4, Compression::Zstd, 1, 0).0, 0);
+        let mut config = GeneratorConfig::default();
+        assert_eq!(worker_counts(16, &config, 93, 0), (8, 8));
+        assert_eq!(worker_counts(4, &config, 1, 0).0, 0);
+        assert_eq!(worker_counts(4, &config, 0, 1536 * 1024 - 1).0, 0);
+        assert_eq!(worker_counts(4, &config, 0, 1536 * 1024), (2, 2));
+        assert_eq!(worker_counts(1, &config, 0, 1536 * 1024).0, 0);
+        config.compression_level = Some(19);
+        assert_eq!(worker_counts(4, &config, 0, 1536 * 1024).0, 0);
     }
 
     #[test]
