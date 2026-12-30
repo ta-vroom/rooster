@@ -518,6 +518,7 @@ fn worker_counts(
 fn ordered_decode<T: Send>(
     count: usize,
     worker_limit: usize,
+    min_window: usize,
     decode: impl Fn(usize, &mut DecompressCtx) -> io::Result<T> + Sync,
     mut write: impl FnMut(usize, T) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -532,7 +533,7 @@ fn ordered_decode<T: Send>(
         }
         return Ok(());
     }
-    let window = workers * 2;
+    let window = (workers * 2).max(min_window);
     let (jobs, queue) = mpsc::channel();
     let queue = Mutex::new(queue);
     let (results, ready) = mpsc::channel();
@@ -606,6 +607,9 @@ fn write_modules_parallel<W: Write>(
     ordered_decode(
         modules.len(),
         decode_workers,
+        // Let small modules queue behind a slow one while the writer
+        // preserves archive order. Keep the tighter limit for firmware.
+        32,
         |i, ctx| {
             let data = read_decompressed_file(&modules_dir.join(&modules[i].src_rel_path), ctx)?;
             let fw = if bundle_firmware {
@@ -1277,6 +1281,7 @@ pub fn build_images(opts: &BuildOptions, layers: &Layers) -> io::Result<Vec<Buil
                 ordered_decode(
                     files.len(),
                     decode_workers,
+                    0,
                     |i, ctx| read_decompressed_file(&files[i].1, ctx),
                     |i, data| {
                         let dst = format!("lib/firmware/{}", files[i].0);
@@ -2015,34 +2020,44 @@ mod tests {
     #[test]
     fn ordered_decode_bounds_work_and_propagates_errors() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let started = AtomicUsize::new(0);
-        let mut written = 0;
-        ordered_decode(
-            97,
-            4,
-            |i, _| {
-                started.fetch_add(1, Ordering::Relaxed);
-                Ok(i)
-            },
-            |i, item| {
-                assert!(started.load(Ordering::Relaxed) <= written + 8);
-                assert_eq!((i, item), (written, written));
-                written += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(written, 97);
+        for (min_window, bound) in [(0, 8), (32, 32)] {
+            let started = AtomicUsize::new(0);
+            let mut written = 0;
+            ordered_decode(
+                97,
+                4,
+                min_window,
+                |i, _| {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    Ok(i)
+                },
+                |i, item| {
+                    assert!(started.load(Ordering::Relaxed) <= written + bound);
+                    assert_eq!((i, item), (written, written));
+                    written += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(written, 97);
+        }
         let err = ordered_decode(
             64,
             4,
+            0,
             |_, _| Err::<(), _>(io::Error::other("read")),
             |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "read");
-        let err = ordered_decode(64, 4, |_, _| Ok(()), |_, _| Err(io::Error::other("write")))
-            .unwrap_err();
+        let err = ordered_decode(
+            64,
+            4,
+            0,
+            |_, _| Ok(()),
+            |_, _| Err(io::Error::other("write")),
+        )
+        .unwrap_err();
         assert_eq!(err.to_string(), "write");
     }
 
